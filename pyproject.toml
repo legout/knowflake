@@ -1,0 +1,18 @@
+[project]
+name = "second-brain"
+version = "0.1.0"
+description = "Read and maintain source-grounded Markdown knowledge bundles"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+readme = "README.md"
+
+[project.scripts]
+sb = "second_brain.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.pyright]
+extraPaths = ["src"]

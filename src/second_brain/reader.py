@@ -1,0 +1,274 @@
+"""Public operations, bound to one explicit Markdown bundle."""
+
+import hashlib
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import unquote
+
+from .common import (
+    anchored_sections,
+    frontmatter_values,
+    is_bundle,
+    is_personal,
+    note_kind,
+    replaced_captures,
+    resolve_link,
+    split_note,
+    strip_capture_tail,
+    strip_superseded_footer,
+    verified_text,
+    write_lock,
+)
+from . import graph, write
+from .doctor import Diagnosis, doctor_findings
+from .index import Evaluation, IndexReport, SearchResult, evaluate, rebuild_index, search_bundle
+from .maintenance import (
+    Duplicate, LintReport, Orphans, duplicate_pairs, fix_indexes, lint_findings, orphan_findings, unique_section,
+)
+from .page_jobs import PageResult, apply_pages, resume_pages
+from .pages import PagePreview, page_paths, preview_pages
+from .repair import RepairReport, repair_bundle, write_mapping
+from .write import WriteResult, evidence_set
+
+
+@dataclass
+class Document:
+    path: str
+    kind: str
+    title: str
+    body: str
+    sha256: str
+    metadata: dict[str, str | list[str]]
+    aliases: list[str]
+    related: list[str]
+    sources: list[str]
+    citations: list[str]
+    relations: list[tuple[str, str]]
+    anchors: list[str]
+    sections: list["Evidence"] = field(default_factory=list)
+    twin: str | None = None
+
+
+@dataclass(frozen=True)
+class Evidence:
+    path: str
+    anchor: str | None
+    heading: str | None
+    text: str
+
+
+def _document(root: Path, path: Path) -> Document:
+    data = path.read_bytes()
+    text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    header, title, body = split_note(text, path.stem)
+    fields = frontmatter_values(header.splitlines())
+    relative = path.relative_to(root).as_posix()
+    kind = note_kind({"path": relative, "type": fields.get("type")})
+    aliases = fields.get("aliases", [])
+    if isinstance(aliases, str):
+        aliases = [aliases] if aliases else []
+    body = re.sub(r"\A\n*# [^\n]*\n*", "", body)
+    anchors = []
+    sections = []
+    twin = None
+    related = []
+    citations = []
+    relations = []
+    links, sources = evidence_set(text)
+    if kind == "capture":
+        original = verified_text(data)
+        body = original[1] if original else strip_capture_tail(body).rstrip()
+        sections = [Evidence(relative, anchor or None, heading or None, content)
+                    for heading, content, anchor in anchored_sections(text, capture=True)]
+        anchors = [s.anchor for s in sections if s.anchor]
+        pairs = replaced_captures(root)
+        twin = pairs.get(relative) or next((old for old, new in pairs.items() if new == relative), None)
+    else:
+        body = strip_superseded_footer(body)
+        for section in ("Sources", "Related"):
+            body = re.sub(rf"(?m)^## {section}\n\n(?:- [^\n]+(?:\n|$))+\Z", "", body).rstrip()
+        related = sorted(resolve_link(root, path, link).resolve().relative_to(root).as_posix()
+                         for link in links)
+        for _, edge, target, fragment in sorted(graph.page_edges(root, path, text)):
+            reference = target + ("#" + fragment if fragment else "")
+            if edge == "cites":
+                citations.append(reference)
+            elif edge in graph.RELATION_TYPES:
+                relations.append((edge, reference))
+    return Document(relative, kind, title, body, hashlib.sha256(data).hexdigest(),
+                    fields, aliases, related, sorted(sources), citations, relations, anchors, sections, twin)
+
+
+class Bundle:
+    """Open an existing bundle without creating it or rebuilding its index."""
+
+    def __init__(self, path: str | Path, *, project_root: str | Path | None = None):
+        self._root = Path(path).resolve()
+        self._project_root = Path(project_root).resolve() if project_root is not None else self._root.parent
+        if not is_bundle(self._root):
+            raise FileNotFoundError(f"Not a Second Brain bundle: {self._root}")
+
+    @classmethod
+    def init(cls, path: str | Path, *, language: str | None = None,
+             search_languages: Sequence[str] | None = None,
+             project_root: str | Path | None = None) -> "Bundle":
+        """Initialize explicitly. Language options never rewrite an existing bundle."""
+        root = Path(path).resolve()
+        write.initialize(root, language, search_languages)
+        return cls(root, project_root=project_root)
+
+    def index(self) -> IndexReport:
+        with write_lock(self._root):
+            return rebuild_index(self._root)
+
+    @staticmethod
+    def _source_path(source: str) -> Path:
+        return Path(unquote(source.removeprefix("file://")))
+
+    def add(self, title: str, body: str, *, note_type: str = "observation",
+            status: str = "stable", tags: Sequence[str] = (), sources: Sequence[str] = (),
+            related: Sequence[str] = (), supersedes: str | None = None,
+            stale_after: str = "", origin_projects: Sequence[str] = ()) -> WriteResult:
+        with write_lock(self._root):
+            return write._add(
+                self._root, title, body, note_type=note_type, status=status, tags=tags,
+                source_urls=sources, related_paths=related, supersedes=supersedes,
+                stale_after=stale_after, origin_projects=origin_projects, source_path=self._source_path,
+            )
+
+    def idea(self, text: str, *, tags: Sequence[str] = (),
+             origin_projects: Sequence[str] = ()) -> WriteResult:
+        return self.add(text.strip().rstrip("."), text, note_type="insight", status="draft",
+                        tags=tags, origin_projects=origin_projects)
+
+    def capture(self, title: str, body: str, *, source: str, source_id: str | None = None,
+                source_version: str | None = None, scope: str = "excerpt",
+                original: str | Path | None = None, archive_original: bool = False,
+                origin_projects: Sequence[str] = ()) -> WriteResult:
+        """Resolve repo: and relative original paths against the bound project root."""
+        file = (self._project_root / original).resolve() if original is not None else None
+        return write._capture(
+            self._root, title, body, source=source, source_id=source_id, source_version=source_version,
+            project_root=self._project_root, scope=scope, original=file, archive_original=archive_original,
+            origin_projects=origin_projects, source_path=self._source_path,
+        )
+
+    def page_paths(self, pages: list[dict]) -> PagePreview:
+        """Resolve kinds and titles without approving a draft or writing files."""
+        return page_paths(self._root, pages)
+
+    def preview_pages(self, pages: list[dict]) -> PagePreview:
+        """Check all new drafts against the same prospective bundle."""
+        return preview_pages(self._root, pages)
+
+    def apply_pages(self, pages: list[dict], *, expect_preview: str) -> PageResult:
+        """Create only the approved draft batch, rechecking it under the bundle lock."""
+        return apply_pages(self._root, pages, expect_preview)
+
+    def resume_pages(self, job_id: str) -> PageResult:
+        """Continue the named job only if every intermediate file still matches."""
+        return resume_pages(self._root, job_id)
+
+    def page(self, kind: str, title: str, body: str, *, related: Sequence[str] = (),
+             sources: Sequence[str] = (), status: str | None = None,
+             tags: Sequence[str] | None = None, aliases: Sequence[str] | None = None,
+             stale_after: str = "", origin_projects: Sequence[str] = (),
+             expect_sha256: str = "", reason: str = "", drop_evidence: bool = False) -> WriteResult:
+        """Create a page, or revise it with the last observed file hash and a reason."""
+        with write_lock(self._root):
+            return write._page(
+                self._root, kind, title, body, related_paths=related, source_urls=sources,
+                status=status, tags=tags, aliases=aliases, stale_after=stale_after,
+                origin_projects=origin_projects, expect_sha256=expect_sha256, reason=reason,
+                drop_evidence=drop_evidence, source_path=self._source_path,
+            )
+
+    def verify(self, path: str, *, by: str) -> WriteResult:
+        with write_lock(self._root):
+            return write._verify(self._root, path, by)
+
+    def search(self, query: str, *, limit: int = 5, show_all: bool = False,
+               raw: bool = False, personal: bool = False, passages: bool = False) -> SearchResult:
+        return search_bundle(self._root, query, limit, show_all, raw, personal, passages)
+
+    def eval(self, cases: list[dict]) -> Evaluation:
+        """Evaluate ordinary page ranking with q/gold cases in input order."""
+        return evaluate(self._root, list(enumerate(cases, 1)))
+
+    def _node(self, path: str) -> str:
+        # CLI paths may fall back to cwd. Library paths never do.
+        node = graph.node_name(self._root, self._path(path, personal=False))
+        if not node:
+            raise ValueError(f"Not a note, page or capture in the bundle: {path}")
+        return node
+
+    def neighbors(self, path: str) -> list[graph.Edge]:
+        return graph.neighbors(self._root, self._node(path))
+
+    def path(self, start: str, goal: str) -> list[tuple[str, str, str, bool]] | None:
+        """Shortest path of (from, type, to, forward) steps, or None."""
+        return graph.shortest_path(self._root, self._node(start), self._node(goal))
+
+    def impact(self, path: str) -> dict[str, list[tuple[str, str, str]]]:
+        """Affected files with reasons; navigation alone never implies impact."""
+        return graph.impact(self._root, self._node(path))
+
+    def contradictions(self, path: str | None = None) -> list[graph.Contradiction]:
+        return graph.contradictions(self._root, self._node(path) if path is not None else None)
+
+    def lint(self, *, fix: bool = False) -> LintReport:
+        return fix_indexes(self._root)[2] if fix else lint_findings(self._root)
+
+    def orphans(self) -> Orphans:
+        return orphan_findings(self._root)
+
+    def dedup(self, threshold: float = 0.75) -> list[Duplicate]:
+        return duplicate_pairs(self._root, threshold)
+
+    def doctor(self) -> Diagnosis:
+        return doctor_findings(self._root)
+
+    def preview_repair(self, mapping: str | Path | None = None) -> RepairReport:
+        """Read the current plan without acquiring a write lock or authorizing changes."""
+        path = self._project_root / mapping if mapping is not None else None
+        return repair_bundle(self._root, self._project_root, path, apply=False)
+
+    def write_mapping(self, target: str | Path) -> int:
+        """Create a new private template outside the bundle. Return the number of chains."""
+        return write_mapping(self._root, self._project_root, self._project_root / target)
+
+    def apply_repair(self, mapping: str | Path) -> RepairReport:
+        """Apply or resume only explicitly confirmed entries, rechecking under the lock."""
+        return repair_bundle(self._root, self._project_root, self._project_root / mapping, apply=True)
+
+    def _path(self, relative: str, personal: bool) -> Path:
+        name = Path(relative)
+        if name.is_absolute() or name.drive or ".." in name.parts:
+            raise ValueError("Expected a bundle-relative Markdown path")
+        path = (self._root / name).resolve()
+        parts = path.relative_to(self._root).parts
+        if (path.suffix.lower() != ".md" or not parts or parts[0] in ("raw", "_raw")
+                or any(part.startswith(".") for part in parts)
+                or not personal and is_personal(self._root, path)):
+            raise ValueError("Not a readable knowledge path")
+        return path
+
+    def read(self, path: str, *, personal: bool = False) -> Document:
+        """Read a bundle-relative page, note or capture and its file hash."""
+        return _document(self._root, self._path(path, personal))
+
+    def resolve(self, citation: str, *, personal: bool = False) -> Evidence:
+        """Follow a bundle-relative citation; never substitute a newer version."""
+        path, marker, fragment = citation.partition("#")
+        if not marker:
+            document = self.read(path, personal=personal)
+            return Evidence(document.path, None, None, document.body)
+        target = self._path(path, personal)
+        text = target.read_text(encoding="utf-8")
+        header, _, _ = split_note(text, target.stem)
+        capture = path.startswith("sources/") or frontmatter_values(header.splitlines()).get("type") == "source"
+        anchor = unquote(fragment)
+        heading, body = unique_section(text, anchor, path, capture=capture)
+        return Evidence(path, anchor, heading, body)

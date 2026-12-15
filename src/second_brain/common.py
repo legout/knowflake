@@ -1,0 +1,875 @@
+"""Bundle paths, Markdown parsing, and shared file operations."""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import tempfile
+import unicodedata
+import urllib.parse
+from collections import Counter
+from collections.abc import Sequence
+from pathlib import Path
+
+DB_NAME = "index.db"
+
+# One FTS layout for create, insert, select and drift checks.
+FTS_COLUMNS = ("path", "title", "type", "tags", "status", "stale_after", "verified", "body", "aliases")
+
+def fts_layout(con: sqlite3.Connection) -> tuple[str, ...]:
+    return tuple(row[1] for row in con.execute("PRAGMA table_info(notes)"))
+
+# One row per heading section (spec 0006 B2); aliases fill only a file's first passage.
+PASSAGE_COLUMNS = ("path", "anchor", "kind", "status", "heading", "body", "aliases")
+# Partial-word fallback; same rowid as passages. shortcut: duplicates passage text, upgrade to
+# an external-content table if index size matters.
+TRIGRAM_COLUMNS = ("heading", "body", "aliases")
+# Literal DDL; keep the column lists in step with the tuples above.
+PASSAGES_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(path UNINDEXED, anchor UNINDEXED, "
+                "kind UNINDEXED, status UNINDEXED, heading, body, aliases, tokenize='porter unicode61')")
+TRIGRAM_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS passages_trigram USING fts5(heading, body, aliases, "
+               "tokenize='trigram')")
+
+def passage_layout(con: sqlite3.Connection) -> tuple[str, ...]:
+    return tuple(row[1] for row in con.execute("PRAGMA table_info(passages)"))
+
+def has_trigram(con: sqlite3.Connection) -> bool:
+    """Whether this SQLite build has the FTS5 trigram tokenizer (SQLite 3.34+)."""
+    try:
+        con.execute("CREATE VIRTUAL TABLE temp.sb_trigram_probe USING fts5(x, tokenize='trigram')")
+        con.execute("DROP TABLE temp.sb_trigram_probe")
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+RESERVED = {"index.md", "log.md", "schema.md"}
+
+PAGE_FOLDERS = {
+    "concept": "concepts", "entity": "entities", "reference": "references",
+    "topic": "topics", "playbook": "playbooks",
+}
+
+VALID_STATUS = ("draft", "stable", "deprecated")
+
+VALID_TYPES = ("observation", "decision", "insight", "failure", "reference")
+
+ACTOR = "second-brain/1.0"
+
+LINK_RE = re.compile(
+    r"(?<!!)\[(?P<label>(?:\\.|[^\\\]])+)\]\(\s*"
+    r"(?P<destination><[^>]+>|[^\s)]+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+)
+
+WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+
+EXTERNAL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+def is_bundle(vault: Path) -> bool:
+    """An initialized bundle has a root index or schema; nothing else creates one."""
+    return (vault / "index.md").is_file() or (vault / "schema.md").is_file()
+
+PAGE_JOBS = Path(".history") / "sb-pages"
+OPEN_PAGES = PAGE_JOBS / "open"
+
+
+class IncompleteBundleError(RuntimeError):
+    """An unfinished page batch blocks normal search and mutations."""
+
+
+def require_complete(vault: Path) -> None:
+    pending = vault / OPEN_PAGES
+    if pending.exists() or pending.is_symlink():
+        raise IncompleteBundleError("Bestand unvollständig: unfinished page job; run doctor")
+
+
+@contextlib.contextmanager
+def vault_lock(vault: Path, *, resuming_pages: bool = False):
+    """Serialize CLI and Python mutations on the same bundle."""
+    try:
+        fd = os.open(vault / ".sb.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:
+        raise OSError(f"cannot lock bundle {vault}: {exc}") from exc
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        if not resuming_pages:
+            require_complete(vault)
+        yield
+    finally:
+        os.close(fd)  # Closing releases the lock.
+
+@contextlib.contextmanager
+def write_lock(vault: Path):
+    """Do not recreate a removed bundle through an old handle."""
+    with vault_lock(vault):
+        if not is_bundle(vault):
+            raise FileNotFoundError(f"Not a Second Brain bundle: {vault}")
+        yield
+
+
+def vault_root() -> Path:
+    env = os.environ.get("SECOND_BRAIN_DIR", "").strip()
+    return Path(env).expanduser() if env else Path.home() / "second-brain"
+
+def now_utc() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def parse_instant(s: str) -> dt.datetime | None:
+    try:
+        instant = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return instant.replace(tzinfo=dt.timezone.utc) if instant.tzinfo is None else instant
+    except ValueError:
+        return None
+
+def db_path(vault: Path) -> Path:
+    return vault / DB_NAME
+
+def connect(vault: Path, target: Path | None = None) -> sqlite3.Connection:
+    con = sqlite3.connect(target or db_path(vault))
+    try:
+        con.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS notes USING fts5("
+            + ", ".join(FTS_COLUMNS) + ", tokenize='porter unicode61')"
+        )
+        con.execute(PASSAGES_DDL)
+    except sqlite3.OperationalError as exc:
+        con.close()
+        raise RuntimeError(f"FTS5 unavailable ({exc}). Grep fallback: rg -i <term> {vault}") from exc
+    return con
+
+FRONTMATTER_FIELD = re.compile(r"""^(\w[\w .-]*?|"[^"\n]+"|'[^'\n]+'):(?:[ \t]+(.*)|)$""", re.M)
+
+def _scalar(raw: str) -> object:
+    """Parse a top-level YAML value as JSON where possible; drop trailing comments."""
+    if raw[:1] in ('"', "["):
+        with contextlib.suppress(json.JSONDecodeError):
+            return json.JSONDecoder().raw_decode(raw)[0]
+    if raw[:1] in ("{", "["):
+        raw = strip_flow_comment(raw)
+    else:
+        raw = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
+    return raw.strip("'\"[]")
+
+def strip_flow_comment(raw: str) -> str:
+    """Drop a trailing `# comment` after a flow map or list."""
+    return re.sub(r"([}\]])\s+#[^\n]*$", r"\1", raw.rstrip())
+
+def actor_kinds(verified: str) -> list[str]:
+    """Kinds (human, agent, process, ...) of each `by:` actor in a verified field."""
+    actors = re.findall(r"(?<![\w:])by:\s*[\"']?([^\"',}\s#]+)", verified)
+    return [actor.split(":", 1)[0] for actor in actors if ":" in actor]
+
+def frontmatter_values(lines: list[str]) -> dict[str, str | list[str]]:
+    fields: dict[str, str | list[str]] = {}
+    for index, line in enumerate(lines):
+        km = FRONTMATTER_FIELD.match(line)
+        if km:
+            key = km.group(1).strip("'\"")
+            raw = (km.group(2) or "").strip()
+            if key in ("origin_projects", "aliases", "tags") and not raw:
+                items = []
+                for entry in lines[index + 1:]:
+                    item = re.fullmatch(r"\s*-\s+(.+)", entry.rstrip("\r\n"))
+                    if not item:
+                        break
+                    items.append(item.group(1).strip().strip("'\""))
+                raw = json.dumps(items)
+            parsed = _scalar(raw)
+            fields[key] = [str(value) for value in parsed] if isinstance(parsed, list) else str(parsed)
+    return fields
+
+
+def _frontmatter_fields(lines: list[str]) -> dict[str, str]:
+    return {key: ", ".join(value) if isinstance(value, list) else value
+            for key, value in frontmatter_values(lines).items()}
+
+
+def _capture_fields(path: Path) -> dict[str, str]:
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        if stream.readline().strip() != "---":
+            return {}
+        header = []
+        for line in stream:
+            if line.strip() == "---":
+                return _frontmatter_fields(header)
+            header.append(line)
+    return {}
+
+def split_note(text: str, fallback: str) -> tuple[str, str, str]:
+    """Return the raw header, title and Markdown including the title."""
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", text, re.S)
+    meta, body = (m.group(1), m.group(2)) if m else ("", text)
+    title_m = re.search(r"^#\s+(.+)$", body, re.M)
+    return meta, title_m.group(1).strip() if title_m else fallback, body
+
+
+def parse_note(path: Path, vault: Path) -> dict:
+    meta, title, body = split_note(path.read_text(encoding="utf-8", errors="replace"), path.stem)
+    fields = _frontmatter_fields(meta.splitlines())
+    ntype = fields.get("type", "")
+    status = "" if ntype == "source" else fields.get("status") or "stable"
+    return {
+        # POSIX form on every OS, so `personal/%` filters and printed paths match on Windows too.
+        "path": path.relative_to(vault).as_posix(),
+        "title": title,
+        "type": ntype,
+        "tags": fields.get("tags", ""),
+        "aliases": fields.get("aliases", ""),
+        "status": status,
+        "stale_after": fields.get("stale_after", ""),
+        "verified": _verified_field(fields, meta),
+        "capture_scope": fields.get("capture_scope", "unknown"),
+        "source_uri": fields.get("source_uri", ""),
+        "content_sha256": fields.get("content_sha256", ""),
+        "original_sha256": fields.get("original_sha256", ""),
+        "body": body.strip(),
+    }
+
+def _verified_field(fields: dict[str, str], meta: str) -> str:
+    """Read verified as raw text, including flow maps and multiline lists."""
+    verified = fields.get("verified", "")
+    if "verified" in fields and not verified:
+        vm = re.search(r"^verified:\s*\n((?:[ \t]+- .*\n?)+)", meta, re.M)
+        if vm:
+            verified = vm.group(1)
+    return verified
+
+def is_personal(vault: Path, path: Path) -> bool:
+    return path.relative_to(vault).parts[:1] == ("personal",)
+
+def note_files(vault: Path, *, personal: bool = True) -> list[Path]:
+    # Archives, history and editor/config dot-directories stay outside knowledge indexes.
+    files = []
+    for directory, dirs, names in os.walk(vault):
+        here = Path(directory)
+        dirs[:] = [name for name in dirs if not name.startswith(".")
+                   and not (here == vault and name in ("_raw", "raw"))]
+        if not personal and here == vault and "personal" in dirs:
+            dirs.remove("personal")
+        # Owner files in personal/ may be called log.md; only index.md is navigation there.
+        reserved = ({"index.md"} if is_personal(vault, here)
+                    else {"index.md", "log.md"} | ({"schema.md"} if here == vault else set()))
+        files.extend(here / name for name in names if name.endswith(".md") and name not in reserved)
+    return sorted(files)
+
+def bundle_path(vault: Path, raw: str) -> Path:
+    """Resolve a bundle-relative path, or a cwd-relative or absolute one inside the bundle."""
+    given = Path(raw).expanduser()
+    for candidate in (given,) if given.is_absolute() else (vault / given, Path.cwd() / given):
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(vault) and resolved.exists():
+            return resolved
+    return (vault / given).resolve()
+
+def markdown_targets(text: str, pattern: re.Pattern[str]):
+    """Destinations outside code, including URLs so callers can reject local file URIs."""
+    for line in markdown_outside_code(text).splitlines():
+        for match in pattern.finditer(line):
+            target = match.group("destination").strip("<>")
+            path, hashed, fragment = target.partition("#")
+            if path:
+                # An explicit but empty `#` stays visible, so it is not read as a page-level link.
+                yield match.group("label"), path, fragment if fragment or not hashed else EMPTY_FRAGMENT
+
+
+def md_link_targets(text: str) -> list[tuple[str, str, str]]:
+    """(label, file path, fragment) of Markdown file links outside code; URLs and in-page anchors are filtered."""
+    return [link for link in markdown_targets(text, LINK_RE) if not EXTERNAL_SCHEME_RE.match(link[1])]
+
+# Marks `file.md#` with nothing after the hash; never a valid heading anchor.
+EMPTY_FRAGMENT = "\0"
+
+def md_links(text: str) -> list[tuple[str, str]]:
+    """Markdown file links outside code; external URLs and anchors are filtered."""
+    return [(label, path) for label, path, _ in md_link_targets(text)]
+
+ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+def strip_capture_tail(body: str) -> str:
+    """Body without the generated `## Original` (and optional `## Previous capture`) tail.
+
+    Line by line from the end, so a quoted section in the captured text never counts and
+    no input can make the check slow: blank lines, the optional previous-capture block
+    (heading, blank, one bullet), then `## Original`, a blank line and one or more bullets.
+    """
+    lines = body.rstrip().split("\n")
+    end = len(lines)
+    if end >= 3 and lines[end - 3] == "## Previous capture" and lines[end - 2] == "" \
+            and lines[end - 1].startswith("- "):
+        end -= 3
+        while end and lines[end - 1] == "":
+            end -= 1
+    bullets = end
+    while bullets and lines[bullets - 1].startswith("- "):
+        bullets -= 1
+    if bullets < end and bullets >= 2 and lines[bullets - 1] == "" and lines[bullets - 2] == "## Original":
+        return "\n".join(lines[:bullets - 2])
+    return body
+
+def previous_capture_link(text: str) -> str | None:
+    """Link target of the generated trailing `## Previous capture` section, never a quoted one."""
+    lines = text.rstrip().split("\n")
+    if len(lines) >= 3 and lines[-3] == "## Previous capture" and lines[-2] == "":
+        links = md_link_targets(lines[-1])
+        if lines[-1].startswith("- ") and len(links) == 1:
+            return links[0][1]
+    return None
+
+# `deprecate` writes the successor title verbatim, so it may hold brackets: anchor on the
+# end instead, where the target is a quoted relative path without `)` and a timestamp follows.
+SUPERSEDED_LINE_RE = re.compile(r"^Superseded by \[.*\]\(([^()\s]+)\) \(\d{4}-\d{2}-\d{2}T[\d:]+Z\)\.$")
+
+def superseded_by_link(text: str) -> str | None:
+    """Link target of the trailing `Superseded by [...](...) (time).` line `deprecate` appends."""
+    last = text.rstrip().split("\n")[-1]
+    match = SUPERSEDED_LINE_RE.match(last)
+    return match.group(1) if match else None
+
+def strip_superseded_footer(text: str) -> str:
+    """Text without the generated trailing `Superseded by` line; it is history, not a claim."""
+    return text.rstrip()[: text.rstrip().rfind("\n")] if superseded_by_link(text) else text
+
+def heading_anchor(heading: str) -> str:
+    """Second Brain anchor rule (spec 0006 B1): trim, lowercase, keep letters, digits,
+    spaces, '-' and '_', then turn every space into '-'."""
+    kept = "".join(c for c in heading.strip().lower() if c.isalnum() or c in " -_")
+    return kept.replace(" ", "-")
+
+def source_sections(text: str, capture: bool = False) -> list[tuple[str, str]]:
+    """(heading, text) for each ATX heading section outside fenced code; text before
+    the first heading has an empty heading.
+
+    For a capture only the captured source counts: no frontmatter, no generated title
+    (its section gets an empty heading) and no generated `## Original`/`## Previous capture`.
+    """
+    front = re.match(r"^---\s*\n.*?\n---\s*\n?", text, re.S)
+    body = text[front.end():] if front else text
+    if capture:
+        body = strip_capture_tail(body)
+    raw = body.lstrip("\r\n").splitlines()
+    masked, _ = _mask_fenced_code("\n".join(raw))
+    sections: list[tuple[str, str]] = []
+    heading, start = "", 0
+    for i, line in enumerate(masked):
+        match = ATX_HEADING_RE.match(line)
+        if match:
+            sections.append((heading, "\n".join(raw[start:i]).strip()))
+            title = capture and i == 0 and match.group(1) == "#"  # The title `capture` writes.
+            heading, start = ("" if title else (match.group(2) or "").strip()), i + 1
+    sections.append((heading, "\n".join(raw[start:]).strip()))
+    return [(h, b) for h, b in sections if h or b]
+
+def capture_anchors(text: str) -> dict[str, int]:
+    """How often each heading anchor occurs in a capture's source text (see source_sections)."""
+    counts: dict[str, int] = {}
+    for heading, _ in source_sections(text, capture=True):
+        anchor = heading_anchor(heading)
+        if anchor:
+            counts[anchor] = counts.get(anchor, 0) + 1
+    return counts
+
+def note_kind(meta: dict) -> str:
+    """capture, page or note for a parse_note result."""
+    top = Path(meta["path"]).parts[0]
+    if top == "sources" or meta["type"] == "source":
+        return "capture"
+    return "page" if top.casefold() in {f.casefold() for f in PAGE_FOLDERS.values()} else "note"
+
+def anchored_sections(text: str, *, capture: bool) -> list[tuple[str, str, str]]:
+    """Only nonempty, unique anchors identify a citable section."""
+    sections = source_sections(text, capture=capture)
+    anchors = [heading_anchor(h) for h, _ in sections]
+    counts = Counter(anchors)
+    return [(heading, body, anchor if counts[anchor] == 1 else "")
+            for (heading, body), anchor in zip(sections, anchors)]
+
+
+def passage_rows(vault: Path, metas: list[dict]) -> list[tuple[str, ...]]:
+    """PASSAGE_COLUMNS rows for the given notes. An empty or repeated heading anchor is
+    stored as '': the passage stays searchable but is not citable as an evidence anchor."""
+    rows = []
+    for meta in metas:
+        kind = note_kind(meta)
+        text = (vault / meta["path"]).read_text(encoding="utf-8", errors="replace")
+        sections = anchored_sections(text, capture=kind == "capture")
+        for i, (heading, body, unique) in enumerate(sections):
+            rows.append((meta["path"], unique, kind, meta["status"], heading, body,
+                         meta["aliases"] if i == 0 else ""))
+    return rows
+
+def _mask_fenced_code(text: str) -> tuple[list[str], bool]:
+    fence: tuple[str, int] | None = None
+    out = []
+    for line in text.splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if fence is None and marker:
+            fence = (marker.group(1)[0], len(marker.group(1)))
+            out.append("")
+            continue
+        if fence is not None:
+            closing = re.match(r"^ {0,3}(`+|~+)\s*$", line)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
+                fence = None
+            out.append("")
+            continue
+        out.append(line)
+    return out, fence is not None
+
+def markdown_outside_code(text: str) -> str:
+    lines, _ = _mask_fenced_code(text)
+    # Keep a placeholder so [`label`](target) stays a link while code never becomes one.
+    return "\n".join(re.sub(r"`+[^`]*`+", "code", line) for line in lines)
+
+def resolve_link(vault: Path, src: Path, target: str) -> Path:
+    """OKF §6.1: '/x.md' is bundle-relative; other paths are relative to the linking file."""
+    target = urllib.parse.unquote(target.split("?", 1)[0])
+    if target.startswith("/"):
+        return vault / target.lstrip("/")
+    return Path(os.path.normpath(src.parent / target))
+
+def format_markdown_body(text: str, title: str) -> str:
+    """Validate an authored Markdown body and store it as written."""
+    # Trim only blank lines and trailing space: leading indentation is Markdown (code blocks).
+    def trim(value: str) -> str:
+        return re.sub(r"\A(?:[ \t]*\n)+", "", value).rstrip()
+    text = trim(text.replace("\r\n", "\n").replace("\r", "\n"))
+    if _mask_fenced_code(text)[1]:
+        raise ValueError("unclosed fenced code block")
+    first, _, rest = text.partition("\n")
+    if re.match(r"^#\s+", first):
+        if re.sub(r"^#\s+", "", first).strip().casefold() != title.casefold():
+            raise ValueError("body must not start with a different H1; pass the title as the first argument")
+        text = trim(rest)
+    if not text.strip():
+        raise ValueError("body must not be empty")
+    return text
+
+INDEX_START = "<!-- sb:index:start -->"
+
+INDEX_END = "<!-- sb:index:end -->"
+
+def safe_dir(vault: Path, directory: Path) -> None:
+    """Create a directory below the bundle; an existing symlink on the way must not redirect writes."""
+    current = vault
+    for part in directory.relative_to(vault).parts:
+        current = current / part
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            raise ValueError(f"{current.relative_to(vault).as_posix()}: symlink or file on a write path; "
+                             "ask the owner")
+    directory.mkdir(parents=True, exist_ok=True)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.",
+            suffix=".tmp", delete=False,
+        ) as stream:
+            temp_path = Path(stream.name)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Replace a file's bytes atomically with its permissions and line endings kept."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", dir=path.parent, prefix=f".{path.name}.",
+                                         suffix=".tmp", delete=False) as stream:
+            temp_path = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            os.chmod(temp_path, stat.S_IMODE(path.stat().st_mode))
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+def slugify(title: str) -> str:
+    s = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode()
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", s).strip("-").lower()
+    # All-non-Latin titles must not all compete for the same canonical "note.md".
+    return (s or "note-" + hashlib.sha256(title.encode("utf-8")).hexdigest()[:10])[:80]
+
+def dated_path(vault: Path, folder: str, title: str, day: str) -> Path:
+    directory = vault / folder / day
+    stem = slugify(title)
+    path = directory / f"{stem}.md"
+    suffix = 2
+    while path.exists() or path.name in RESERVED:
+        path = directory / f"{stem}-{suffix}.md"
+        suffix += 1
+    return path
+
+def write_log(vault: Path, label: str, message: str) -> None:
+    """OKF §9: date-grouped entries, newest group first, without frontmatter."""
+    log = vault / "log.md"
+    if not log.exists():
+        log.write_text("# Update Log\n", encoding="utf-8")
+    text = log.read_text(encoding="utf-8")
+    log.write_text(log_with_entry(text, label, message, dt.date.today().isoformat()), encoding="utf-8")
+
+def log_with_entry(text: str, label: str, message: str, today: str) -> str:
+    """The log text with one entry added under today's group."""
+    # Owner frontmatter and preamble stay as they are; entries go below the first H1.
+    front = re.match(r"^---\s*\n.*?\n---\s*\n", text, re.S)
+    head_end = front.end() if front else 0
+    heading = re.compile(r"^# .*\n", re.M).search(text, head_end)
+    if heading is None:
+        text = text[:head_end] + "# Update Log\n\n" + text[head_end:].lstrip()
+        insert_at = head_end + len("# Update Log\n")
+    else:
+        insert_at = heading.end()
+    line = f"* **{label}**: {message}"
+    head, body = text[:insert_at], text[insert_at:]
+    if re.search(rf"^## {today}\n", body, re.M):
+        # A callback keeps the message literal; a replacement string would expand \n and \1.
+        body = re.sub(rf"^## {today}\n", lambda _: f"## {today}\n{line}\n", body, count=1, flags=re.M)
+    else:
+        body = f"\n## {today}\n{line}\n" + body
+    return head + body
+
+# Private record of `repair` jobs (spec 0008 D3.1): backups, expected results and the
+# legacy -> twin pairs. Never shared; readers only trust verified pairs of switched jobs.
+REPAIR_DIR = Path(".history") / "sb-repair"
+REPAIR_STATES = ("started", "switched", "complete")
+PAIR_ROW_RE = re.compile(r"^\| `([^`|]+)` \| `([^`|]+)` \| ([a-z0-9._-]+) \| ([0-9a-f]{64}) \| ([0-9a-f]{64}) \| (new|reused) \|$")
+# `absent`: the file did not exist before the job (only a missing log.md, which repair creates).
+FILE_ROW_RE = re.compile(r"^\| `([^`|]+)` \| ([0-9a-f]{64}|absent) \| ([0-9a-f]{64}) \|$")
+
+def repair_jobs(vault: Path) -> list[dict]:
+    """Recorded repair jobs, oldest first. A folder without job.md never started changing content.
+
+    A record with an unknown state or a table row that does not parse is `damaged`: readers never
+    guess around it."""
+    base = vault / REPAIR_DIR
+    if not base.is_dir() or base.is_symlink():
+        return []
+    jobs = []
+    for folder in sorted(base.iterdir()):
+        record = folder / "job.md"
+        if folder.is_symlink() or not record.is_file() or record.is_symlink():
+            continue
+        lines = record.read_text(encoding="utf-8", errors="replace").splitlines()
+        field = {m.group(1): m.group(2) for m in (re.fullmatch(r"- (\w+): (\S+)", line) for line in lines) if m}
+        state = field.get("state")
+        rows = [line for line in lines if line.startswith("| `")]
+        pairs = [m.groups() for m in map(PAIR_ROW_RE.fullmatch, rows) if m]
+        files = [m.groups() for m in map(FILE_ROW_RE.fullmatch, rows) if m]
+        jobs.append({
+            "id": folder.name, "dir": folder, "record": record,
+            "state": state if state in REPAIR_STATES and len(pairs) + len(files) == len(rows) else "damaged",
+            "at": field.get("at", ""), "mapping": field.get("mapping", ""), "day": field.get("day", ""),
+            "pairs": pairs, "files": files,
+        })
+    return jobs
+
+# `verify` rewrites the frontmatter without the blank line after it; the captured text is unchanged.
+CAPTURE_TEXT_RE = re.compile(r"---\n(.*?\n)---\n\n?# ([^\r\n]+)\n\n", re.S)
+
+def verified_text(data: bytes) -> tuple[str, str] | None:
+    """(title, captured text) when a capture's stored bytes still hash to their content_sha256.
+
+    Read exactly as `capture` wrote it, line endings and final newline included."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    match = CAPTURE_TEXT_RE.match(text)
+    tail = text.rfind("\n\n## Original\n\n")
+    if not match or tail < match.end():
+        return None
+    body = text[match.end():tail]
+    if hashlib.sha256(body.encode("utf-8")).hexdigest() != _frontmatter_fields(
+            match.group(1).splitlines()).get("content_sha256"):
+        return None
+    return match.group(2), body
+
+def twin_digest(data: bytes) -> str:
+    """SHA-256 of a twin as `repair` wrote it: a later `verify` entry (and the blank line it may
+    leave in the frontmatter) is review state, not a change of the capture."""
+    match = re.match(rb"---\n(.*?)\n---\n", data, re.S)
+    if match:
+        kept, skipping = [], False
+        for line in match.group(1).split(b"\n"):
+            if line.startswith(b"verified:"):
+                skipping = True
+                continue
+            if skipping and line[:1] in (b" ", b"\t"):
+                continue
+            skipping = False
+            if line.strip():
+                kept.append(line)
+        # verify moves the blank line after the frontmatter into it; compare without it.
+        data = b"---\n" + b"\n".join(kept) + b"\n---\n" + data[match.end():].lstrip(b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+def repair_pair_valid(vault: Path, legacy: str, twin: str, source_id: str, content: str, twin_sha: str) -> bool:
+    """Both captures are regular files in the bundle whose actual text still has the recorded hash,
+    and the twin still has the bytes repair recorded (apart from verification)."""
+    data = {}
+    for rel in (legacy, twin):
+        path = vault / rel
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(vault):
+            return False
+        data[rel] = path.read_bytes()
+    old, new = verified_text(data[legacy]), verified_text(data[twin])
+    if old is None or new is None or old[1] != new[1] or hashlib.sha256(old[1].encode("utf-8")).hexdigest() != content:
+        return False
+    return (not _capture_fields(vault / legacy).get("source_id")
+            and _capture_fields(vault / twin).get("source_id") == source_id and twin_digest(data[twin]) == twin_sha)
+
+def damaged_repairs(vault: Path) -> list[dict]:
+    """Switched or complete jobs with a pair that no longer matches its record."""
+    vault = vault.resolve()
+    return [job for job in repair_jobs(vault) if job["state"] in ("switched", "complete")
+            and not all(repair_pair_valid(vault, a, b, c, d, e) for a, b, c, d, e, _ in job["pairs"])]
+
+def replaced_captures(vault: Path) -> dict[str, str]:
+    """Legacy capture -> portable twin (bundle-relative) of switched jobs whose every pair still verifies.
+
+    A damaged job hides nothing and supersedes nothing; doctor reports it to the owner."""
+    vault = vault.resolve()
+    damaged = {job["id"] for job in damaged_repairs(vault)}
+    return {legacy: twin for job in repair_jobs(vault) if job["state"] in ("switched", "complete")
+            and job["id"] not in damaged for legacy, twin, *_ in job["pairs"]}
+
+DEFAULT_SCHEMA = """# Wiki schema
+
+Owner-editable placement rules for this bundle. `sb init` and `sb index` never
+replace this file; agents read it before writing, and it overrides the
+second-brain skill where they differ. How to capture, compile, revise and cite
+is defined by that skill, not here.
+
+## Sources and history
+
+- `sources/YYYY-MM-DD/slug.md`: append-only source captures (`sb capture`).
+- `notes/YYYY-MM-DD/slug.md`: dated observations, decisions, failures and drafts.
+- `_raw/`: archived copies of newly received attachments or downloads that have
+  no permanent project location. Existing project files, including `data/`,
+  stay where they are and are referenced from `sources/`.
+- `personal/`: owner-authored notes; agents read them only on request and the
+  CLI never writes there.
+- Legacy flat notes and captures and a legacy `raw/` stay where they are.
+
+## Maintained wiki
+
+- `entities/`: concrete people, organizations, products, places or projects.
+- `concepts/`: abstract ideas, methods, patterns and mental models.
+- `references/`: current factual lookups such as API rules, prices or
+  specifications; not an individual source.
+- `topics/`: evolving cross-source syntheses of a theme.
+- `playbooks/`: repeatable procedures, not executable agent skills.
+
+## Owner conventions
+
+{language_rules}- Add placement rules, naming, tags or project IDs this bundle should follow.
+- Optionally note merge and split rules for compilation, e.g. one concept page per
+  mechanism, or concepts to keep separate.
+"""
+
+LANGUAGE_RE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{1,8})*")
+
+def language_rules(language: str = "", search_languages: tuple[str, ...] = ()) -> str:
+    """Owner-convention lines for a new schema; without options the earlier rule stays."""
+    if not language:
+        rules = "- Wiki language: follow the language of existing pages unless stated here.\n"
+    else:
+        rules = (f"- Wiki language: `{language}`. Write maintained pages in it and answer in the\n"
+                 "  language of the question; keep quotations, codes and column names as in the source.\n")
+    if search_languages:
+        rules += (f"- Search languages: {', '.join(f'`{code}`' for code in search_languages)}. Give maintained\n"
+                  "  pages aliases (`page --alias`) for the terms readers search in these languages;\n"
+                  "  aliases are search aids, not translations, and hide no results.\n")
+    return rules
+
+def create_bundle(vault: Path, language: str = "", search_languages: tuple[str, ...] = ()) -> None:
+    """Create missing OKF structure; existing files are never replaced (`init` only)."""
+    vault.mkdir(parents=True, exist_ok=True)
+    (vault / "notes").mkdir(exist_ok=True)
+    (vault / "sources").mkdir(exist_ok=True)
+    for folder in PAGE_FOLDERS.values():
+        (vault / folder).mkdir(exist_ok=True)
+    (vault / "personal").mkdir(exist_ok=True)
+    (vault / "_raw").mkdir(exist_ok=True)
+    schema = vault / "schema.md"
+    if not schema.exists():
+        rules = language_rules(language, search_languages)
+        schema.write_text(DEFAULT_SCHEMA.replace("{language_rules}", rules), encoding="utf-8")
+    index = vault / "index.md"
+    created = not index.exists()
+    if created:
+        index.write_text(
+            "---\nokf_version: \"0.2\"\n---\n\n"
+            f"# {vault.name} — Knowledge Index\n\n"
+            "## Curated\n\n<!-- Keep human-written entry points here. -->\n",
+            encoding="utf-8",
+        )
+    if not (vault / "log.md").exists():
+        (vault / "log.md").write_text("# Update Log\n", encoding="utf-8")
+    if created:
+        write_log(vault, "Initialization", f"Bundle created — {now_utc()} by {ACTOR}")
+
+SOURCE_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
+S3_RE = re.compile(r"s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/[^?#]+")
+MSGRAPH_RE = re.compile(r"msgraph:drives/[A-Za-z0-9!_.-]+/items/[A-Za-z0-9!_.-]+")
+
+def portable_source(source_id: str, address: str, version: str, project_root: Path) -> Path | None:
+    """Validate a portable capture (spec 0006 A2) before anything is written.
+
+    Returns the project file of a `repo:` address, else None. Messages name the rule,
+    never the value, so a signed URL or a credential cannot leak through an error.
+    """
+    if not SOURCE_ID_RE.fullmatch(source_id):
+        raise ValueError("--source-id must match [a-z0-9][a-z0-9._-]*, at most 80 characters")
+    # Opaque provider IDs (an S3 VersionId may hold / and +) are stored as JSON and shown in code spans.
+    if version and (len(version) > 1024 or "`" in version
+                    or any(c.isspace() or not c.isprintable() for c in version)):
+        raise ValueError("--source-version must be printable, without spaces or backticks, at most 1024 characters")
+    if "`" in address or any(not c.isprintable() or c.isspace() and c != " " for c in address):
+        raise ValueError("a portable --source must not contain backticks, tabs, line breaks or control characters")
+    if address.startswith("repo:"):
+        rel = address[5:]
+        if (not rel or rel.startswith("/") or "\\" in rel or rel != rel.strip()
+                or any(part in ("", ".", "..") for part in rel.split("/"))):
+            raise ValueError("repo: takes a normalized path relative to the project root, without '..'")
+        try:
+            root = project_root.resolve()
+            target = (root / rel).resolve()
+            inside = target.is_relative_to(root)
+            is_file = inside and target.is_file()
+        except (OSError, RuntimeError):  # Symlink loops and overlong names; the error text holds the path.
+            raise ValueError("repo: path cannot be resolved below the project root") from None
+        if not inside:
+            raise ValueError("repo: path leaves the project root")
+        if not is_file:
+            raise ValueError("repo: path is not a file below the project root; check --project-root")
+        return target
+    if " " in address:
+        raise ValueError("only repo: paths may contain spaces; encode them in URLs and keys")
+    if address.startswith("s3://"):
+        if not S3_RE.fullmatch(address):
+            raise ValueError("s3: use s3://<bucket>/<key> without query, fragment or credentials")
+        return None
+    if address.startswith("msgraph:"):
+        if not MSGRAPH_RE.fullmatch(address):
+            raise ValueError("msgraph: use msgraph:drives/<drive-id>/items/<item-id>")
+        return None
+    if address.startswith("https://"):
+        if "?" in address or "#" in address or ";" in address:
+            raise ValueError("https: a portable address must not contain a query, fragment or ';' "
+                             "parameters (signed, session or temporary links are not stored)")
+        try:
+            parts = urllib.parse.urlsplit(address)
+            host = parts.hostname
+        except ValueError:
+            raise ValueError("https: address is not a valid URL") from None
+        if "@" in parts.netloc:
+            raise ValueError("https: a portable address must not contain user credentials")
+        if not host:
+            raise ValueError("https: address needs a host")
+        return None
+    raise ValueError("a portable --source must start with repo:, s3://, msgraph:drives/ or https://")
+
+def deprecate(vault: Path, target: Path, successor_rel: str, successor_title: str) -> None:
+    """OKF claim update: retain the previous claim and mark it deprecated."""
+    text = target.read_text(encoding="utf-8")
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?", text, re.S)
+    if not m:
+        raise ValueError(f"deprecate: missing frontmatter: {target.name}")
+    meta = m.group(1)
+    # Modify only frontmatter, never body lines such as 'status: …'.
+    if re.search(r"^status:", meta, re.M):
+        meta = re.sub(r"^status:.*$", "status: deprecated", meta, count=1, flags=re.M)
+    else:
+        meta = "status: deprecated\n" + meta
+    # OKF §5.2: deprecation is a material change; update generated.at as well.
+    meta = re.sub(r"^generated:.*$", f"generated: {{ by: {ACTOR}, at: {now_utc()} }}",
+                  meta, count=1, flags=re.M)
+    text = f"---\n{meta}\n---\n" + text[m.end():]
+    text = text.rstrip("\n") + (
+        f"\n\nSuperseded by [{successor_title}]({successor_rel}) ({now_utc()}).\n"
+    )
+    target.write_text(text, encoding="utf-8")
+    rel = target.relative_to(vault.resolve())
+    write_log(vault, "Deprecation", f"`{rel}` -> `{successor_rel}` — {now_utc()} by {ACTOR}")
+
+def markdown_link(source: Path, target: Path, label: str) -> str:
+    rel = os.path.relpath(target, source.parent).replace(os.sep, "/")
+    rel = urllib.parse.quote(rel, safe="/-._~")
+    label = label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    return f"[{label}]({rel})"
+
+def source_link(vault: Path, note: Path, source: str, number: int, candidate: Path) -> str:
+    if not candidate.is_absolute():
+        candidate = vault / candidate
+    try:
+        target = candidate.resolve()
+    except OSError:
+        target = None
+    if target and target.is_relative_to(vault) and target.is_file():
+        return markdown_link(note, target, parse_note(target, vault)["title"])
+    if target and target.is_file() and source.startswith("file://"):
+        return f"[Source {number}](<{source.replace(' ', '%20').replace('>', '%3E')}>)"
+    if EXTERNAL_SCHEME_RE.match(source) and not source.startswith("file://"):
+        url = source.replace(" ", "%20").replace(">", "%3E")
+        return f"[Source {number}](<{url}>)"
+    raise ValueError(f"--source local file must exist inside the bundle: {source}")
+
+def project_origins(requested: Sequence[str], existing: str = "") -> list[str]:
+    """Explicit provenance only; never infer scope or project identity from cwd."""
+    projects = list(dict.fromkeys(
+        [p.strip() for p in existing.split(",") if p.strip()]
+        + list(requested)
+    ))
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", p) for p in projects):
+        raise ValueError("--origin-project must be a stable lowercase project ID, not a path or URL")
+    return projects
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def preserved_original(vault: Path, capture: Path, fields: dict[str, str], checksum: str) -> Path | None:
+    """Find a verified current or legacy archived original without relocating it."""
+    candidates = []
+    if fields.get("preserved_original"):
+        candidates.append(vault / fields["preserved_original"])
+    for folder in ("_raw", "raw"):
+        directory = vault / folder / capture.stem
+        if directory.is_dir():
+            candidates.extend(directory.iterdir())
+    for candidate in dict.fromkeys(candidates):
+        resolved = candidate.resolve()
+        if (any(resolved.is_relative_to(vault / folder) for folder in ("_raw", "raw"))
+                and resolved.is_file() and file_sha256(resolved) == checksum):
+            return resolved
+    return None
+
+HOOK_BLOCK = """## Second Brain (project knowledge)
+- Project knowledge lives in `{vault}/`. Before non-trivial work, recall from it with the
+  `second-brain` skill (its `search` command with `--vault {vault}`, run from the project root).
+- Load the `second-brain` skill before writing to the bundle; it owns the capture, compile and
+  revision workflow. Read `{vault}/schema.md` for this project's placement rules.
+"""
