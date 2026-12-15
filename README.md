@@ -1,28 +1,40 @@
 # Second Brain
 
 Local Markdown knowledge bundles with a rebuildable SQLite FTS5 index. Python 3.12+,
-standard library only. Git is required for sharing checks. This is a local build,
-not a published release.
+standard library only. Git is required for sharing checks.
 
 The CLI and its self-tests originate from [legout/skills at c9a8ebb](https://github.com/legout/skills/tree/c9a8ebb1d985f885edbec126649f26cadd321fcb/skills/tools-and-research/second-brain/scripts)
 (`sb.py` and `sb_lib/`, MIT; see LICENSE). The distribution provides `sb` and
-the `second_brain` import. Run `sb --version` or `sb --help` after installing the wheel.
+the `second_brain` import. Run `sb --version` or `sb --help` after installing.
 
-## Install from a trusted local wheel
+## Install
 
-Compare its SHA-256 with the independently supplied digest first. Choose the
-environment you need (Python 3.12+); neither command initializes a bundle.
+Install from this repository (not yet on PyPI); neither command initializes
+a bundle. Python 3.12+ with SQLite FTS5.
 
 ```sh
-# CLI for Native; put the tool bin directory on PATH
-uv tool install --offline /path/to/second_brain-0.1.0-py3-none-any.whl
+# CLI for the skill; put the tool bin directory on PATH
+uv tool install git+https://github.com/legout/second-brain
 sb --version
 # Library in an application's own environment, independent of the tool
-uv pip install --offline --python .venv/bin/python /path/to/second_brain-0.1.0-py3-none-any.whl
+uv pip install --python .venv/bin/python git+https://github.com/legout/second-brain
 ```
 
-The Portable skill includes the same wheel contents and needs neither
-installation. Keep the unpacked skill separate from your Markdown data.
+With pip: `pip install git+https://github.com/legout/second-brain`. A wheel built
+locally (see below) installs with `uv tool install dist/<wheel>`.
+
+## Skill
+
+The agent skill is not part of this repository. It lives in the
+[legout/skills](https://github.com/legout/skills) catalog and requires the installed
+CLI (`second-brain >=0.1.0,<0.2.0`); it never installs it:
+
+```sh
+npx skills add legout/skills --skill second-brain --global --agent pi --yes --copy
+```
+
+The catalog also offers **Portable**, a skill ZIP with the same package contents
+and no installation. Keep an unpacked skill separate from your Markdown data.
 
 ## Read an existing bundle
 
