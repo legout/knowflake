@@ -5,6 +5,10 @@ only when its matching Git tag exists.
 
 ## Unreleased
 
+## 0.2.1 - 2026-12-16
+
+- Published on PyPI as `knowflake`: added package metadata (author, project URLs, classifiers, keywords) and a publish workflow (`.github/workflows/publish.yml`) that builds on version tags, runs the selftest and unittest gates against the built wheel and uploads with the `PYPI_API_TOKEN` secret. No code changes.
+
 ## 0.2.0 - 2026-12-16
 
 - **Breaking:** renamed from `second-brain`. The distribution is `knowflake`, the import is
