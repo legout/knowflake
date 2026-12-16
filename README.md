@@ -8,6 +8,8 @@ The CLI and its self-tests originate from [legout/skills at c9a8ebb](https://git
 the `knowflake` import. Run `knowflake --version` or `knowflake --help` after installing.
 Formerly `second-brain`; renamed in 0.2.0.
 
+For proposed changes, see the [design notes on document intake and citation](project/handoff.md). The commands below describe the current package.
+
 ## Install
 
 Install from this repository (not yet on PyPI); neither command initializes
