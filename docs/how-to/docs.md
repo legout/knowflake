@@ -16,3 +16,6 @@ uv run --no-project --with zensical zensical build --strict
 ```
 
 The generated site is not committed. These commands do not publish it.
+Changes to the documentation and Zensical configuration on `main` are built
+and published to [GitHub Pages](https://legout.github.io/knowflake/) by the
+`Deploy documentation` workflow.

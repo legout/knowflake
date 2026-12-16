@@ -30,7 +30,8 @@ knowflake --vault knowledge add "Meeting notes" --body "Review the schedule on F
 knowflake --vault knowledge search "schedule"
 ```
 
-See the [first bundle tutorial](docs/tutorials/first-bundle.md),
+Visit the [documentation site](https://legout.github.io/knowflake/) or see the
+[first bundle tutorial](docs/tutorials/first-bundle.md),
 [how-to guides](docs/index.md), [CLI reference](docs/reference/cli.md),
 [Python API reference](docs/reference/python.md), and
 [bundle concepts](docs/explanation/bundles.md).

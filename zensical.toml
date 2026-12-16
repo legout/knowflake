@@ -1,5 +1,6 @@
 [project]
 site_name = "Knowflake"
+site_url = "https://legout.github.io/knowflake/"
 site_description = "Documentation for source-grounded Markdown knowledge bundles"
 repo_url = "https://github.com/legout/knowflake"
 nav = [
