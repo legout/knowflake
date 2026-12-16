@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import second_brain as sb
+import knowflake as sb
 
 
 class BundleChecks(unittest.TestCase):
@@ -64,7 +64,7 @@ class BundleChecks(unittest.TestCase):
             subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
 
         def cli():
-            return subprocess.run(["sb", "--vault", str(self.root), "lint", "--share"],
+            return subprocess.run(["knowflake", "--vault", str(self.root), "lint", "--share"],
                                   capture_output=True, text=True)
 
         git("init", "-q")
@@ -98,7 +98,7 @@ class BundleChecks(unittest.TestCase):
             self.bundle.dedup(2)
         for name, title in (("a", "Larch"), ("b", "Birch")):
             self.put(f"notes/{name}.md", f"---\ntype: observation\n---\n# {title}\n\nOne two three four")
-        subprocess.run(["sb", "--vault", str(self.root), "index"], check=True, capture_output=True)
+        subprocess.run(["knowflake", "--vault", str(self.root), "index"], check=True, capture_output=True)
         self.assertEqual(self.bundle.dedup(), [("notes/a.md", "notes/b.md", 1.0)])
         result = self.bundle.eval(cases)
         self.assertEqual(result.ranks, [1, None])

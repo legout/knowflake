@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from second_brain import Bundle
+from knowflake import Bundle
 
 
 class WritingTest(unittest.TestCase):
@@ -22,7 +22,7 @@ class WritingTest(unittest.TestCase):
 
     def cli(self, *args, body=None):
         return subprocess.run(
-            ["sb", "--vault", str(self.vault), *args],
+            ["knowflake", "--vault", str(self.vault), *args],
             input=body, capture_output=True, text=True, check=True, timeout=15,
         ).stdout
 
@@ -40,7 +40,7 @@ class WritingTest(unittest.TestCase):
             return bundle.capture("Regeln", text, source_id="rules", source="repo:rules.md",
                                   source_version=version, scope="full").path
 
-        with contextlib.chdir(self.vault), patch.dict(os.environ, SECOND_BRAIN_DIR=str(self.root)):
+        with contextlib.chdir(self.vault), patch.dict(os.environ, KNOWFLAKE_DIR=str(self.root)):
             old = capture("v1", 12)
             new = capture("v2", 15)
         self.assertNotEqual(old, new)

@@ -336,7 +336,7 @@ def lint_counts(report: LintReport) -> Counter[str]:
 
 
 def print_lint_summary(counts: Counter[str]) -> None:
-    print(f"[sb] lint: {counts['broken']} broken links, {counts['citation']} invalid evidence anchor(s), "
+    print(f"[knowflake] lint: {counts['broken']} broken links, {counts['citation']} invalid evidence anchor(s), "
           f"{counts['relation']} invalid relation(s), {counts['wikilink']} unsupported wikilinks, "
           f"{counts['index']} index drift, FTS {'drift' if counts['fts'] else 'current'}, "
           f"{counts['untyped']} without type, {counts['status'] + counts['stale_after']} invalid metadata, "
@@ -374,9 +374,9 @@ def cmd_lint(vault: Path, fix: bool) -> int:
         before, rebuilt, report = fix_indexes(vault)
         if rebuilt is not None:
             print_lint(before)
-            print("[sb] --fix: rebuilding generated indexes and FTS; source notes are unchanged")
+            print("[knowflake] --fix: rebuilding generated indexes and FTS; source notes are unchanged")
             print_index(vault, rebuilt)
-            print("[sb] --fix: rechecking after the rebuild")
+            print("[knowflake] --fix: rechecking after the rebuild")
     else:
         report = lint_findings(vault)
     print_lint(report)
@@ -401,7 +401,7 @@ def orphan_findings(vault: Path) -> Orphans:
 def cmd_orphans(vault: Path) -> int:
     captures, others = orphan_findings(vault.resolve())
     hint = " (capture is not integration; compile or defer explicitly)" if captures else ""
-    print(f"[sb] {len(captures) + len(others)} orphan(s) without inbound links: "
+    print(f"[knowflake] {len(captures) + len(others)} orphan(s) without inbound links: "
           f"{len(captures)} capture(s) not cited by any note or page{hint}")
     for p in captures:
         print(f"    capture: {p}")
@@ -494,7 +494,7 @@ def check_share(path: str | Path, *, project_root: str | Path | None = None) -> 
     start = f"{prefix}/" if prefix else ""
     bundle = {path[len(start):]: entry for path, entry in entries.items() if path.startswith(start)}
     if "index.md" not in bundle and "schema.md" not in bundle:
-        raise ValueError("the Git index holds no second-brain bundle here; stage its index.md or schema.md")
+        raise ValueError("the Git index holds no knowflake bundle here; stage its index.md or schema.md")
     blockers: set[tuple[str, str]] = set()
     hints: set[tuple[str, str]] = set()
     readable, archive_texts = [], []
@@ -603,8 +603,8 @@ def cmd_share(vault: Path, project_root: str | None) -> int:
         root = Path(project_root).expanduser().resolve() if project_root else None
         blockers, hints, count = check_share(vault, project_root=root)
     except ValueError as exc:
-        sys.exit(f"[sb] lint --share: {exc}")
-    print(f"[sb] lint --share: {len(blockers)} blocker(s), {len(hints)} hint(s) in {count} tracked bundle "
+        sys.exit(f"[knowflake] lint --share: {exc}")
+    print(f"[knowflake] lint --share: {len(blockers)} blocker(s), {len(hints)} hint(s) in {count} tracked bundle "
           "file(s); checked the Git index, not the working tree")
     private = sum(kind == "personal" for _, kind in blockers)
     if private:  # Even a personal file name may be private; report the count only.
@@ -614,7 +614,7 @@ def cmd_share(vault: Path, project_root: str | None) -> int:
             print(f"    blocker: {rel} — {SHARE_BLOCKERS[kind]}")
     for rel, kind in hints:
         print(f"    hint: {rel} — {SHARE_HINTS[kind]}")
-    print("[sb] not checked: Git history, secrets in text, source rights; a human owner reviews before merge")
+    print("[knowflake] not checked: Git history, secrets in text, source rights; a human owner reviews before merge")
     return 1 if blockers else 0
 
 def shingles(text: str, n: int = 3) -> set[tuple[str, ...]]:
@@ -664,9 +664,9 @@ def cmd_dedup(vault: Path, threshold: float) -> int:
     try:
         pairs = duplicate_pairs(vault, threshold)
     except ValueError as exc:
-        sys.exit(f"[sb] {exc}")
+        sys.exit(f"[knowflake] {exc}")
     for first, second, similarity in pairs:
         print(f"    {similarity:.0%}  {first}  ~  {second}")
-    print(f"[sb] {len(pairs)} duplicate pair(s) >= {threshold:.0%} similarity "
+    print(f"[knowflake] {len(pairs)} duplicate pair(s) >= {threshold:.0%} similarity "
           "(resolve by supersession, not deletion)")
     return 0

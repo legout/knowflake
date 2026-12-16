@@ -5,6 +5,18 @@ only when its matching Git tag exists.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-16
+
+- **Breaking:** renamed from `second-brain`. The distribution is `knowflake`, the import is
+  `knowflake`, and the CLI is `knowflake` (log prefix `[knowflake]`). New entries record
+  `knowflake/1.0` as the actor.
+- The default personal bundle is `~/knowflake` instead of `~/second-brain`; set
+  `KNOWFLAKE_DIR` instead of `SECOND_BRAIN_DIR`. Existing bundles stay valid: move the
+  directory or set the variable to keep using them.
+- The project hook written by `init` now points at the `knowflake` CLI itself. The catalog
+  skill `second-brain` in legout/skills is independent of this package and ships its own CLI;
+  do not mix writers on one bundle.
+
 ## 0.1.0 - 2026-12-15
 
 - Initial release. `second-brain` provides the `sb` CLI and the

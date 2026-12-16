@@ -581,7 +581,7 @@ def twin_bytes(root: Path, twin: dict, previous: dict | None, sid: str, address:
 
 def job_record(job_id: str, state: str, at: str, day: str, mapping: str, pairs: list, files: list) -> str:
     lines = [f"# Repair job {job_id}", "",
-             "Private record of `sb repair`: backups, expected results and the legacy -> twin pairs. "
+             "Private record of `knowflake repair`: backups, expected results and the legacy -> twin pairs. "
              "Keep it with the local history; never share it or edit it by hand.", "",
              f"- state: {state}", f"- at: {at}", f"- day: {day}", f"- mapping: {mapping}", "",
              "## Pairs", "", "| Legacy capture | Portable twin | Source ID | Text SHA-256 | Twin SHA-256 | Twin |",
@@ -609,7 +609,7 @@ def plan_lines(report: RepairReport, applying: bool) -> list[str]:
     """The plan as report lines: bundle-relative paths, counts and categories, never source values."""
     chains = report.chains
     counts = {s: sum(c.state == s for c in chains) for s in ("open", "confirmed", "migrated")}
-    lines = [f"[sb] repair {'plan' if applying else 'dry run'}: {len(chains)} legacy chain(s): {counts['open']} open, "
+    lines = [f"[knowflake] repair {'plan' if applying else 'dry run'}: {len(chains)} legacy chain(s): {counts['open']} open, "
              f"{counts['confirmed']} confirmed, {counts['migrated']} migrated" + ("" if applying else "; nothing changed")]
     if report.interrupted_job:
         lines.append(f"    interrupted job {report.interrupted_job}: --apply with the same mapping resumes it")
@@ -809,30 +809,30 @@ def cmd_repair(vault: Path, mapping: str | None, write_to: str | None, apply: bo
     path = Path(mapping).expanduser() if mapping else None
     if write_to:
         count = write_mapping(vault, root, Path(write_to).expanduser(), path)
-        print(f"[sb] repair: wrote a private mapping template with {count} chain(s); it holds "
+        print(f"[knowflake] repair: wrote a private mapping template with {count} chain(s); it holds "
               "local addresses, keep it outside Git. Fill source_id, check address, set confirmed")
         return 0
     report = repair_bundle(vault, root, path, apply=apply)
     print("\n".join(plan_lines(report, apply)))
     if report.blockers:
-        print("[sb] repair: blocked; nothing was written" if apply else "[sb] repair: blocked; resolve before --apply")
+        print("[knowflake] repair: blocked; nothing was written" if apply else "[knowflake] repair: blocked; resolve before --apply")
         return 1
     if not apply:
         return 0
     if report.state == "unchanged":
-        print("[sb] repair: nothing to do; no backup, log entry or index written")
+        print("[knowflake] repair: nothing to do; no backup, log entry or index written")
         return 0
     if report.lint_counts is not None:
         print_lint_summary(report.lint_counts)
     for problem in report.problems:
         print(f"    problem: {problem}")
     if report.diagnosis is None:
-        print(f"[sb] repair: {report.state}; the job is recorded as interrupted, rerun the same command after the fix")
+        print(f"[knowflake] repair: {report.state}; the job is recorded as interrupted, rerun the same command after the fix")
         return 1
     pairs = sum(len(chain.twins) for chain in report.chains)
-    print(f"[sb] repair: complete; {pairs} pair(s) recorded privately under {REPAIR_DIR.as_posix()}/")
+    print(f"[knowflake] repair: complete; {pairs} pair(s) recorded privately under {REPAIR_DIR.as_posix()}/")
     actions, hints = report.diagnosis
-    print(f"[sb] repair: doctor now reports {len(actions)} action(s), {len(hints)} hint(s)")
+    print(f"[knowflake] repair: doctor now reports {len(actions)} action(s), {len(hints)} hint(s)")
     for action in actions:
         print(f"    action: {action}")
     return 0

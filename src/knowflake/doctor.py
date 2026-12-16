@@ -215,8 +215,8 @@ def cmd_doctor(vault: Path) -> int:
     try:
         actions, hints = doctor_findings(vault)
     except (OSError, ValueError, RuntimeError):
-        sys.exit("[sb] doctor: cannot inspect bundle safely; check permissions, symlinks and file formats")
-    print(f"[sb] doctor: {len(actions)} action(s), {len(hints)} hint(s)")
+        sys.exit("[knowflake] doctor: cannot inspect bundle safely; check permissions, symlinks and file formats")
+    print(f"[knowflake] doctor: {len(actions)} action(s), {len(hints)} hint(s)")
     for action in actions:
         print(f"    action: {action}")
     for hint in hints:

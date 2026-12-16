@@ -59,7 +59,7 @@ VALID_STATUS = ("draft", "stable", "deprecated")
 
 VALID_TYPES = ("observation", "decision", "insight", "failure", "reference")
 
-ACTOR = "second-brain/1.0"
+ACTOR = "knowflake/1.0"
 
 LINK_RE = re.compile(
     r"(?<!!)\[(?P<label>(?:\\.|[^\\\]])+)\]\(\s*"
@@ -113,13 +113,13 @@ def write_lock(vault: Path):
     """Do not recreate a removed bundle through an old handle."""
     with vault_lock(vault):
         if not is_bundle(vault):
-            raise FileNotFoundError(f"Not a Second Brain bundle: {vault}")
+            raise FileNotFoundError(f"Not a Knowflake bundle: {vault}")
         yield
 
 
 def vault_root() -> Path:
-    env = os.environ.get("SECOND_BRAIN_DIR", "").strip()
-    return Path(env).expanduser() if env else Path.home() / "second-brain"
+    env = os.environ.get("KNOWFLAKE_DIR", "").strip()
+    return Path(env).expanduser() if env else Path.home() / "knowflake"
 
 def now_utc() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -339,7 +339,7 @@ def strip_superseded_footer(text: str) -> str:
     return text.rstrip()[: text.rstrip().rfind("\n")] if superseded_by_link(text) else text
 
 def heading_anchor(heading: str) -> str:
-    """Second Brain anchor rule (spec 0006 B1): trim, lowercase, keep letters, digits,
+    """Knowflake anchor rule (spec 0006 B1): trim, lowercase, keep letters, digits,
     spaces, '-' and '_', then turn every space into '-'."""
     kept = "".join(c for c in heading.strip().lower() if c.isalnum() or c in " -_")
     return kept.replace(" ", "-")
@@ -654,14 +654,14 @@ def replaced_captures(vault: Path) -> dict[str, str]:
 
 DEFAULT_SCHEMA = """# Wiki schema
 
-Owner-editable placement rules for this bundle. `sb init` and `sb index` never
+Owner-editable placement rules for this bundle. `knowflake init` and `knowflake index` never
 replace this file; agents read it before writing, and it overrides the
-second-brain skill where they differ. How to capture, compile, revise and cite
+knowflake skill where they differ. How to capture, compile, revise and cite
 is defined by that skill, not here.
 
 ## Sources and history
 
-- `sources/YYYY-MM-DD/slug.md`: append-only source captures (`sb capture`).
+- `sources/YYYY-MM-DD/slug.md`: append-only source captures (`knowflake capture`).
 - `notes/YYYY-MM-DD/slug.md`: dated observations, decisions, failures and drafts.
 - `_raw/`: archived copies of newly received attachments or downloads that have
   no permanent project location. Existing project files, including `data/`,
@@ -867,9 +867,9 @@ def preserved_original(vault: Path, capture: Path, fields: dict[str, str], check
             return resolved
     return None
 
-HOOK_BLOCK = """## Second Brain (project knowledge)
-- Project knowledge lives in `{vault}/`. Before non-trivial work, recall from it with the
-  `second-brain` skill (its `search` command with `--vault {vault}`, run from the project root).
-- Load the `second-brain` skill before writing to the bundle; it owns the capture, compile and
-  revision workflow. Read `{vault}/schema.md` for this project's placement rules.
+HOOK_BLOCK = """## Knowflake (project knowledge)
+- Project knowledge lives in `{vault}/`. Before non-trivial work, recall from it:
+  `knowflake --vault {vault} search "<terms>" -n 5`, run from the project root.
+- Read `{vault}/schema.md` for this project's placement rules. Write to the bundle only with
+  the owner's permission.
 """

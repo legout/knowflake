@@ -416,7 +416,7 @@ def pending_capture_note(vault: Path) -> str:
     pending = len(uncited_captures(vault))
     if not pending:
         return ""
-    return (f"\n[sb] {pending} capture(s) in this bundle are not cited by any note or page; "
+    return (f"\n[knowflake] {pending} capture(s) in this bundle are not cited by any note or page; "
             "compile supported findings or defer explicitly")
 
 def capture_frontmatter(at: str, scope: str, address: str, body_hash: str, original_hash: str,
@@ -617,14 +617,14 @@ def read_retract_value() -> str:
         try:
             value = sys.stdin.buffer.read().decode("utf-8")
         except UnicodeDecodeError:
-            sys.exit("[sb] retract: input is not valid UTF-8")
+            sys.exit("[knowflake] retract: input is not valid UTF-8")
     # A pipe or echo appends one line ending; it is not part of the value.
     for ending in (chr(13) + chr(10), chr(10)):
         if value.endswith(ending):
             value = value[: -len(ending)]
             break
     if not value.strip() or value != value.strip():
-        sys.exit("[sb] retract: value must be nonempty and without surrounding whitespace")
+        sys.exit("[knowflake] retract: value must be nonempty and without surrounding whitespace")
     return value
 
 def retract_scan(vault: Path, value: str) -> tuple[dict, dict, list, list]:
@@ -650,7 +650,7 @@ def retract_scan(vault: Path, value: str) -> tuple[dict, dict, list, list]:
         try:
             data = path.read_bytes()
         except OSError as exc:
-            sys.exit(f"[sb] retract: cannot read {path.relative_to(vault)}: {exc}")
+            sys.exit(f"[knowflake] retract: cannot read {path.relative_to(vault)}: {exc}")
         count = sum(data.count(needle) for needle in encoded)
         if not count:
             continue
@@ -684,7 +684,7 @@ def cmd_retract(vault: Path, value: str, apply: bool) -> int:
     vault = vault.resolve()
     texts, rewritten, untouched, named = retract_scan(vault, value)
     if not apply:
-        print(f"[sb] retract dry-run: {len(texts)} text file(s), {len(untouched)} binary file(s), "
+        print(f"[knowflake] retract dry-run: {len(texts)} text file(s), {len(untouched)} binary file(s), "
               f"{len(named)} path name(s) contain the value; nothing changed")
         for path, count in texts.items():
             print(f"    {count}  {retract_path(vault, path, value)}")
@@ -707,7 +707,7 @@ def cmd_retract(vault: Path, value: str, apply: bool) -> int:
     for path in list(texts) + untouched + named:
         print(f"    remains: {retract_path(vault, path, value)}")
     remaining = len(texts) + len(untouched) + len(named)
-    print(f"[sb] retract --apply: {len(rewritten)} text file(s) rewritten, {remaining} location(s) remain")
+    print(f"[knowflake] retract --apply: {len(rewritten)} text file(s) rewritten, {remaining} location(s) remain")
     return 0 if not remaining else 1
 
 def init_languages(language: str | None, search_languages: Sequence[str] | None) -> tuple[str, tuple[str, ...]]:

@@ -1,4 +1,4 @@
-"""Second Brain: read and maintain a source-grounded Markdown bundle."""
+"""Knowflake: read and maintain a source-grounded Markdown bundle."""
 
 from .common import IncompleteBundleError
 from .doctor import Diagnosis, Diagnostic

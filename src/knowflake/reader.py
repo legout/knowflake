@@ -108,7 +108,7 @@ class Bundle:
         self._root = Path(path).resolve()
         self._project_root = Path(project_root).resolve() if project_root is not None else self._root.parent
         if not is_bundle(self._root):
-            raise FileNotFoundError(f"Not a Second Brain bundle: {self._root}")
+            raise FileNotFoundError(f"Not a Knowflake bundle: {self._root}")
 
     @classmethod
     def init(cls, path: str | Path, *, language: str | None = None,

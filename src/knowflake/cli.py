@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""sb — second-brain CLI: OKF v0.2 Markdown bundle plus a rebuildable SQLite FTS5 index.
+"""knowflake — knowflake CLI: OKF v0.2 Markdown bundle plus a rebuildable SQLite FTS5 index.
 
 Stdlib only. Markdown is the source of truth; directory index.md blocks and
-index.db are generated views that `index` rebuilds. Run `sb <command> --help`
+index.db are generated views that `index` rebuilds. Run `knowflake <command> --help`
 for flags.
 """
 
@@ -49,7 +49,7 @@ def read_body(body_file: str) -> str:
         data = sys.stdin.buffer.read() if body_file == "-" else Path(body_file).expanduser().read_bytes()
         return data.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        sys.exit(f"[sb] cannot read --body-file {body_file}: {exc}")
+        sys.exit(f"[knowflake] cannot read --body-file {body_file}: {exc}")
 
 
 def cmd_init(vault: Path, language: str | None = None, search_languages: str | None = None) -> int:
@@ -57,25 +57,25 @@ def cmd_init(vault: Path, language: str | None = None, search_languages: str | N
     codes = search_languages.split(",") if search_languages is not None else None
     report = initialize(vault, language, codes)
     if report is None:
-        print(f"[sb] {vault} is already a bundle; nothing written. State the wiki and search "
+        print(f"[knowflake] {vault} is already a bundle; nothing written. State the wiki and search "
               "languages under 'Owner conventions' in its schema.md")
         return 0
-    print(f"[sb] OKF v0.2 bundle ready: {vault}")
+    print(f"[knowflake] OKF v0.2 bundle ready: {vault}")
     try:
         hook_vault = vault.relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
         # A bundle outside the project (e.g. the global one) needs no project hook;
         # an absolute path would not survive another checkout or machine.
-        print("[sb] Bundle is outside the current directory; no project AGENTS.md hook printed.")
+        print("[knowflake] Bundle is outside the current directory; no project AGENTS.md hook printed.")
     else:
-        print("[sb] Add this block to the project's AGENTS.md:\n")
+        print("[knowflake] Add this block to the project's AGENTS.md:\n")
         print(HOOK_BLOCK.format(vault=hook_vault))
     return print_index(vault, report)
 
 
 def show_write(vault: Path, result: WriteResult, label: str, suffix: str = "") -> int:
     vault = vault.resolve()
-    print(f"[sb] {label}: {vault / result.path}{suffix}")
+    print(f"[knowflake] {label}: {vault / result.path}{suffix}")
     return print_index(vault, result.index) if result.index else 0
 
 
@@ -132,7 +132,7 @@ def cmd_capture(vault: Path, args: argparse.Namespace) -> int:
 
 def cmd_verify(vault: Path, rel: str, by: str) -> int:
     result = Bundle(vault).verify(str(bundle_path(vault.resolve(), rel)), by=by)
-    print(f"[sb] verified: {rel} (by {by.strip()})")
+    print(f"[knowflake] verified: {rel} (by {by.strip()})")
     return print_index(vault.resolve(), result.index) if result.index else 0
 
 
@@ -176,9 +176,9 @@ def cmd_pages(vault: Path, action: str, file: str, expected: str | None) -> int:
 
 
 def main() -> int:
-    vault_help = "Bundle path (default: $SECOND_BRAIN_DIR or ~/second-brain)"
-    ap = argparse.ArgumentParser(prog="sb", description="second-brain CLI (OKF v0.2 + sqlite FTS5)")
-    ap.add_argument("--version", action="version", version=f"second-brain {version('second-brain')}")
+    vault_help = "Bundle path (default: $KNOWFLAKE_DIR or ~/knowflake)"
+    ap = argparse.ArgumentParser(prog="knowflake", description="knowflake CLI (OKF v0.2 + sqlite FTS5)")
+    ap.add_argument("--version", action="version", version=f"knowflake {version('knowflake')}")
     ap.add_argument("--vault", help=vault_help)
     # Accept --vault after the subcommand too; SUPPRESS keeps a top-level value.
     vault_flag = argparse.ArgumentParser(add_help=False)
@@ -306,21 +306,21 @@ def main() -> int:
         vault = Path(args.vault).expanduser() if args.vault else vault_root()
         if args.cmd == "doctor":
             if not is_bundle(vault):
-                sys.exit("[sb] doctor: no bundle here; check --vault")
+                sys.exit("[knowflake] doctor: no bundle here; check --vault")
             return cmd_doctor(vault)
     except (OSError, RuntimeError, ValueError):
         if args.cmd == "doctor":
-            sys.exit("[sb] doctor: cannot open bundle; check --vault and permissions")
+            sys.exit("[knowflake] doctor: cannot open bundle; check --vault and permissions")
         raise
     if args.cmd == "selftest":
         if args.vault:
-            sys.exit("[sb] selftest uses temporary bundles; drop --vault")
+            sys.exit("[knowflake] selftest uses temporary bundles; drop --vault")
         from .selftest import cmd_selftest
         return cmd_selftest()
     # lint --share judges the Git index, so the working tree's bundle markers do not decide.
     if args.cmd != "init" and not (args.cmd == "lint" and args.share) and not is_bundle(vault):
-        sys.exit(f"[sb] no second-brain bundle at {vault}; check --vault and the working directory, "
-                 f"or create it once with: sb --vault {vault} init")
+        sys.exit(f"[knowflake] no knowflake bundle at {vault}; check --vault and the working directory, "
+                 f"or create it once with: knowflake --vault {vault} init")
     handler = {
         "init": lambda: cmd_init(vault, args.language, args.search_languages),
         "index": lambda: print_index(vault.resolve(), Bundle(vault).index()),
@@ -347,16 +347,16 @@ def main() -> int:
     if args.cmd == "retract":
         args.retract_value = read_retract_value()  # Same reason: read stdin before the lock.
     if args.cmd == "lint" and (args.share and args.fix or args.project_root and not args.share):
-        sys.exit("[sb] lint: --share is read-only (no --fix); --project-root needs --share")
+        sys.exit("[knowflake] lint: --share is read-only (no --fix); --project-root needs --share")
     if args.cmd == "repair" and (args.apply and not args.mapping or args.apply and args.write_mapping):
-        sys.exit("[sb] repair: --apply needs --mapping and cannot be combined with --write-mapping")
+        sys.exit("[knowflake] repair: --apply needs --mapping and cannot be combined with --write-mapping")
     try:
         if args.cmd == "retract":
             with vault_lock(vault):
                 return handler()
         return handler()
     except (ValueError, OSError, RuntimeError) as exc:
-        sys.exit(f"[sb] {args.cmd}: {exc}")
+        sys.exit(f"[knowflake] {args.cmd}: {exc}")
 
 
 if __name__ == "__main__":

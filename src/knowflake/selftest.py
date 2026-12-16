@@ -1,4 +1,4 @@
-"""Temporary-bundle integration checks for the Second Brain CLI."""
+"""Temporary-bundle integration checks for the Knowflake CLI."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ from .maintenance import (
 def _ns(**kw):
     return argparse.Namespace(**kw)
 
-CLI = (sys.executable, "-I", "-m", "second_brain.cli")
+CLI = (sys.executable, "-I", "-m", "knowflake.cli")
 
 
 def index_order_check() -> bool:
@@ -292,9 +292,9 @@ def init_hook_check(root: Path) -> bool:
                             cwd=project, text=True, capture_output=True)
     outside = subprocess.run([*CLI, "--vault", str(root / "elsewhere"), "init"],
                              cwd=project, text=True, capture_output=True)
-    hook = inside.stdout.split("AGENTS.md:", 1)[-1].split("[sb] ", 1)[0]
+    hook = inside.stdout.split("AGENTS.md:", 1)[-1].split("[knowflake] ", 1)[0]
     return (inside.returncode == outside.returncode == 0
-            and "`knowledge/schema.md`" in hook and "second-brain" in hook
+            and "`knowledge/schema.md`" in hook and "knowflake" in hook
             and "/" + root.name not in hook and "sb.py" not in hook
             and "AGENTS.md:" not in outside.stdout and "no project AGENTS.md hook" in outside.stdout)
 
@@ -1314,7 +1314,7 @@ def repair_checks(root: Path) -> dict[str, bool]:
             and f"code `<{uri_e}>` and `[q](<{uri_e}>)`" in owner_text and f"```text\n<{uri_e}>\n```" in owner_text),
         "repair refuses symlinked write paths, completes only after lint and prints no values": (
             redirected.returncode != 0 and no_redirect and lint_blocked.returncode == 1
-            and state_after_lint == ["switched"] and "[sb] lint:" in lint_blocked.stdout
+            and state_after_lint == ["switched"] and "[knowflake] lint:" in lint_blocked.stdout
             and restored.returncode == 1 and restored_kept and state_restored == ["switched"]
             and "changed by someone else" in restored.stdout
             and "weird" not in edge_out and str(edge) not in edge_out and "file:" not in edge_out),
@@ -2800,6 +2800,6 @@ def cmd_selftest() -> int:
         checks["tied search ranks retain Path ordering"] = index_order_check()
         failed = [k for k, v in checks.items() if not v]
         if failed:
-            sys.exit(f"[sb] selftest FAILED: {failed}\n{out}")
-    print(f"[sb] selftest OK ({len(checks)} checks: init/add/idea/verify/cli/capture/supersede/search/eval/lint/orphans/dedup/coverage/retract/log)")
+            sys.exit(f"[knowflake] selftest FAILED: {failed}\n{out}")
+    print(f"[knowflake] selftest OK ({len(checks)} checks: init/add/idea/verify/cli/capture/supersede/search/eval/lint/orphans/dedup/coverage/retract/log)")
     return 0

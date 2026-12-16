@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from second_brain import Bundle
+from knowflake import Bundle
 
 
 class ReadingTest(unittest.TestCase):
@@ -24,7 +24,7 @@ class ReadingTest(unittest.TestCase):
 
     def sb(self, *args, body=None):
         return subprocess.run(
-            ["sb", "--vault", str(self.vault), *args],
+            ["knowflake", "--vault", str(self.vault), *args],
             input=body, capture_output=True, text=True, check=True,
         ).stdout
 
@@ -114,7 +114,7 @@ class ReadingTest(unittest.TestCase):
         (other / old).parent.mkdir(parents=True)
         (other / old).write_text("## First\nOther", encoding="utf-8")
         (other / "index.md").touch()
-        with contextlib.chdir(other), patch.dict(os.environ, SECOND_BRAIN_DIR=str(other)):
+        with contextlib.chdir(other), patch.dict(os.environ, KNOWFLAKE_DIR=str(other)):
             self.assertEqual(bundle.resolve(old + "#first").text, "Orchard in A")
             self.assertEqual(bundle.read("references/garden.md").relations, [("depends_on", old)])
             with self.assertRaises(ValueError):

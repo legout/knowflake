@@ -1,11 +1,12 @@
-# Second Brain
+# Knowflake
 
 Local Markdown knowledge bundles with a rebuildable SQLite FTS5 index. Python 3.12+,
 standard library only. Git is required for sharing checks.
 
 The CLI and its self-tests originate from [legout/skills at c9a8ebb](https://github.com/legout/skills/tree/c9a8ebb1d985f885edbec126649f26cadd321fcb/skills/tools-and-research/second-brain/scripts)
-(`sb.py` and `sb_lib/`, MIT; see LICENSE). The distribution provides `sb` and
-the `second_brain` import. Run `sb --version` or `sb --help` after installing.
+(`sb.py` and `sb_lib/`, MIT; see LICENSE). The distribution provides `knowflake` and
+the `knowflake` import. Run `knowflake --version` or `knowflake --help` after installing.
+Formerly `second-brain`; renamed in 0.2.0.
 
 ## Install
 
@@ -13,33 +14,25 @@ Install from this repository (not yet on PyPI); neither command initializes
 a bundle. Python 3.12+ with SQLite FTS5.
 
 ```sh
-# CLI for the skill; put the tool bin directory on PATH
-uv tool install git+https://github.com/legout/second-brain
-sb --version
+# CLI; put the tool bin directory on PATH
+uv tool install git+https://github.com/legout/knowflake
+knowflake --version
 # Library in an application's own environment, independent of the tool
-uv pip install --python .venv/bin/python git+https://github.com/legout/second-brain
+uv pip install --python .venv/bin/python git+https://github.com/legout/knowflake
 ```
 
-With pip: `pip install git+https://github.com/legout/second-brain`. A wheel built
+With pip: `pip install git+https://github.com/legout/knowflake`. A wheel built
 locally (see below) installs with `uv tool install dist/<wheel>`.
 
 ## Skill
 
-The agent skill is not part of this repository. It lives in the
-[legout/skills](https://github.com/legout/skills) catalog and requires the installed
-CLI (`second-brain >=0.1.0,<0.2.0`); it never installs it:
-
-```sh
-npx skills add legout/skills --skill second-brain --global --agent pi --yes --copy
-```
-
-The catalog also offers **Portable**, a skill ZIP with the same package contents
-and no installation. Keep an unpacked skill separate from your Markdown data.
+The agent skill in [legout/skills](https://github.com/legout/skills) (`second-brain`) is
+independent of this package and ships its own CLI. Do not mix writers on one bundle.
 
 ## Read an existing bundle
 
 ```python
-from second_brain import Bundle
+from knowflake import Bundle
 
 bundle = Bundle("knowledge")
 for hit in bundle.search("Fristen", passages=True, limit=3).hits:
@@ -54,7 +47,7 @@ Use `personal=True` explicitly for personal material. Search returns an empty
 `hits` list on a miss. A missing bundle, file or index raises `FileNotFoundError`;
 invalid paths and missing or ambiguous anchors raise `ValueError`. A citation
 without a fragment returns the whole document with no anchor. Reads never build
-the index. Only run `sb --vault knowledge index` with permission.
+the index. Only run `knowflake --vault knowledge index` with permission.
 
 ## Inspect and check
 
@@ -68,14 +61,14 @@ the index. Only run `sb --vault knowledge index` with permission.
   `bundle.dedup(threshold=0.75)` returns candidate pairs and similarity scores.
 - `bundle.eval([{"q": "Fristen", "gold": ["references/fristen.md"]}])`
   reports page ranks, hit rates and MRR@10. It does not evaluate passages.
-- `from second_brain import check_share`: call `check_share("knowledge")` on
+- `from knowflake import check_share`: call `check_share("knowledge")` on
   the staged Git candidate even when its bundle markers are absent from the
   working tree. Each personal blocker reports only `personal/`. A clean report
   does not check Git history, secrets in prose or distribution rights.
 
 ## Inspect evidence and preview linked drafts
 
-`sb --vault knowledge evidence sources/2026-01-10/regeln.md` returns JSON for
+`knowflake --vault knowledge evidence sources/2026-01-10/regeln.md` returns JSON for
 that capture, not its successor. In Python use `doc = bundle.read(path)`.
 See `doc.metadata` for identity, version, original hash and capture scope.
 Each item in `doc.sections` has the heading, text and a nullable anchor.
@@ -85,8 +78,8 @@ Repeated headings stay separate and cannot be cited by anchor. A recorded
 Plan from a JSON object with a nonempty `pages` array. Use a file or `-` for stdin:
 
 ```sh
-sb --vault knowledge pages paths drafts.json
-sb --vault knowledge pages preview drafts.json
+knowflake --vault knowledge pages paths drafts.json
+knowflake --vault knowledge pages preview drafts.json
 ```
 
 Pass the array itself to `bundle.page_paths(pages)` or `bundle.preview_pages(pages)`.
@@ -106,10 +99,10 @@ permission to create pages.
 After reviewing the preview and obtaining write approval, use the same input:
 
 ```sh
-sb --vault knowledge pages apply drafts.json --expect-preview DIGEST
-sb --vault knowledge doctor
+knowflake --vault knowledge pages apply drafts.json --expect-preview DIGEST
+knowflake --vault knowledge doctor
 # Only if doctor identifies an interrupted job and no conflict remains:
-sb --vault knowledge pages resume JOB_ID
+knowflake --vault knowledge pages resume JOB_ID
 ```
 
 In Python, `bundle.apply_pages(pages, expect_preview=digest)` and
@@ -175,7 +168,7 @@ Retraction is console-only.
    `RepairReport.state`: `blocked` or `stopped` needs review; `switched` means
    the links changed but structural checks failed. Resolve the reported
    problems before resuming with the same mapping in Python or via
-   `sb --vault knowledge repair --mapping FILE --apply` with the same project
+   `knowflake --vault knowledge repair --mapping FILE --apply` with the same project
    root. Never overwrite intervening edits. `complete` includes the diagnosis;
    `unchanged` means no work was pending for the confirmed entries.
 
@@ -183,5 +176,5 @@ Keep the original captures, mapping and `.history/` private. Completion is
 not clearance to share: check the staged candidate separately.
 
 Build with `uv build --wheel`. From outside the checkout with the wheel installed
-in a fresh environment, run `sb selftest` and
-`python -m unittest discover -s /path/to/second-brain/tests`.
+in a fresh environment, run `knowflake selftest` and
+`python -m unittest discover -s /path/to/knowflake/tests`.

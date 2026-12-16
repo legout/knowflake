@@ -203,10 +203,10 @@ def rebuild_index(vault: Path, *, before_navigation_write: Callable[[Path, str],
 
 def print_index(vault: Path, report: IndexReport) -> int:
     untyped = report.untyped
-    print(f"[sb] indexed {report.files} Markdown files in {report.directories} directory indexes + FTS")
-    print(f"[sb] FTS: {db_path(vault)}")
+    print(f"[knowflake] indexed {report.files} Markdown files in {report.directories} directory indexes + FTS")
+    print(f"[knowflake] FTS: {db_path(vault)}")
     if untyped:
-        print(f"[sb] OKF WARNING: {len(untyped)} file(s) without 'type' (required by OKF):")
+        print(f"[knowflake] OKF WARNING: {len(untyped)} file(s) without 'type' (required by OKF):")
         for p in untyped[:10]:
             print(f"    {p}")
     return 0
@@ -234,10 +234,10 @@ def grep_hint(vault: Path, query: str) -> str:
 
 def search_error(exc: sqlite3.OperationalError, vault: Path, raw: bool) -> str:
     if "no such table" in str(exc) or "no such column" in str(exc) and not raw:
-        return f"[sb] index.db has an outdated layout ({exc}); an authorized `index` run rebuilds it"
+        return f"[knowflake] index.db has an outdated layout ({exc}); an authorized `index` run rebuilds it"
     if raw:
-        return f"[sb] FTS5 query error ({exc}); drop --fts to search plain terms"
-    return f"[sb] search error ({exc})"
+        return f"[knowflake] FTS5 query error ({exc}); drop --fts to search plain terms"
+    return f"[knowflake] search error ({exc})"
 
 def index_layout_current(con: sqlite3.Connection) -> bool:
     """Both FTS tables have the layout this CLI writes; anything else needs an `index` run."""
@@ -380,20 +380,20 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
     try:
         result = search_bundle(vault, query, limit, show_all, raw, personal, passages)
     except FileNotFoundError:
-        print(f"[sb] No search index yet; an authorized `index` run creates it. Meanwhile: {grep_hint(vault, query)}")
+        print(f"[knowflake] No search index yet; an authorized `index` run creates it. Meanwhile: {grep_hint(vault, query)}")
         return 1
     except OutdatedIndexError as exc:
-        sys.exit(f"[sb] {exc}; an authorized `index` run rebuilds it. Meanwhile: {grep_hint(vault, query)}")
+        sys.exit(f"[knowflake] {exc}; an authorized `index` run rebuilds it. Meanwhile: {grep_hint(vault, query)}")
     except ValueError as exc:
-        sys.exit(f"[sb] {exc}")
+        sys.exit(f"[knowflake] {exc}")
     except sqlite3.OperationalError as exc:
         sys.exit(search_error(exc, vault, raw))
 
     if result.fallback_unavailable:
-        print("[sb] partial-word fallback unavailable: this SQLite or index has no FTS5 trigram; "
+        print("[knowflake] partial-word fallback unavailable: this SQLite or index has no FTS5 trigram; "
               "showing exact word matches only")
     if gone := result.missing:
-        print(f"[sb] {len(gone)} indexed file(s) no longer exist and are not shown "
+        print(f"[knowflake] {len(gone)} indexed file(s) no longer exist and are not shown "
               f"({', '.join(gone[:3])}{', …' if len(gone) > 3 else ''}); an authorized `index` run refreshes the index")
     for item in result.hits:
         status = item.status if item.status != "stable" else ""
@@ -410,16 +410,16 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
     if result.hits:
         return 0
     if passages:
-        print(f"[sb] No passages match {query!r}.")
+        print(f"[knowflake] No passages match {query!r}.")
     else:
         extra = f" ({result.hidden} deprecated entries hidden; use --all to show them)" if result.hidden else ""
-        print(f"[sb] No matches for {query!r}.{extra}")
+        print(f"[knowflake] No matches for {query!r}.{extra}")
         indexed = db_path(vault).stat().st_mtime_ns
         newer = [p for p in note_files(vault) if p.stat().st_mtime_ns > indexed]
         if newer:
-            print(f"[sb] index.db is older than {len(newer)} Markdown file(s); an authorized "
+            print(f"[knowflake] index.db is older than {len(newer)} Markdown file(s); an authorized "
                   "`index` run refreshes it.")
-    print(f"[sb] Exact-text fallback: {grep_hint(vault, query)}")
+    print(f"[knowflake] Exact-text fallback: {grep_hint(vault, query)}")
     return 1
 
 @dataclass(frozen=True)
@@ -465,26 +465,26 @@ def cmd_eval(vault: Path, cases_file: Path) -> int:
     try:
         lines = cases_file.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as exc:
-        sys.exit(f"[sb] eval: cannot read cases: {exc}")
+        sys.exit(f"[knowflake] eval: cannot read cases: {exc}")
     for line_no, line in enumerate(lines, 1):
         if line.strip():
             try:
                 cases.append((line_no, json.loads(line)))
             except json.JSONDecodeError as exc:
-                sys.exit(f"[sb] eval line {line_no}: invalid JSON: {exc}")
+                sys.exit(f"[knowflake] eval line {line_no}: invalid JSON: {exc}")
     try:
         result = evaluate(vault.resolve(), cases)
     except FileNotFoundError:
-        sys.exit("[sb] eval: no search index yet; an authorized `index` run creates it")
+        sys.exit("[knowflake] eval: no search index yet; an authorized `index` run creates it")
     except OutdatedIndexError as exc:
-        sys.exit(f"[sb] eval: {exc}; an authorized `index` run rebuilds it")
+        sys.exit(f"[knowflake] eval: {exc}; an authorized `index` run rebuilds it")
     except ValueError as exc:
-        sys.exit(f"[sb] {exc}")
+        sys.exit(f"[knowflake] {exc}")
     except sqlite3.Error as exc:
-        sys.exit(f"[sb] eval: cannot read index: {exc}")
+        sys.exit(f"[knowflake] eval: cannot read index: {exc}")
     for (line_no, case), rank in zip(cases, result.ranks):
-        print(f"[sb] eval line {line_no}: {'rank=' + str(rank) if rank else 'MISS'} "
+        print(f"[knowflake] eval line {line_no}: {'rank=' + str(rank) if rank else 'MISS'} "
               f"q={json.dumps(case['q'], ensure_ascii=False)}")
     score = " ".join(f"hit@{k}={value:.1%}" for k, value in result.hit_at.items())
-    print(f"[sb] eval: {len(result.ranks)} cases, {score} MRR@10={result.mrr_at_10:.3f}")
+    print(f"[knowflake] eval: {len(result.ranks)} cases, {score} MRR@10={result.mrr_at_10:.3f}")
     return 0

@@ -9,7 +9,7 @@ import unittest
 from dataclasses import asdict
 from pathlib import Path
 
-from second_brain import Bundle, IncompleteBundleError, check_share
+from knowflake import Bundle, IncompleteBundleError, check_share
 
 
 class PagePreviewTest(unittest.TestCase):
@@ -31,7 +31,7 @@ class PagePreviewTest(unittest.TestCase):
 
     def compare_cli(self, action, result, code):
         cli = subprocess.run(
-            ["sb", "--vault", str(self.vault), "pages", action, "-"],
+            ["knowflake", "--vault", str(self.vault), "pages", action, "-"],
             input=json.dumps({"pages": self.pages}), text=True, capture_output=True, timeout=15,
         )
         self.assertEqual(cli.returncode, code, cli.stderr)
@@ -55,7 +55,7 @@ class PagePreviewTest(unittest.TestCase):
 
     def cli(self, *args, body=""):
         return subprocess.run(
-            ["sb", "--vault", str(self.vault), *args], input=body,
+            ["knowflake", "--vault", str(self.vault), *args], input=body,
             text=True, capture_output=True, timeout=15,
         )
 
@@ -119,8 +119,8 @@ class PagePreviewTest(unittest.TestCase):
         child = """
 import json, os, sys
 from pathlib import Path
-from second_brain import Bundle
-from second_brain.cli import main
+from knowflake import Bundle
+from knowflake.cli import main
 phase, root, digest = sys.argv[1:]
 def fault(event, args):
     if event == 'os.link' and phase == 'pages' and Path(args[1]).name == 'pruefen.md':

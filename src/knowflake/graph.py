@@ -282,14 +282,14 @@ def cmd_graph(vault: Path, action: str, paths: list[str]) -> int:
     vault = vault.resolve()
     wanted = {"neighbors": (1, 1), "path": (2, 2), "impact": (1, 1), "contradictions": (0, 1)}[action]
     if not wanted[0] <= len(paths) <= wanted[1]:
-        sys.exit(f"[sb] graph {action} takes {wanted[0] if wanted[0] == wanted[1] else '0 or 1'} path(s)")
+        sys.exit(f"[knowflake] graph {action} takes {wanted[0] if wanted[0] == wanted[1] else '0 or 1'} path(s)")
     try:
         nodes = [graph_node(vault, raw) for raw in paths]
     except ValueError as exc:
-        sys.exit(f"[sb] graph: {exc}")
+        sys.exit(f"[knowflake] graph: {exc}")
     if action == "impact":
         targets = impact(vault, nodes[0])
-        print(f"[sb] impact of {nodes[0]}: {len(targets)} file(s) to recheck "
+        print(f"[knowflake] impact of {nodes[0]}: {len(targets)} file(s) to recheck "
               "(evidence, definitions, derivations, dependencies and older versions; not navigation)")
         for target, path in targets.items():
             print(f"{target}\n    {render(path)}")
@@ -297,7 +297,7 @@ def cmd_graph(vault: Path, action: str, paths: list[str]) -> int:
     if action == "path":
         steps = shortest_path(vault, nodes[0], nodes[1])
         if steps is None:
-            print(f"[sb] no path from {nodes[0]} to {nodes[1]}")
+            print(f"[knowflake] no path from {nodes[0]} to {nodes[1]}")
             return 1
         text = nodes[0]
         for _, kind, to, forward in steps:
@@ -311,7 +311,7 @@ def cmd_graph(vault: Path, action: str, paths: list[str]) -> int:
                   ("navigation", lambda k: k in NAVIGATION, None), ("conflicts", lambda k: k == "contradicts", None),
                   ("supersedes", lambda k: k == "supersedes", True),
                   ("superseded by", lambda k: k == "supersedes", False))
-        print(f"[sb] neighbors of {node}")
+        print(f"[knowflake] neighbors of {node}")
         for title, matches, outgoing in groups:
             lines = sorted({f"{dst if src == node else src}  ({kind}{' #' + anchor if anchor else ''})"
                             for src, kind, dst, anchor in adjacent if matches(kind)
@@ -321,7 +321,7 @@ def cmd_graph(vault: Path, action: str, paths: list[str]) -> int:
                 print("\n".join(f"    {line}" for line in lines))
         return 0
     conflicts = contradictions(vault, nodes[0] if nodes else None)
-    print(f"[sb] {len(conflicts)} declared contradiction(s)")
+    print(f"[knowflake] {len(conflicts)} declared contradiction(s)")
     for src, dst, anchor, evidence in conflicts:
         print(f"{src} contradicts {dst}{'#' + anchor if anchor else ''}")
         for side in (src, dst):

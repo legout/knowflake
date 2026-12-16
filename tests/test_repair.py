@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from second_brain import Bundle
+from knowflake import Bundle
 
 
 class RepairTest(unittest.TestCase):
@@ -40,7 +40,7 @@ class RepairTest(unittest.TestCase):
 
     def cli_apply(self):
         return subprocess.run(
-            ["sb", "--vault", str(self.vault), "repair", "--mapping", str(self.mapping),
+            ["knowflake", "--vault", str(self.vault), "repair", "--mapping", str(self.mapping),
              "--project-root", str(self.root), "--apply"],
             text=True, capture_output=True, timeout=15,
         )
