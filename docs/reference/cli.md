@@ -1,0 +1,35 @@
+# Command-line reference
+
+```text
+knowflake [--version] [--vault PATH] COMMAND ...
+```
+
+`--vault` selects a bundle. If omitted, Knowflake uses `KNOWFLAKE_DIR`,
+or `~/knowflake` when the variable is unset. The option is also accepted
+after a command. Run `knowflake COMMAND --help` for full arguments, defaults
+and constraints.
+
+| Command | Purpose |
+| --- | --- |
+| `init` | Create a bundle; optionally set `--language` and `--search-languages`. |
+| `index` | Rebuild Markdown directory indexes and the SQLite FTS5 index. |
+| `search` | Search the index; `--passages` returns sections, `--personal` includes personal notes, `--fts` uses raw FTS5 syntax. |
+| `eval` | Evaluate search ranking against a JSONL file of `q` and `gold` paths. |
+| `add`, `idea` | Create a dated note or draft idea. |
+| `capture` | Record a repeat-safe source snapshot. |
+| `evidence` | Return capture metadata and sections as JSON. |
+| `page` | Create or revise one canonical page. |
+| `pages` | Plan, preview, apply or resume a linked draft batch. |
+| `verify` | Record a real review with `--by human:<id>` or `agent:<id>`. |
+| `doctor` | Diagnose index drift, local sources and integration gaps without repairing. |
+| `repair` | Preview or apply an owner-confirmed legacy capture migration. |
+| `lint` | Check structure; `--fix` rebuilds generated indexes, `--share` checks the staged Git candidate. |
+| `orphans` | Report files without inbound links. |
+| `graph` | Inspect `neighbors`, `path`, `impact` or `contradictions`. |
+| `dedup` | Find candidate near-duplicates; default threshold is 0.75. |
+| `retract` | Preview removal of a value read from stdin or a hidden prompt; `--apply` writes changes. |
+| `selftest` | Run round-trip checks in temporary bundles; do not pass `--vault`. |
+
+`lint --share` examines staged files, not Git history, secrets in prose or
+distribution rights. It is not permission to share. For safeguards on
+writes, linked drafts and migrations, follow the respective how-to guides.

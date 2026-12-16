@@ -1,0 +1,24 @@
+[project]
+site_name = "Knowflake"
+site_description = "Documentation for source-grounded Markdown knowledge bundles"
+repo_url = "https://github.com/legout/knowflake"
+nav = [
+  { "Home" = "index.md" },
+  { "Tutorials" = [{ "Create your first bundle" = "tutorials/first-bundle.md" }] },
+  { "How-to guides" = [
+    { "Read and inspect a bundle" = "how-to/read-inspect.md" },
+    { "Capture and maintain knowledge" = "how-to/write.md" },
+    { "Create linked drafts" = "how-to/linked-drafts.md" },
+    { "Migrate local captures" = "how-to/migrate.md" },
+    { "Build the documentation" = "how-to/docs.md" },
+  ] },
+  { "Reference" = [
+    { "Command line" = "reference/cli.md" },
+    { "Python API" = "reference/python.md" },
+  ] },
+  { "Explanation" = [{ "Bundles and evidence" = "explanation/bundles.md" }] },
+]
+
+[project.theme]
+language = "en"
+features = ["content.code.copy", "navigation.sections", "navigation.footer", "search.highlight"]
