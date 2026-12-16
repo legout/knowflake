@@ -1,9 +1,14 @@
 # Changelog
 
-Notable changes to the `second-brain` package. A version is released
+Notable changes to the `knowflake` package. A version is released
 only when its matching Git tag exists.
 
 ## Unreleased
+
+## 0.2.2 - 2026-12-16
+
+- Updated the README with PyPI installation and added Zensical documentation organized by Diátaxis, including a tutorial, guides, CLI and Python references, and bundle concepts.
+- Added design notes proposing document intake and verifiable citations; these describe future work, not current functionality.
 
 ## 0.2.1 - 2026-12-16
 
