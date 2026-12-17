@@ -64,4 +64,26 @@ exact supplied text; the section path is context, not part of the quotation.
 Supplied text records no original file, digest or address. The same citation
 works with `knowflake --vault knowledge evidence CITATION --json`.
 
+## Keep an original with its page mapping
+
+```python
+result = bundle.ingest("manual.pdf", reading_copy="manual.md", metadata="mapping.json",
+                       title="Manual", source_id="manual")
+print(result.status, result.warnings)
+evidence = bundle.resolve(hit.citation, verify=True)
+print(evidence.locations, evidence.original_status, evidence.verified_now)
+```
+
+The original's exact bytes are archived once under `_raw/sha256/<digest>/`, so
+the inputs may be removed afterwards. The optional mapping (`schema_version`
+1) supplies `coverage` (`page_count`, per-page `status`) and text `items` with
+byte ranges and `pdf_page`/`printed_label` locations; only those supplied
+pairs are reported. Pages not accounted for and passages without a location
+appear in `warnings`; the capture is still searchable. Pass
+`archive_original=False` (`--no-archive-original`) when copying is not
+permitted. `original_status` is `not_archived`, `available`, `missing` or,
+after `verify=True` (`evidence CITATION --verify`), `damaged`. If an ingest
+returns `incomplete`, repeat it with the same source ID: earlier evidence
+stays resolvable and the retry completes one capture and one archived copy.
+
 To plan linked drafts, continue with [Create linked drafts](linked-drafts.md).
