@@ -105,6 +105,9 @@ image references are left as text and reported in `warnings`; nothing is
 fetched. A mapping `figure` item may add `label`, `caption_range` and page
 locations; the label and caption make the figure searchable, and the figure's
 quotation is the embed itself, never a value read from the drawing.
+A mapped figure whose image was not supplied keeps its occurrence, label,
+caption and locations with `figure_status` `not_supplied` and a warning; its
+file is never opened.
 `evidence CITATION --verify` reports `figure_status` `damaged` when the stored
 image changed and `missing` when it is gone. Supplying a changed image creates
 a new capture; the earlier one is never rewritten. `context` (`knowflake

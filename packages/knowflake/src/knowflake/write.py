@@ -724,7 +724,8 @@ def _page_list(pages: Sequence[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
-EMBED_RE = re.compile(r"!\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^\s)]+)(?:\s+\"[^\"\n]*\")?\s*\)")
+# shortcut: one level of balanced parentheses in a bare destination, e.g. plot(1).png; nest deeper if needed.
+EMBED_RE = re.compile(r"!\[[^\]\n]*\]\(\s*(<[^>\n]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+\"[^\"\n]*\")?\s*\)")
 
 
 def asset_name(value: object) -> str:
@@ -856,13 +857,11 @@ def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, 
     range and crop; return warnings. A block that is exactly one embed becomes the figure; an embed
     inside other text gets its own figure passage over just the embed, nested in the unchanged text
     passage. A mapped figure must name an authorized asset and range exactly one embed of it; every
-    asset must be embedded so its digest is bound."""
+    asset must be embedded so its digest is bound. A mapped figure whose image was not supplied keeps
+    its occurrence and locations without a path; its file is never opened (D15)."""
     supplied = {tuple(i["byte_range"]): i for i in mapping.get("items", []) if i["kind"] == "figure"}
-    for item in supplied.values():
-        if item["path"] not in assets:
-            raise KnowflakeError("unauthorized_asset", f"figure {item['path']} was not supplied as an asset")
     text = body.decode("utf-8")
-    used, skipped, nested = set(), 0, []
+    used, skipped, unsupplied, nested = set(), 0, 0, []
     for match in EMBED_RE.finditer(text):
         start = len(text[:match.start()].encode("utf-8"))
         end = start + len(match.group(0).encode("utf-8"))
@@ -874,7 +873,7 @@ def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, 
             item = supplied.pop(tuple(owner["byte_range"]), None)  # A standalone block may be mapped whole.
         if item is not None and item["path"] != target:
             raise KnowflakeError("invalid_mapping", "mapping figure range is not an embed of its path")
-        if target not in assets:
+        if target not in assets and item is None:
             skipped += 1
             continue
         passage: dict
@@ -885,9 +884,13 @@ def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, 
             if owner is not None and "section_id" in owner:
                 passage["section_id"] = owner["section_id"]
             nested.append(passage)
-        passage.update(kind="figure", path=target)
+        passage["kind"] = "figure"
+        if target in assets:
+            passage["path"] = target
+            used.add(target)
+        else:
+            unsupplied += 1
         passage.update({k: item[k] for k in ("label", "caption_range", "crop") if item and k in item})
-        used.add(target)
     if supplied:
         raise KnowflakeError("invalid_mapping", "a mapping figure range is not an image embed")
     if set(assets) - used:
@@ -896,11 +899,17 @@ def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, 
         passages[:] = sorted(passages + nested, key=lambda p: (p["byte_range"][0], -p["byte_range"][1]))
         for number, passage in enumerate(passages, 1):
             passage["passage_id"] = f"p{number:06d}"
-    return [f"{skipped} image reference(s) not supplied as assets; not retained"] if skipped else []
+    warnings = [f"{skipped} image reference(s) not supplied as assets; not retained"] if skipped else []
+    if unsupplied:
+        warnings.append(f"{unsupplied} mapped figure(s) without a supplied image; location kept, image not retained")
+    return warnings
 
 
 def figure_status(folder: Path, passage: dict, *, verify: bool) -> str:
-    """available, missing or (only when hashed now) damaged for a stored figure's image."""
+    """available, missing or (only when hashed now) damaged for a stored figure's image;
+    not_supplied for a mapped figure whose image was never supplied."""
+    if "path" not in passage and "sha256" not in passage:
+        return "not_supplied"
     image = folder / passage.get("path", "")
     if (not isinstance(passage.get("path"), str) or asset_name_or_none(passage["path"]) != passage["path"]
             or any(p.is_symlink() for p in (image, *image.parents) if p.is_relative_to(folder))
@@ -1073,7 +1082,7 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             # Reading an asset is part of the write: a failure leaves an incomplete, retryable intake.
             digests = {name: file_sha256(file) for name, file in supplied.items()}
             for passage in passages:
-                if passage["kind"] == "figure":
+                if passage["kind"] == "figure" and "path" in passage:
                     passage["sha256"] = digests[passage["path"]]
             source_dir = vault / "sources" / source_id
             record = source_dir / "source.json"
@@ -1097,7 +1106,7 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                             or bool(stored.fields.get("preserved_original")) != archive):
                         continue
                     kept = json.loads(capture.with_name("capture.json").read_bytes())
-                    intact = all(figure_status(capture.parent, p, verify=True) == "available"
+                    intact = all(figure_status(capture.parent, p, verify=True) in ("available", "not_supplied")
                                  for p in kept["passages"] if p.get("kind") == "figure")
                     if intact and {**kept, "capture_id": None} == expected:
                         rel = capture.relative_to(vault).as_posix()
@@ -1114,13 +1123,14 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             capture_id = str(uuid.uuid4())
             folder = source_dir / capture_id
             safe_dir(vault, folder)
+            # Own the source before any fallible asset copy, so a retry recognizes an interrupted attempt (D5).
+            if not record.exists():
+                write_new_record(record, {"schema_version": 1, "source_id": source_id, "title": title,
+                                          "addresses": []})
             for name, file in supplied.items():  # Same relative layout, so the unchanged embeds still resolve.
                 target = folder / name
                 safe_dir(vault, target.parent)
                 copy_asset(file, target, digests[name])
-            if not record.exists():
-                write_new_record(record, {"schema_version": 1, "source_id": source_id, "title": title,
-                                          "addresses": []})
             frontmatter = (f'type: "source"\n'
                            f"generated: {{ by: {ACTOR}, at: {now_utc()} }}\n"
                            f"source_id: {json.dumps(source_id)}\n"

@@ -331,12 +331,15 @@ class WritingTest(unittest.TestCase):
         (inputs / "images").mkdir(parents=True)
         image = b"\x89PNG\r\n\x1a\nsynthetic-image-A"
         (inputs / "images" / "a.png").write_bytes(image)
+        plot = b"\x89PNG\r\n\x1a\nsynthetic-plot"
+        (inputs / "images" / "plot(1).png").write_bytes(plot)
         original = inputs / "manual.pdf"
         original.write_bytes(synthetic_manual())
         figure_line = ("Before diagram ![Layout](images/a.png) after diagram."
                        if inline else "![Layout](images/a.png)")
         text = ("# System\n\nOuter marker.\n\n## Limits\n\n1. Blue: 12 minutes\n\n"
                 f"1. Green: 20 minutes\n\n{figure_line}\n\nFigure 1: Layout\n\n"
+                "![Plot](images/plot(1).png)\n\n"
                 "Across two pages: exact continuation.\n\n## Other\n\nUnrelated marker.")
         reading = inputs / "manual.md"
         reading.write_text(text, encoding="utf-8")
@@ -359,10 +362,12 @@ class WritingTest(unittest.TestCase):
                  "caption_range": span("Figure 1: Layout"), "locations": [{"pdf_page": 8}]},
                 {"kind": "text", "byte_range": span("Figure 1: Layout"),
                  "locations": [{"pdf_page": 8}]},
+                {"kind": "figure", "byte_range": span("![Plot](images/plot(1).png)"),
+                 "path": "images/plot(1).png", "locations": [{"pdf_page": 8}]},
                 {"kind": "text", "byte_range": span("Across two pages: exact continuation."),
                  "locations": [{"pdf_page": 7}, {"pdf_page": 8}]},
             ]}), encoding="utf-8")
-        result = bundle.ingest(original, reading_copy=reading, metadata=mapping, assets=["images/a.png"],
+        result = bundle.ingest(original, reading_copy=reading, metadata=mapping, assets=["images/a.png", "images/plot(1).png"],
                                title="Manual", source_id="manual", edition="A")
         self.assertEqual(result.status, "created")
         shutil.rmtree(inputs)
@@ -371,7 +376,7 @@ class WritingTest(unittest.TestCase):
         self.vault = moved
         bundle = cast(Any, Bundle(moved))
         capture = bundle.read(result.path)
-        embed = re.search(r"!\[[^]]*\]\(([^)]+)\)", capture.body)
+        embed = re.search(r"!\[Layout\]\(([^)]+)\)", capture.body)
         self.assertIsNotNone(embed)
         assert embed is not None
         retained = (moved / result.path).parent / embed.group(1)
@@ -404,6 +409,13 @@ class WritingTest(unittest.TestCase):
         self.assertIn({"pdf_page": 8}, bundle.resolve(figure.citation, verify=True).locations)
         self.assertNotIn("12 volts", bundle.resolve(figure.citation, verify=True).text)
         baseline = json.loads(self.cli("evidence", figure.citation, "--verify", "--json"))
+        plot_id, = (p["passage_id"] for p in companion["passages"]
+                    if p["kind"] == "figure" and p["passage_id"] not in {figure.citation.rsplit("/", 1)[-1]})
+        plot_evidence = bundle.resolve(figure.citation.rsplit("/", 1)[0] + "/" + plot_id, verify=True)
+        self.assertEqual(plot_evidence.text, "![Plot](images/plot(1).png)")
+        self.assertIn({"pdf_page": 8}, plot_evidence.locations)
+        self.assertEqual(plot_evidence.figure_status, "available")
+        self.assertEqual(((moved / result.path).parent / "images" / "plot(1).png").read_bytes(), plot)
         self.assertEqual(bundle.resolve(figure.citation, verify=True).figure_status, "available")
         self.assertEqual(baseline["figure_status"], "available")
         relative_asset = retained.relative_to(moved)
@@ -570,10 +582,16 @@ else:
                     self.assertNotIn(json.loads(run.stdout.splitlines()[-1])["status"], ("created", "reused"))
 
     def test_interrupted_asset_read_preserves_old_evidence_and_retry(self):
+        for stage, opens in (("hash", 1), ("copy", 2)):
+            with self.subTest(stage=stage):
+                self.vault = self.root / stage / "knowledge"
+                self.check_interrupted_asset_read(self.root / stage / "input", opens)
+
+    def check_interrupted_asset_read(self, inputs, opens):
+        """Fail the opens-th open of the supplied image: the first hashes it, the second copies it."""
         bundle = cast(Any, Bundle.init(self.vault))
         bundle.ingest(text="Earlier dependable evidence", title="Earlier", source_id="earlier")
         old, = bundle.search("dependable", passages=True, source_id="earlier").hits
-        inputs = self.root / "input"
         inputs.mkdir()
         original = inputs / "manual.pdf"
         original.write_bytes(synthetic_manual())
@@ -584,11 +602,15 @@ else:
         script = '''
 import json, os, sys
 from knowflake import Bundle
-vault, original, reading, image = sys.argv[1:]
+vault, original, reading, image, opens = sys.argv[1:]
+seen = 0
 def audit(event, args):
+    global seen
     if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)) and os.path.realpath(args[0]) == image:
-        print("ASSET_READ_REACHED", flush=True)
-        raise OSError("simulated asset read interruption")
+        seen += 1
+        if seen == int(opens):
+            print("ASSET_READ_REACHED", flush=True)
+            raise OSError("simulated asset read interruption")
 sys.addaudithook(audit)
 try:
     result = Bundle(vault).ingest(original, reading_copy=reading, assets=["a.png"], title="Manual", source_id="manual")
@@ -598,7 +620,8 @@ else:
     print(json.dumps({"status": result.status}))
 '''
         run = subprocess.run([sys.executable, "-c", script, str(self.vault), str(original),
-                              str(reading), str(image.resolve())], capture_output=True, text=True, timeout=15)
+                              str(reading), str(image.resolve()), str(opens)],
+                             capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("ASSET_READ_REACHED", run.stdout)
         self.assertTrue("INTERRUPTED" in run.stdout or json.loads(run.stdout.splitlines()[-1])["status"] == "incomplete")
@@ -616,6 +639,25 @@ else:
         original.write_bytes(synthetic_manual())
         reading = inputs / "manual.md"
         reading.write_text("![Figure](a.png)\n\nFigure 1: Layout", encoding="utf-8")
+        mapping = inputs / "mapping.json"
+        mapping.write_text(json.dumps({"schema_version": 1, "items": [
+            {"kind": "figure", "byte_range": [0, 16], "path": "a.png", "label": "Figure 1",
+             "caption_range": [18, 34], "locations": [{"pdf_page": 8}]}]}), encoding="utf-8")
+        # Mapped but not supplied: the locator is kept with an explicit limitation; a.png does not exist.
+        unsupplied = cast(Any, bundle).ingest(original, reading_copy=reading, metadata=mapping,
+                                              title="Manual", source_id="mapped")
+        self.assertEqual(unsupplied.status, "created")
+        self.assertTrue(unsupplied.warnings)
+        companion = json.loads((self.vault / unsupplied.path).with_name("capture.json").read_text())
+        figure_id, = (p["passage_id"] for p in companion["passages"] if p["kind"] == "figure")
+        hit = bundle.search("Layout", passages=True, source_id="mapped").hits[0]
+        assert hit.citation is not None
+        citation = hit.citation.rsplit("/", 1)[0] + "/" + figure_id
+        mapped = cast(Any, bundle).resolve(citation, verify=True)
+        mapped_cli = json.loads(self.cli("evidence", citation, "--verify", "--json"))
+        self.assertEqual((mapped.text, mapped_cli["text"]), ("![Figure](a.png)", "![Figure](a.png)"))
+        self.assertIn({"pdf_page": 8}, mapped.locations)
+        self.assertEqual((mapped.figure_status, mapped_cli["figure_status"]), ("not_supplied", "not_supplied"))
         args = ["ingest", str(original), "--reading-copy", str(reading), "--asset", "a.png",
                 "--title", "Manual", "--source-id", "manual", "--json"]
         failed = subprocess.run(["knowflake", "--vault", str(self.vault), *args],
