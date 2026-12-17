@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from dataclasses import asdict
 from importlib.metadata import version
@@ -56,7 +57,7 @@ def read_body(body_file: str) -> str:
         data = sys.stdin.buffer.read() if body_file == "-" else Path(body_file).expanduser().read_bytes()
         return data.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        sys.exit(f"[knowflake] cannot read --body-file {body_file}: {exc}")
+        raise KnowflakeError("unreadable_input", f"cannot read --body-file {body_file}: {exc}") from None
 
 
 def cmd_init(vault: Path, language: str | None = None, search_languages: str | None = None) -> int:
@@ -145,6 +146,11 @@ def cmd_verify(vault: Path, rel: str, by: str) -> int:
 
 def emit(data: dict) -> None:
     print(json.dumps(data, ensure_ascii=False))
+
+
+def emit_error(code: str, message: str) -> int:
+    emit({"status": "error", "code": code, "message": message})
+    return 1
 
 
 def cmd_ingest(vault: Path, args: argparse.Namespace) -> int:
@@ -365,6 +371,8 @@ def main() -> int:
         return cmd_selftest()
     # lint --share judges the Git index, so the working tree's bundle markers do not decide.
     if args.cmd != "init" and not (args.cmd == "lint" and args.share) and not is_bundle(vault):
+        if getattr(args, "json", False):
+            return emit_error("not_a_bundle", "no knowflake bundle at the selected path; check --vault")
         sys.exit(f"[knowflake] no knowflake bundle at {vault}; check --vault and the working directory, "
                  f"or create it once with: knowflake --vault {vault} init")
     handler = {
@@ -393,13 +401,17 @@ def main() -> int:
         if args.input != "-":
             message = "only supplied text on stdin ('-') is supported; files and originals are not yet"
             if args.json:
-                emit({"status": "error", "code": "unsupported_input", "message": message})
-                return 1
+                return emit_error("unsupported_input", message)
             sys.exit(f"[knowflake] ingest: {message}")
         args.body_file = "-"
     if getattr(args, "body_file", None) is not None:
         # Read input before taking the lock so a slow stdin cannot block other sessions.
-        args.body = read_body(args.body_file)
+        try:
+            args.body = read_body(args.body_file)
+        except KnowflakeError as exc:
+            if getattr(args, "json", False):
+                return emit_error(exc.code, "supplied text is not readable UTF-8")
+            sys.exit(f"[knowflake] {exc}")
     if args.cmd == "retract":
         args.retract_value = read_retract_value()  # Same reason: read stdin before the lock.
     if args.cmd == "lint" and (args.share and args.fix or args.project_root and not args.share):
@@ -417,9 +429,12 @@ def main() -> int:
             code = exc.code if isinstance(exc, KnowflakeError) else "invalid_request" if isinstance(
                 exc, ValueError) else "unavailable"
             message = str(exc) if isinstance(exc, (KnowflakeError, ValueError)) else type(exc).__name__
-            emit({"status": "error", "code": code, "message": message})
-            return 1
+            return emit_error(code, message)
         sys.exit(f"[knowflake] {args.cmd}: {exc}")
+    except sqlite3.Error as exc:
+        if not getattr(args, "json", False):
+            raise  # Plain search reports its own SQLite errors.
+        return emit_error("invalid_query" if getattr(args, "fts", False) else "unavailable", str(exc))
 
 
 if __name__ == "__main__":

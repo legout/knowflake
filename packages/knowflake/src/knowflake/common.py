@@ -373,6 +373,11 @@ def source_sections(text: str, capture: bool = False) -> list[tuple[str, str]]:
     sections.append((heading, "\n".join(raw[start:]).strip()))
     return [(h, b) for h, b in sections if h or b]
 
+def body_sections(body: str) -> list[tuple[str, str]]:
+    """source_sections of a structured reading body, which has no wrapper to strip; the leading
+    newline keeps supplied text that starts with `---` from being read as frontmatter."""
+    return source_sections("\n" + body)
+
 def capture_anchors(text: str) -> dict[str, int]:
     """How often each heading anchor occurs in a capture's source text (see source_sections)."""
     counts: dict[str, int] = {}
@@ -404,11 +409,12 @@ def passage_rows(vault: Path, metas: list[dict]) -> list[tuple[str, ...]]:
     return [row for row, _ in passage_entries(vault, metas)]
 
 
-def passage_entries(vault: Path, metas: list[dict]) -> list[tuple[tuple[str, ...], tuple]]:
+def passage_entries(vault: Path, metas: list[dict],
+                    unusable: list[str] | None = None) -> list[tuple[tuple[str, ...], tuple]]:
     """(PASSAGE_COLUMNS row, (citation, source_id, capture_id)) per passage.
 
-    A structured capture contributes its stored passages; a damaged one contributes none rather
-    than boundaries guessed by the legacy section parser."""
+    A structured capture contributes its stored passages; a damaged or unsupported one contributes
+    none rather than boundaries guessed by the legacy section parser, and its path goes to `unusable`."""
     entries = []
     identity: list[str | None] = []
     for meta in metas:
@@ -419,7 +425,9 @@ def passage_entries(vault: Path, metas: list[dict]) -> list[tuple[tuple[str, ...
             data = path.read_bytes()
             try:
                 stored = structured_capture(path, data)
-            except KnowflakeError:
+            except KnowflakeError as exc:
+                if unusable is not None:
+                    unusable.append(f"{meta['path']}: {exc.code}")
                 continue
             if stored is not None:
                 if not identity:

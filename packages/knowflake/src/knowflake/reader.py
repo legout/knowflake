@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,8 +13,10 @@ from .common import (
     CITATION_RE,
     KnowflakeError,
     anchored_sections,
+    body_sections,
     bundle_id,
     frontmatter_values,
+    heading_anchor,
     is_bundle,
     is_personal,
     note_kind,
@@ -109,15 +112,19 @@ def _document(root: Path, path: Path) -> Document:
     relations = []
     links, sources = evidence_set(text)
     if kind == "capture":
-        original = verified_text(data)
-        try:
-            stored = structured_capture(path, data)
-        except KnowflakeError:
-            stored = None  # Read stays possible; resolution reports the broken binding.
-        body = (stored.body.decode("utf-8") if stored else original[1] if original
-                else strip_capture_tail(body).rstrip())
+        # A structured capture is read from its own bounds; a broken or unsupported one is reported.
+        stored = structured_capture(path, data)
+        if stored:
+            body = stored.body.decode("utf-8")
+            found = body_sections(body)
+            counts = Counter(heading_anchor(h) for h, _ in found)
+            triples = [(h, b, a if counts[a] == 1 else "") for h, b in found for a in [heading_anchor(h)]]
+        else:
+            original = verified_text(data)
+            body = original[1] if original else strip_capture_tail(body).rstrip()
+            triples = anchored_sections(text, capture=True)
         sections = [Evidence(relative, anchor or None, heading or None, content)
-                    for heading, content, anchor in anchored_sections(text, capture=True)]
+                    for heading, content, anchor in triples]
         anchors = [s.anchor for s in sections if s.anchor]
         pairs = replaced_captures(root)
         twin = pairs.get(relative) or next((old for old, new in pairs.items() if new == relative), None)
@@ -318,7 +325,11 @@ class Bundle:
         header, _, _ = split_note(text, target.stem)
         capture = path.startswith("sources/") or frontmatter_values(header.splitlines()).get("type") == "source"
         anchor = unquote(fragment)
-        heading, body = unique_section(text, anchor, path, capture=capture)
+        stored = structured_capture(target, target.read_bytes()) if capture else None
+        if stored:
+            heading, body = unique_section("\n" + stored.body.decode("utf-8"), anchor, path, capture=False)
+        else:
+            heading, body = unique_section(text, anchor, path, capture=capture)
         return Evidence(path, anchor, heading, body)
 
     def _resolve_passage(self, citation: str) -> Evidence:

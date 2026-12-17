@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from knowflake import Bundle
+from knowflake import Bundle, KnowflakeError
 
 
 class ReadingTest(unittest.TestCase):
@@ -125,6 +125,14 @@ class ReadingTest(unittest.TestCase):
         resolved = json.loads(self.sb("evidence", citations[0], "--json"))
         self.assertEqual(resolved["text"], expected[0])
 
+        # An exact word in another source must not suppress this source's partial-word hit.
+        bundle.ingest(text="Bremsenhaltemoment: 5 Nm", title="A", source_id="brake-a")
+        bundle.ingest(text="Haltemoment: 7 Nm", title="B", source_id="brake-b")
+        partial, = bundle.search("Haltemoment", passages=True, source_id="brake-a").hits
+        self.assertTrue(partial.partial)
+        assert partial.citation
+        self.assertEqual(bundle.resolve(partial.citation).text, "Bremsenhaltemoment: 5 Nm")
+
     def test_cli_ingest_json_is_immediately_searchable_from_python(self):
         text = "## Limits\n\n1. Blue: 12 minutes"
         result = json.loads(self.sb("ingest", "-", "--title", "Manual", "--source-id", "manual",
@@ -132,6 +140,27 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual((result["status"], result["source_id"]), ("created", "manual"))
         hit, = Bundle(self.vault).search("Blue", passages=True, source_id="manual").hits
         self.assertEqual(Bundle(self.vault).resolve(hit.citation).text, "1. Blue: 12 minutes")
+
+        def run(*args, vault=self.vault, body=None):
+            return subprocess.run(["knowflake", "--vault", str(vault), *args], input=body, capture_output=True)
+
+        failures = {"missing bundle": run("search", "Blue", "--passages", "--json", vault=self.root / "none"),
+                    "invalid UTF-8": run("ingest", "-", "--title", "T", "--source-id", "bad", "--json",
+                                         body=b"\xff"),
+                    "FTS syntax": run("search", '"', "--fts", "--passages", "--json")}
+        for name, failed in failures.items():
+            with self.subTest(name):
+                self.assertEqual(failed.returncode, 1)
+                error = json.loads(failed.stdout)
+                self.assertEqual(error["status"], "error")
+                self.assertTrue(error["code"] and error["message"])
+        plain = [run("search", "Blue", vault=self.root / "none"),
+                 run("ingest", "-", "--title", "T", "--source-id", "bad", body=b"\xff"),
+                 run("search", '"', "--fts", "--passages")]
+        for failed in plain:
+            self.assertEqual((failed.returncode, failed.stdout), (1, b""))
+            self.assertTrue(failed.stderr.startswith(b"[knowflake]"))
+        self.assertEqual(run("search", "--json").returncode, 2)
 
     def test_long_unstructured_text_uses_code_points_and_utf8_ranges(self):
         text = "é" * 4000 + "Z"
@@ -144,10 +173,24 @@ class ReadingTest(unittest.TestCase):
         citations = [f"knowflake://{identity}/{result.capture_id}/{p['passage_id']}" for p in passages]
         self.assertEqual([bundle.resolve(c).text for c in citations], ["é" * 4000, "Z"])
 
+        # Neither a fence right after prose nor a table without outer pipes is cut to the limit.
+        fence = "```\n" + "x" * 4001 + "\n```"
+        table = "a | b\n--- | ---\n" + "\n".join(f"{i} | " + "y" * 50 for i in range(100))
+        for title, text, quotes in (("Fence", "Intro:\n" + fence, ["Intro:", fence]),
+                                    ("Table", table, [table])):
+            with self.subTest(title):
+                result = bundle.ingest(text=text, title=title, source_id=title.lower())
+                companion = json.loads((self.vault / result.path).with_name("capture.json")
+                                       .read_text(encoding="utf-8"))
+                cited = [f"knowflake://{identity}/{result.capture_id}/{p['passage_id']}"
+                         for p in companion["passages"]]
+                self.assertEqual([bundle.resolve(c).text for c in cited], quotes)
+
     def test_long_prose_prefers_sentence_then_word_boundaries(self):
         bundle = Bundle(self.vault)
         examples = [("Sentence", "A" * 3990 + ". " + "B" * 20, {3991, 3992}),
-                    ("Word", "A" * 3990 + " " + "B" * 20, {3990, 3991})]
+                    ("Word", "A" * 3990 + " " + "B" * 20, {3990, 3991}),
+                    ("Edge", "A. " + "B" * 3995 + ". " + "C" * 20, {3999, 4000})]
         for title, text, boundaries in examples:
             with self.subTest(title=title):
                 result = bundle.ingest(text=text, title=title, source_id=title.lower())
@@ -160,6 +203,35 @@ class ReadingTest(unittest.TestCase):
                 self.assertEqual(ranges[1][1], len(text.encode("utf-8")))
 
     def test_unsupported_bundle_version_is_reported_without_rewriting(self):
+        # A supplied `## Original` tail is reading text, not the generated legacy tail.
+        text = "## Limits\n\nBlue: 12 minutes\n\n## Original\n\n- supplied fact"
+        bundle = Bundle(self.vault)
+        path = bundle.ingest(text=text, title="Tail", source_id="tail").path
+        document = bundle.read(path)
+        self.assertEqual(document.body, text)
+        self.assertEqual([(s.heading, s.text) for s in document.sections],
+                         [("Limits", "Blue: 12 minutes"), ("Original", "- supplied fact")])
+        self.assertEqual(bundle.resolve(path + "#original").text, "- supplied fact")
+        citation, = [h.citation for h in bundle.search("supplied", passages=True, source_id="tail").hits]
+        assert citation
+
+        # A future companion version, correctly bound, is reported on every surface.
+        capture = self.vault / path
+        companion = capture.with_name("capture.json")
+        future = companion.read_bytes().replace(b'"schema_version": 1', b'"schema_version": 2')
+        companion.write_bytes(future)
+        old_digest = capture.read_text(encoding="utf-8").split("companion_sha256: ")[1].split()[0]
+        capture.write_text(capture.read_text(encoding="utf-8").replace(
+            old_digest, hashlib.sha256(future).hexdigest()), encoding="utf-8")
+        stored = {p: p.read_bytes() for p in (capture, companion)}
+        for read in (lambda: bundle.read(path), lambda: bundle.resolve(path),
+                     lambda: bundle.resolve(path + "#limits"), lambda: bundle.resolve(citation)):
+            with self.assertRaises(KnowflakeError) as caught:
+                read()
+            self.assertEqual(caught.exception.code, "unsupported_companion")
+        self.assertEqual(bundle.index().unusable, [f"{path}: unsupported_companion"])
+        self.assertEqual({p: p.read_bytes() for p in stored}, stored)
+
         descriptor = self.vault / "bundle.json"
         descriptor.write_text(json.dumps({"schema_version": 999,
                                           "bundle_id": "bc46dbcb-790b-49fa-9114-73152ae170b3"}),

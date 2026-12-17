@@ -584,6 +584,7 @@ PROSE_LIMIT = 4000  # Unicode code points (spec 0001 D2).
 LIST_ITEM_RE = re.compile(r"^ {0,3}(?:\d{1,9}[.)]|[-*+])(?:[ \t]|$)")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 SENTENCE_END_RE = re.compile(r"[.!?][\"')\]]*\s+")
+TABLE_DELIMITER_RE = re.compile(r"^ {0,3}\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 
 
 def prose_cuts(text: str) -> list[int]:
@@ -592,8 +593,8 @@ def prose_cuts(text: str) -> list[int]:
     cuts, start = [], 0
     while len(text) - start > PROSE_LIMIT:
         window = text[start:start + PROSE_LIMIT]
-        ends = [m.end() for m in SENTENCE_END_RE.finditer(window) if m.end() < len(window)]
-        words = [m.end() for m in re.finditer(r"\s+", window) if m.start() > 0 and m.end() < len(window)]
+        ends = [m.end() for m in SENTENCE_END_RE.finditer(window)]
+        words = [m.end() for m in re.finditer(r"\s+", window) if m.start() > 0]
         start += ends[-1] if ends else words[-1] if words else PROSE_LIMIT
         cuts.append(start)
     return cuts
@@ -641,7 +642,11 @@ def segment(text: str) -> tuple[list[dict], list[dict]]:
             for begin, end in zip(starts, starts[1:] + [block[-1] + 1], strict=True):
                 add(begin, end - 1, prose=False)
         else:
-            prose = not (FENCE_RE.match(first) or first.lstrip().startswith("|") or first.startswith(("    ", "\t")))
+            texts = [lines[i][2] for i in block]
+            table = any("|" in above and "|" in row and TABLE_DELIMITER_RE.match(row)
+                        for above, row in zip(texts, texts[1:], strict=False))
+            prose = not (FENCE_RE.match(first) or first.lstrip().startswith("|") or table
+                         or first.startswith(("    ", "\t")))
             add(block[0], block[-1], prose)
 
     block: list[int] = []
@@ -652,10 +657,16 @@ def segment(text: str) -> tuple[list[dict], list[dict]]:
             closing = re.match(r"^ {0,3}(`+|~+)\s*$", content)
             if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
                 fence = None
+                if FENCE_RE.match(lines[block[0]][2]):  # A whole code block is its own passage.
+                    flush(block)
+                    block = []
             continue
         opening = FENCE_RE.match(content)
         heading = ATX_HEADING_RE.match(content)
         if opening:
+            if block and not LIST_ITEM_RE.match(lines[block[0]][2]):  # A list item keeps its code.
+                flush(block)
+                block = []
             fence = (opening.group(1)[0], len(opening.group(1)))
             block.append(i)
         elif heading:
