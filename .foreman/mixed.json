@@ -1,0 +1,128 @@
+{
+  "description": "Knowflake mixed profile: Astra low for Foreman, Sol xhigh for review.",
+  "cli": "pi",
+  "roles": {
+    "foreman": [
+      {
+        "model": "openai-codex/gpt-6.3-astra",
+        "thinking": "low"
+      }
+    ],
+    "builder-quick": [
+      {
+        "model": "zai/glm-5.3-flash",
+        "thinking": "low"
+      },
+      {
+        "model": "claude-code/claude-haiku-5-5",
+        "thinking": "low"
+      },
+      {
+        "model": "openai-codex/gpt-6-luna",
+        "thinking": "low"
+      }
+    ],
+    "builder": [
+      {
+        "model": "openai-codex/gpt-6.3-astra",
+        "thinking": "low"
+      },
+      {
+        "model": "zai/glm-5.4",
+        "thinking": "high"
+      },
+      {
+        "model": "claude-code/claude-sonnet-5-5",
+        "thinking": "high"
+      },
+      {
+        "model": "openai-codex/gpt-6.1-terra",
+        "thinking": "high"
+      }
+    ],
+    "builder-deep": [
+      {
+        "model": "claude-code/claude-opus-5-5",
+        "thinking": "high"
+      },
+      {
+        "model": "openai-codex/gpt-6.2-sol",
+        "thinking": "high"
+      }
+    ],
+    "builder-ui": [
+      {
+        "model": "kimi-coding/k3.1-pro",
+        "thinking": "max"
+      },
+      {
+        "model": "claude-code/claude-fable-5-2",
+        "thinking": "high"
+      },
+      {
+        "model": "claude-code/claude-opus-5-5",
+        "thinking": "high"
+      }
+    ],
+    "writer": [
+      {
+        "model": "claude-code/claude-sonnet-5-5",
+        "thinking": "medium"
+      },
+      {
+        "model": "openai-codex/gpt-6.1-terra",
+        "thinking": "medium"
+      }
+    ],
+    "tester": [
+      {
+        "model": "openai-codex/gpt-6.1-terra",
+        "thinking": "high"
+      },
+      {
+        "model": "zai/glm-5.4",
+        "thinking": "high"
+      }
+    ],
+    "reviewer": [
+      {
+        "model": "openai-codex/gpt-6.1-sol",
+        "thinking": "xhigh"
+      }
+    ],
+    "verifier": [
+      {
+        "model": "openai-codex/gpt-6.1-terra",
+        "thinking": "medium"
+      },
+      {
+        "model": "zai/glm-5.4",
+        "thinking": "medium"
+      }
+    ],
+    "scout": [
+      {
+        "model": "zai/glm-5.3-flash",
+        "thinking": "low"
+      },
+      {
+        "model": "claude-code/claude-haiku-5-5",
+        "thinking": "low"
+      },
+      {
+        "model": "openai-codex/gpt-6-luna",
+        "thinking": "low"
+      }
+    ],
+    "oracle": [
+      {
+        "model": "openai-codex/gpt-6.3-astra",
+        "thinking": "xhigh"
+      },
+      {
+        "model": "claude-code/claude-fable-5-2",
+        "thinking": "xhigh"
+      }
+    ]
+  }
+}
