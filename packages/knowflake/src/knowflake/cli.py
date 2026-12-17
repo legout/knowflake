@@ -10,17 +10,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from dataclasses import asdict
 from importlib.metadata import version
-import sys
 from pathlib import Path
 
 from .common import (
     HOOK_BLOCK,
     PAGE_FOLDERS,
-    bundle_path,
     VALID_STATUS,
     VALID_TYPES,
+    KnowflakeError,
+    bundle_path,
     is_bundle,
     vault_lock,
     vault_root,
@@ -29,8 +30,8 @@ from .doctor import cmd_doctor
 from .graph import cmd_graph
 from .index import (
     cmd_eval,
-    print_index,
     cmd_search,
+    print_index,
 )
 from .maintenance import (
     cmd_dedup,
@@ -38,9 +39,15 @@ from .maintenance import (
     cmd_orphans,
     cmd_share,
 )
-from .repair import cmd_repair
 from .reader import Bundle
-from .write import WriteResult, cmd_retract, initialize, pending_capture_note, read_retract_value
+from .repair import cmd_repair
+from .write import (
+    WriteResult,
+    cmd_retract,
+    initialize,
+    pending_capture_note,
+    read_retract_value,
+)
 
 
 def read_body(body_file: str) -> str:
@@ -136,7 +143,33 @@ def cmd_verify(vault: Path, rel: str, by: str) -> int:
     return print_index(vault.resolve(), result.index) if result.index else 0
 
 
+def emit(data: dict) -> None:
+    print(json.dumps(data, ensure_ascii=False))
+
+
+def cmd_ingest(vault: Path, args: argparse.Namespace) -> int:
+    result = Bundle(vault).ingest(text=args.body, title=args.title, source_id=args.source_id, scope=args.scope)
+    if args.json:
+        emit(asdict(result))
+    else:
+        print(f"[knowflake] {result.status}: {result.path} (source {result.source_id}, capture {result.capture_id})")
+    return 0
+
+
+def cmd_search_json(vault: Path, args: argparse.Namespace) -> int:
+    result = Bundle(vault).search(args.query, limit=args.limit, show_all=args.all, raw=args.fts,
+                                  personal=args.personal, passages=args.passages, source_id=args.source_id)
+    emit({"status": "ok", "hits": [asdict(hit) for hit in result.hits],
+          "fallback_unavailable": result.fallback_unavailable, "missing": list(result.missing),
+          "hidden": result.hidden})
+    return 0
+
+
 def cmd_evidence(vault: Path, path: str) -> int:
+    if path.startswith("knowflake://"):
+        evidence = Bundle(vault).resolve(path)
+        emit({"status": "ok", **asdict(evidence)})
+        return 0
     try:
         doc = Bundle(vault).read(path)
     except (OSError, RuntimeError, ValueError):
@@ -202,6 +235,17 @@ def main() -> int:
                          "without an exact match are also looked up as parts of longer words")
     sp.add_argument("--personal", action="store_true",
                     help="include personal/ notes; only when the owner asked for them")
+    sp.add_argument("--source-id", help="with --passages: only passages of this source")
+    sp.add_argument("--json", action="store_true",
+                    help="one JSON result or error on stdout; exit 0 even for an empty hit list")
+    ap_ingest = sub.add_parser("ingest", help="store supplied text under a source ID; searchable at once")
+    ap_ingest.add_argument("input", help="'-' reads the reading text from stdin (the only supported input)")
+    ap_ingest.add_argument("--title", required=True, help="display title of the capture")
+    ap_ingest.add_argument("--source-id", required=True,
+                           help="caller-chosen source ID; repeat it on retry to reuse an identical capture")
+    ap_ingest.add_argument("--scope", choices=("full", "excerpt", "unknown"), default="unknown",
+                           help="declared extent of the supplied text (default: unknown)")
+    ap_ingest.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
     ap_eval = sub.add_parser("eval", help="read-only hit@k and MRR@10 for the current search ranking")
     ap_eval.add_argument("cases", help="JSONL with q and gold vault-relative Markdown paths")
     ap_add = sub.add_parser("add", help="create a dated OKF note with sources and links")
@@ -219,7 +263,9 @@ def main() -> int:
     ap_add.add_argument("--supersedes", default="", help="bundle-relative path of the concept being replaced")
     ap_add.add_argument("--source", action="append", default=[], help="OKF source URL (repeatable)")
     evidence = sub.add_parser("evidence", help="read one capture's metadata and source sections as JSON")
-    evidence.add_argument("path", help="bundle-relative capture path")
+    evidence.add_argument("path", help="bundle-relative capture path, or a knowflake:// passage citation")
+    evidence.add_argument("--json", action="store_true",
+                          help="JSON errors on stdout (results are always JSON)")
     pages = sub.add_parser("pages", help="plan, create or explicitly resume linked drafts")
     pages.add_argument("action", choices=("paths", "preview", "apply", "resume"))
     pages.add_argument("file", help="JSON file, '-' for stdin, or the job ID for resume")
@@ -324,8 +370,10 @@ def main() -> int:
     handler = {
         "init": lambda: cmd_init(vault, args.language, args.search_languages),
         "index": lambda: print_index(vault.resolve(), Bundle(vault).index()),
-        "search": lambda: cmd_search(vault, args.query, args.limit, args.all, args.fts, args.personal,
-                                     args.passages),
+        "search": lambda: (cmd_search_json(vault, args) if args.json else
+                           cmd_search(vault, args.query, args.limit, args.all, args.fts, args.personal,
+                                      args.passages, args.source_id)),
+        "ingest": lambda: cmd_ingest(vault, args),
         "eval": lambda: cmd_eval(vault, Path(args.cases).expanduser()),
         "add": lambda: cmd_add(vault, args),
         "page": lambda: cmd_page(vault, args),
@@ -341,6 +389,14 @@ def main() -> int:
         "retract": lambda: cmd_retract(vault, args.retract_value, args.apply),
         "repair": lambda: cmd_repair(vault, args.mapping, args.write_mapping, args.apply, args.project_root),
     }[args.cmd]
+    if args.cmd == "ingest":
+        if args.input != "-":
+            message = "only supplied text on stdin ('-') is supported; files and originals are not yet"
+            if args.json:
+                emit({"status": "error", "code": "unsupported_input", "message": message})
+                return 1
+            sys.exit(f"[knowflake] ingest: {message}")
+        args.body_file = "-"
     if getattr(args, "body_file", None) is not None:
         # Read input before taking the lock so a slow stdin cannot block other sessions.
         args.body = read_body(args.body_file)
@@ -356,6 +412,13 @@ def main() -> int:
                 return handler()
         return handler()
     except (ValueError, OSError, RuntimeError) as exc:
+        if getattr(args, "json", False):
+            # Codes are stable; messages name the rule, not local paths.
+            code = exc.code if isinstance(exc, KnowflakeError) else "invalid_request" if isinstance(
+                exc, ValueError) else "unavailable"
+            message = str(exc) if isinstance(exc, (KnowflakeError, ValueError)) else type(exc).__name__
+            emit({"status": "error", "code": code, "message": message})
+            return 1
         sys.exit(f"[knowflake] {args.cmd}: {exc}")
 
 

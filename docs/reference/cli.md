@@ -13,11 +13,12 @@ and constraints.
 | --- | --- |
 | `init` | Create a bundle; optionally set `--language` and `--search-languages`. |
 | `index` | Rebuild Markdown directory indexes and the SQLite FTS5 index. |
-| `search` | Search the index; `--passages` returns sections, `--personal` includes personal notes, `--fts` uses raw FTS5 syntax. |
+| `search` | Search the index; `--passages` returns sections, `--source-id ID` (with `--passages`) restricts hits to one source, `--json` emits one result, `--personal` includes personal notes, `--fts` uses raw FTS5 syntax. |
 | `eval` | Evaluate search ranking against a JSONL file of `q` and `gold` paths. |
 | `add`, `idea` | Create a dated note or draft idea. |
 | `capture` | Record a repeat-safe source snapshot. |
-| `evidence` | Return capture metadata and sections as JSON. |
+| `ingest - --title T --source-id ID` | Store supplied text from stdin as a structured capture, searchable at once; `--scope` is `unknown` by default; `--json` emits the result. |
+| `evidence` | Return capture metadata and sections as JSON, or the exact passage for a `knowflake://` citation. |
 | `page` | Create or revise one canonical page. |
 | `pages` | Plan, preview, apply or resume a linked draft batch. |
 | `verify` | Record a real review with `--by human:<id>` or `agent:<id>`. |
@@ -29,6 +30,12 @@ and constraints.
 | `dedup` | Find candidate near-duplicates; default threshold is 0.75. |
 | `retract` | Preview removal of a value read from stdin or a hidden prompt; `--apply` writes changes. |
 | `selftest` | Run round-trip checks in temporary bundles; do not pass `--vault`. |
+
+With `--json`, `ingest`, `search` and `evidence` print one JSON object on
+stdout: a result, or `{"status": "error", "code": ..., "message": ...}` with
+exit 1. An empty hit list is a success (exit 0). `ingest` currently accepts
+only supplied text on stdin; a file argument is reported as
+`unsupported_input`, not imported.
 
 `lint --share` examines staged files, not Git history, secrets in prose or
 distribution rights. It is not permission to share. For safeguards on

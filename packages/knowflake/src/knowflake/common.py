@@ -13,8 +13,10 @@ import stat
 import tempfile
 import unicodedata
 import urllib.parse
+import uuid
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 DB_NAME = "index.db"
@@ -35,6 +37,9 @@ PASSAGES_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(path UNI
                 "kind UNINDEXED, status UNINDEXED, heading, body, aliases, tokenize='porter unicode61')")
 TRIGRAM_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS passages_trigram USING fts5(heading, body, aliases, "
                "tokenize='trigram')")
+# Durable identity per passage row, same rowid. A separate table keeps older index layouts readable.
+TARGETS_DDL = ("CREATE TABLE IF NOT EXISTS passage_targets(rowid INTEGER PRIMARY KEY, citation TEXT, "
+               "source_id TEXT NOT NULL, capture_id TEXT)")
 
 def passage_layout(con: sqlite3.Connection) -> tuple[str, ...]:
     return tuple(row[1] for row in con.execute("PRAGMA table_info(passages)"))
@@ -396,15 +401,208 @@ def anchored_sections(text: str, *, capture: bool) -> list[tuple[str, str, str]]
 def passage_rows(vault: Path, metas: list[dict]) -> list[tuple[str, ...]]:
     """PASSAGE_COLUMNS rows for the given notes. An empty or repeated heading anchor is
     stored as '': the passage stays searchable but is not citable as an evidence anchor."""
-    rows = []
+    return [row for row, _ in passage_entries(vault, metas)]
+
+
+def passage_entries(vault: Path, metas: list[dict]) -> list[tuple[tuple[str, ...], tuple]]:
+    """(PASSAGE_COLUMNS row, (citation, source_id, capture_id)) per passage.
+
+    A structured capture contributes its stored passages; a damaged one contributes none rather
+    than boundaries guessed by the legacy section parser."""
+    entries = []
+    identity: list[str | None] = []
     for meta in metas:
         kind = note_kind(meta)
-        text = (vault / meta["path"]).read_text(encoding="utf-8", errors="replace")
+        path = vault / meta["path"]
+        source_id = ""
+        if kind == "capture":
+            data = path.read_bytes()
+            try:
+                stored = structured_capture(path, data)
+            except KnowflakeError:
+                continue
+            if stored is not None:
+                if not identity:
+                    identity.append(bundle_id(vault))
+                for passage in stored.passages:
+                    pid = passage["passage_id"]
+                    citation = f"knowflake://{identity[0]}/{stored.capture_id}/{pid}" if identity[0] else None
+                    row = (meta["path"], "", kind, meta["status"], " > ".join(stored.section_path(passage)),
+                           stored.text(passage), "")
+                    entries.append((row, (citation, stored.source_id, stored.capture_id)))
+                continue
+            source_id = _capture_fields(path).get("source_id", "")
+        text = path.read_text(encoding="utf-8", errors="replace")
         sections = anchored_sections(text, capture=kind == "capture")
         for i, (heading, body, unique) in enumerate(sections):
-            rows.append((meta["path"], unique, kind, meta["status"], heading, body,
-                         meta["aliases"] if i == 0 else ""))
-    return rows
+            entries.append(((meta["path"], unique, kind, meta["status"], heading, body,
+                             meta["aliases"] if i == 0 else ""), (None, source_id, None)))
+    return entries
+
+
+class KnowflakeError(ValueError):
+    """A rejected request or unusable stored record, with a stable machine-readable code."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+BUNDLE_FILE = "bundle.json"
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+CITATION_RE = re.compile(rf"knowflake://({UUID_RE.pattern})/({UUID_RE.pattern})/(p\d{{6,}})")
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate key")
+    return data
+
+
+def read_record(data: bytes, what: str) -> dict:
+    """A version-1 JSON record. Anything else is reported, never treated as absent."""
+    try:
+        record = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
+    except ValueError:
+        raise KnowflakeError(f"unreadable_{what}", f"{what} record is not readable JSON") from None
+    version = record.get("schema_version") if isinstance(record, dict) else None
+    if type(version) is not int or version != 1:
+        raise KnowflakeError(f"unsupported_{what}", f"{what} record has an unsupported schema_version")
+    return record
+
+
+def bundle_id(vault: Path) -> str | None:
+    """The bundle UUID, or None for a legacy bundle without bundle.json."""
+    path = vault / BUNDLE_FILE
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise KnowflakeError("unreadable_bundle", "bundle record is not readable") from None
+    identity = read_record(data, "bundle").get("bundle_id")
+    if not isinstance(identity, str) or not UUID_RE.fullmatch(identity):
+        raise KnowflakeError("unsupported_bundle", "bundle record has no valid bundle_id")
+    return identity
+
+
+def write_new_record(path: Path, record: dict) -> None:
+    """Create a JSON record; never replace one a parallel or earlier writer left."""
+    with path.open("x", encoding="utf-8", newline="") as stream:
+        stream.write(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+
+
+def assign_bundle_id(vault: Path) -> str:
+    """Under the write lock: the existing bundle ID, or a new one for a legacy bundle."""
+    identity = bundle_id(vault)
+    if identity is None:
+        identity = str(uuid.uuid4())
+        write_new_record(vault / BUNDLE_FILE, {"schema_version": 1, "bundle_id": identity})
+    return identity
+
+
+@dataclass(frozen=True)
+class StructuredCapture:
+    """A capture whose reading body, companion and passage map still match their bindings."""
+    capture_id: str
+    source_id: str
+    title: str
+    fields: dict[str, str]
+    body: bytes
+    sections: dict[int, dict]
+    passages: list[dict]
+
+    def text(self, item: dict) -> str:
+        start, end = item["byte_range"]
+        return self.body[start:end].decode("utf-8")
+
+    def heading(self, section: dict) -> str:
+        match = ATX_HEADING_RE.match(self.text(section))
+        return (match.group(2) or "").strip() if match else self.text(section)
+
+    def section_path(self, passage: dict) -> list[str]:
+        names, current = [], passage.get("section_id")
+        while current is not None:
+            section = self.sections[current]
+            names.append(self.heading(section))
+            current = section.get("parent")
+        return names[::-1]
+
+
+# `verify` may drop the blank line after the frontmatter; the reading body is unaffected.
+STRUCTURED_HEAD_RE = re.compile(rb"---\n(.*?\n)---\n\n?# ([^\r\n]+)\n\n", re.S)
+
+
+def _valid_range(item: dict, body: bytes) -> bool:
+    value = item.get("byte_range")
+    if (not isinstance(value, list) or len(value) != 2 or any(type(v) is not int for v in value)
+            or not 0 <= value[0] <= value[1] <= len(body)):
+        return False
+    # A UTF-8 continuation byte at either end would split a character.
+    return all(i == len(body) or body[i] & 0xC0 != 0x80 for i in value)
+
+
+def structured_capture(path: Path, data: bytes) -> StructuredCapture | None:
+    """None for a legacy capture (no capture_id). A structured capture whose body, companion or
+    passage map no longer matches raises KnowflakeError instead of falling back to guessing."""
+    front = re.match(rb"---\n(.*?\n)---\n", data, re.S)
+    if not front:
+        return None
+    fields = _frontmatter_fields(front.group(1).decode("utf-8", errors="replace").splitlines())
+    if "capture_id" not in fields:
+        return None
+
+    def damaged(why: str) -> KnowflakeError:
+        return KnowflakeError("damaged_capture", f"structured capture cannot be attested: {why}")
+
+    capture_id, size = fields["capture_id"], fields.get("content_bytes", "")
+    if not UUID_RE.fullmatch(capture_id) or not size.isdigit():
+        raise damaged("invalid capture fields")
+    head = STRUCTURED_HEAD_RE.match(data)
+    if not head:
+        raise damaged("reading body not found")
+    start = head.end()
+    body = data[start:start + int(size)]
+    if len(body) != int(size) or hashlib.sha256(body).hexdigest() != fields.get("content_sha256"):
+        raise damaged("reading body does not match content_sha256")
+    try:
+        body.decode("utf-8")
+        companion = path.with_name("capture.json").read_bytes()
+    except (OSError, UnicodeDecodeError):
+        raise damaged("companion or body unreadable") from None
+    if hashlib.sha256(companion).hexdigest() != fields.get("companion_sha256"):
+        raise damaged("companion does not match companion_sha256")
+    record = read_record(companion, "companion")
+    if record.get("capture_id") != capture_id or record.get("content_sha256") != fields["content_sha256"]:
+        raise damaged("companion is bound to another capture")
+    sections, passages = record.get("sections", []), record.get("passages")
+    if not isinstance(sections, list) or not isinstance(passages, list):
+        raise damaged("invalid passage map")
+    by_id = {}
+    for section in sections:
+        if not isinstance(section, dict) or type(section.get("id")) is not int or section["id"] in by_id \
+                or not _valid_range(section, body):
+            raise damaged("invalid section")
+        by_id[section["id"]] = section
+    for section in sections:
+        seen, current = set(), section.get("parent")
+        while current is not None:
+            if current not in by_id or current in seen:
+                raise damaged("invalid section parent")
+            seen.add(current)
+            current = by_id[current].get("parent")
+    ids = set()
+    for passage in passages:
+        pid = passage.get("passage_id") if isinstance(passage, dict) else None
+        if (not isinstance(pid, str) or not re.fullmatch(r"p\d{6,}", pid) or pid in ids
+                or not _valid_range(passage, body)
+                or passage.get("section_id", None) is not None and passage["section_id"] not in by_id):
+            raise damaged("invalid passage")
+        ids.add(pid)
+    title = head.group(2).decode("utf-8", errors="replace")
+    return StructuredCapture(capture_id, fields.get("source_id", ""), title, fields, body, by_id, passages)
 
 def _mask_fenced_code(text: str) -> tuple[list[str], bool]:
     fence: tuple[str, int] | None = None
@@ -702,8 +900,13 @@ def language_rules(language: str = "", search_languages: tuple[str, ...] = ()) -
     return rules
 
 def create_bundle(vault: Path, language: str = "", search_languages: tuple[str, ...] = ()) -> None:
-    """Create missing OKF structure; existing files are never replaced (`init` only)."""
+    """Create missing OKF structure; existing files are never replaced (`init` only).
+
+    Only a new bundle gets an ID here; a legacy one gets it on its first structured intake."""
+    new = not is_bundle(vault)
     vault.mkdir(parents=True, exist_ok=True)
+    if new and not (vault / BUNDLE_FILE).exists():
+        write_new_record(vault / BUNDLE_FILE, {"schema_version": 1, "bundle_id": str(uuid.uuid4())})
     (vault / "notes").mkdir(exist_ok=True)
     (vault / "sources").mkdir(exist_ok=True)
     for folder in PAGE_FOLDERS.values():

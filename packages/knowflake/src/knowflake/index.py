@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Callable
-from contextlib import closing
-from dataclasses import dataclass
 import json
 import os
 import re
@@ -13,29 +10,35 @@ import shlex
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
+
 from .common import (
-    INDEX_END,
     FTS_COLUMNS,
+    INDEX_END,
     INDEX_START,
-    PASSAGE_COLUMNS,
-    TRIGRAM_DDL,
-    has_trigram,
-    passage_layout,
-    passage_rows,
-    actor_kinds,
-    fts_layout,
     PAGE_FOLDERS,
+    PASSAGE_COLUMNS,
+    TARGETS_DDL,
+    TRIGRAM_DDL,
     _mask_fenced_code,
+    actor_kinds,
     atomic_write_text,
+    bundle_id,
     connect,
     db_path,
+    fts_layout,
+    has_trigram,
     is_personal,
     markdown_link,
     note_files,
     note_kind,
     parse_instant,
     parse_note,
+    passage_entries,
+    passage_layout,
     replaced_captures,
     require_complete,
 )
@@ -189,8 +192,10 @@ def rebuild_index(vault: Path, *, before_navigation_write: Callable[[Path, str],
                     )
                 if trigram:
                     con.execute(TRIGRAM_DDL)
-                for rowid, passage in enumerate(passage_rows(vault, rows), 1):
+                con.execute(TARGETS_DDL)
+                for rowid, (passage, target) in enumerate(passage_entries(vault, rows), 1):
                     con.execute(PASSAGE_INSERT, (rowid, *passage))
+                    con.execute("INSERT INTO passage_targets VALUES(?, ?, ?, ?)", (rowid, *target))
                     if trigram:  # Same rowid, so a fallback hit maps back to its passage.
                         con.execute(TRIGRAM_INSERT, (rowid, *passage[-3:]))  # heading, body, aliases
         finally:
@@ -317,6 +322,9 @@ class SearchHit:
     anchor: str | None = None
     heading: str = ""
     partial: bool = False
+    citation: str | None = None
+    source_id: str = ""
+    capture_id: str | None = None
 
 
 @dataclass
@@ -332,10 +340,13 @@ class OutdatedIndexError(ValueError):
 
 
 def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
-                  raw: bool, personal: bool, passages: bool) -> SearchResult:
+                  raw: bool, personal: bool, passages: bool, source_id: str | None = None) -> SearchResult:
     require_complete(vault)
+    bundle_id(vault)  # An unsupported bundle record is reported, never searched around.
     if limit < 1:
         raise ValueError("--limit must be at least 1")
+    if source_id is not None and not passages:
+        raise ValueError("--source-id needs --passages")
     db = db_path(vault)
     indexed = db.stat().st_mtime_ns
     now = dt.datetime.now(dt.timezone.utc)
@@ -352,13 +363,23 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
             raise OutdatedIndexError("index.db has an older layout")
         if passages:
             rows, unavailable = passage_hits(con, query, show_all, personal, raw)
+            has_targets = bool(con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'passage_targets'").fetchone())
+            if source_id is not None and not has_targets:
+                raise OutdatedIndexError("index.db has an older layout without source identities")
+            targets = {row[0]: row[1:] for row in con.execute(
+                "SELECT rowid, citation, source_id, capture_id FROM passage_targets")} if has_targets else {}
+            if source_id is not None:
+                rows = [row for row in rows if targets.get(row[0], (None, ""))[1] == source_id]
             states = {p: (status, stale, verified) for p, status, stale, verified in con.execute(
                 "SELECT path, status, stale_after, verified FROM notes")}
             gone = {path for _, path, *_ in rows if not (vault / path).is_file()}
             visible = [row for row in rows if row[1] not in gone][:limit]
             hits = [hit(path, kind, snippet, *states.get(path, ("", "", "")),
-                        heading=heading, anchor=anchor or None, partial=partial)
-                    for _, path, anchor, kind, heading, snippet, partial in visible]
+                        heading=heading, anchor=anchor or None, partial=partial,
+                        **dict(zip(("citation", "source_id", "capture_id"),
+                                   targets.get(rowid, (None, "", None)), strict=True)))
+                    for rowid, path, anchor, kind, heading, snippet, partial in visible]
             return SearchResult(hits, unavailable, tuple(sorted(gone)))
 
         match = fts_query(query, raw)
@@ -376,9 +397,10 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
 
 
 def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
-               raw: bool = False, personal: bool = False, passages: bool = False) -> int:
+               raw: bool = False, personal: bool = False, passages: bool = False,
+               source_id: str | None = None) -> int:
     try:
-        result = search_bundle(vault, query, limit, show_all, raw, personal, passages)
+        result = search_bundle(vault, query, limit, show_all, raw, personal, passages, source_id)
     except FileNotFoundError:
         print(f"[knowflake] No search index yet; an authorized `index` run creates it. Meanwhile: {grep_hint(vault, query)}")
         return 1
@@ -400,8 +422,10 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
         if passages:
             marks = [item.kind, item.verification, status, "STALE" if item.stale else "",
                      "newer than index" if item.newer_than_index else "", "partial word" if item.partial else ""]
-            where = f"{item.path}#{item.anchor}" if item.anchor else f"{item.path}  (no unique anchor; not citable)"
-            print(f"{vault / where}\n    {item.heading or '(text before the first heading)'}  "
+            where = (f"{vault / item.path}  {item.citation}" if item.citation
+                     else f"{vault / item.path}#{item.anchor}" if item.anchor
+                     else f"{vault / item.path}  (no unique anchor; not citable)")
+            print(f"{where}\n    {item.heading or '(text before the first heading)'}  "
                   f"[{' '.join(m for m in marks if m)}]\n    …{item.snippet}…")
         else:
             meta = " ".join(x for x in (item.note_type, item.verification, status, item.tags) if x)
