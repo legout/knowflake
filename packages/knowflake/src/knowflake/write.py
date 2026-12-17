@@ -724,8 +724,39 @@ def _page_list(pages: Sequence[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
-# shortcut: one level of balanced parentheses in a bare destination, e.g. plot(1).png; nest deeper if needed.
-EMBED_RE = re.compile(r"!\[[^\]\n]*\]\(\s*(<[^>\n]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+\"[^\"\n]*\")?\s*\)")
+EMBED_OPEN = re.compile(r"!\[[^\]\n]*\]\(\s*")
+EMBED_ANGLE = re.compile(r"<[^>\n]*>")
+EMBED_TAIL = re.compile(r"(?:\s+\"[^\"\n]*\")?\s*\)")
+
+
+def _bare_end(text: str, i: int) -> int | None:
+    """End of a bare destination at i: no whitespace, parentheses balanced at any depth (CommonMark)."""
+    depth, k = 0, i
+    while k < len(text) and not text[k].isspace():
+        if text[k] == "(":
+            depth += 1
+        elif text[k] == ")":
+            if not depth:
+                break
+            depth -= 1
+        k += 1
+    return k if k > i and not depth else None
+
+
+def embeds(text: str):
+    """(start, end, destination) of each image embed in text, in order and non-overlapping."""
+    pos = 0
+    while (m := EMBED_OPEN.search(text, pos)):
+        i, found = m.end(), None
+        angle = EMBED_ANGLE.match(text, i)
+        for k in ([angle.end()] if angle else []) + [_bare_end(text, i)]:
+            tail = EMBED_TAIL.match(text, k) if k is not None else None
+            if tail:
+                found = (m.start(), tail.end(), text[i:k])
+                break
+        if found:
+            yield found
+        pos = found[1] if found else m.start() + 1
 
 
 def asset_name(value: object) -> str:
@@ -759,11 +790,12 @@ def authorized_assets(base: Path, assets: Sequence[str]) -> dict[str, Path]:
 
 def embed_target(text: str) -> str | None:
     """The normalized local destination of a block that is exactly one image embed, else None."""
-    match = EMBED_RE.fullmatch(text.strip())
-    if not match:
+    text = text.strip()
+    match = next(embeds(text), None)
+    if not match or match[:2] != (0, len(text)):
         return None
     try:
-        return asset_name(match.group(1).strip("<>"))
+        return asset_name(match[2].strip("<>"))
     except KnowflakeError:
         return None
 
@@ -862,10 +894,10 @@ def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, 
     supplied = {tuple(i["byte_range"]): i for i in mapping.get("items", []) if i["kind"] == "figure"}
     text = body.decode("utf-8")
     used, skipped, unsupplied, nested = set(), 0, 0, []
-    for match in EMBED_RE.finditer(text):
-        start = len(text[:match.start()].encode("utf-8"))
-        end = start + len(match.group(0).encode("utf-8"))
-        target = asset_name_or_none(match.group(1).strip("<>"))
+    for first, last, destination in embeds(text):
+        start = len(text[:first].encode("utf-8"))
+        end = start + len(text[first:last].encode("utf-8"))
+        target = asset_name_or_none(destination.strip("<>"))
         owner = next((p for p in passages if p["byte_range"][0] <= start < p["byte_range"][1]), None)
         whole = owner is not None and embed_target(body[slice(*owner["byte_range"])].decode("utf-8")) == target
         item = supplied.pop((start, end), None)
