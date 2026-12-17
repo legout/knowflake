@@ -44,7 +44,7 @@ opt-in for reads and search.
 Single writes return a `WriteResult` with the bundle-relative path and index
 report; an existing capture may have no index report. See the [writing guide](../how-to/write.md)
 for revision and evidence requirements. Consult the method signatures in
-[reader.py](https://github.com/legout/knowflake/blob/main/src/knowflake/reader.py)
+[reader.py](https://github.com/legout/knowflake/blob/main/packages/knowflake/src/knowflake/reader.py)
 for the full keyword arguments.
 
 ## Sharing

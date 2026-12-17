@@ -37,6 +37,21 @@ Visit the [documentation site](https://legout.github.io/knowflake/) or see the
 [bundle concepts](docs/explanation/bundles.md).
 For a local documentation site, see [Build the documentation](docs/how-to/docs.md).
 
+## Develop from a checkout
+
+This repository is a uv workspace. The [core package](packages/knowflake/)
+owns its version, source and tests. Run these commands from the repository root:
+
+```sh
+uv sync --locked --package knowflake --python 3.12
+uv run --package knowflake knowflake --version
+uv run --package knowflake python -m unittest discover -s packages/knowflake/tests
+uv build --package knowflake --out-dir dist/knowflake
+```
+
+For an editable install into an existing environment, use
+`python -m pip install -e ./packages/knowflake` instead of `-e .`.
+
 ## Python
 
 ```python

@@ -24,27 +24,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.REF }}
-      - name: Tag matches the pyproject version
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
-          test "v$version" = "$REF"
       # astral-sh/setup-uv v10.4.2
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           python-version: "3.12"
-      - run: uv build
+          enable-cache: false
+      - name: Tag matches the core package version
+        run: |
+          version="$(uv version --package knowflake --short)"
+          test "v$version" = "$REF"
+      - run: uv build --package knowflake --out-dir dist/knowflake
       - name: Gates against the built wheel
         run: |
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python dist/knowflake-*.whl
+          uv pip install --python .venv/bin/python \
+            dist/knowflake/knowflake-*.whl
           .venv/bin/knowflake selftest
           PATH="$PWD/.venv/bin:$PATH" \
-            .venv/bin/python -I -m unittest discover -s tests
+            .venv/bin/python -I -m unittest discover -s packages/knowflake/tests
       # actions/upload-artifact v7.0.2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: dist
-          path: dist/
+          path: dist/knowflake/
           if-no-files-found: error
 
   publish:
@@ -57,6 +59,7 @@ jobs:
           name: dist
           path: dist/
       # pypa/gh-action-pypi-publish v1.14.3
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+      - uses: >-
+          pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
