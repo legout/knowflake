@@ -45,6 +45,7 @@ from .common import (
     markdown_link,
     markdown_outside_code,
     md_links,
+    note_files,
     now_utc,
     parse_instant,
     parse_note,
@@ -1033,20 +1034,41 @@ def archive_bytes(vault: Path, original: Path, digest: str) -> Path:
     return target
 
 
+def visible_source(vault: Path, path: Path) -> bool:
+    """D10: the ordinary reading boundary (`Bundle._path`): the resolved path stays in `sources/`,
+    outside dot-directories, so hidden history and aliases into personal material are never read."""
+    try:
+        parts = path.resolve().relative_to(vault.resolve()).parts
+    except ValueError:
+        return False
+    return parts[:1] == ("sources",) and not any(part.startswith(".") for part in parts)
+
+
+def source_records(vault: Path) -> list[Path]:
+    return [r for r in sorted((vault / "sources").glob("*/source.json"))
+            if not r.parent.is_symlink() and visible_source(vault, r)]
+
+
+def record_addresses(data: dict) -> list[dict]:
+    """B17 address objects; other entries are not addresses."""
+    return [a for a in data.get("addresses") or [] if isinstance(a, dict) and isinstance(a.get("address"), str)]
+
+
 def source_candidates(vault: Path, address: str, body_hash: str, digest: str) -> dict[str, str]:
-    """Spec 0001 D6 step 3: visible sources sharing the original or reading hash or a known address.
-    Only `sources/` is searched, so personal material never appears. Returns source_id -> display title."""
+    """Spec 0001 D6 step 3: visible sources sharing the original or reading hash or a known address
+    (current or former). Returns source_id -> display title."""
     found: dict[str, str] = {}
     sources = vault / "sources"
-    for record in sorted(sources.glob("*/source.json")):
+    for record in source_records(vault):
         data = read_record(record.read_bytes(), "source")  # An unsupported record is reported, not skipped.
-        fields = [_capture_fields(c) for c in sorted(record.parent.glob("*/capture.md"))]
-        if (address and address in (data.get("addresses") or [])
+        fields = [_capture_fields(c) for c in sorted(record.parent.glob("*/capture.md"))
+                  if visible_source(vault, c)]
+        if (address and address in (a["address"] for a in record_addresses(data))
                 or any(f.get("content_sha256") == body_hash or digest and f.get("original_sha256") == digest
                        or address and f.get("source_address") == address for f in fields)):
             found[str(data.get("source_id"))] = str(data.get("title", ""))
-    for capture in sorted(sources.rglob("*.md")):  # Legacy portable captures carry a source_id.
-        if capture.name in RESERVED or capture.name == "capture.md":
+    for capture in note_files(sources, personal=False):  # Legacy portable captures carry a source_id.
+        if capture.name in RESERVED or capture.name == "capture.md" or not visible_source(vault, capture):
             continue
         f = _capture_fields(capture)
         sid = f.get("source_id", "")
@@ -1153,10 +1175,13 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
     reported = {"scope": scope, **(coverage or {})}
     published = ("", "")
 
-    def exact_repeat(source_dir: Path) -> tuple[Path, StructuredCapture] | None:
-        """D5: the same evidence and attribution, ignoring generated IDs and storage paths."""
+    def exact_repeat(source_dir: Path, moved: bool = False) -> tuple[Path, StructuredCapture] | None:
+        """D5: the same evidence and attribution, ignoring generated IDs and storage paths.
+        `moved`: the source was selected, so a changed address alone is a location change (D5/D6)."""
         expected = {**companion_for(""), "capture_id": None}
         for capture in sorted(source_dir.glob("*/capture.md")):
+            if not visible_source(vault, capture):
+                continue
             try:
                 stored = structured_capture(capture, capture.read_bytes())
             except KnowflakeError:
@@ -1166,7 +1191,7 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                     or stored.fields.get("capture_scope") != scope
                     or stored.fields.get("source_version", "") != (edition or "")
                     or stored.fields.get("original_sha256", "") != (digest or "")
-                    or stored.fields.get("source_address", "") != (address or "")
+                    or not moved and stored.fields.get("source_address", "") != (address or "")
                     or bool(stored.fields.get("preserved_original")) != archive):
                 continue
             kept = json.loads(capture.with_name("capture.json").read_bytes())
@@ -1176,27 +1201,36 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                 return capture, stored
         return None
 
+    def record_move(record: Path, existing: dict) -> None:
+        """B17: a confirmed address becomes current; earlier ones stay as former addresses (D6)."""
+        known = record_addresses(existing)
+        if not address or any(a["address"] == address and a.get("current") is True for a in known):
+            return
+        existing["addresses"] = [*({**a, "current": False} for a in known if a["address"] != address),
+                                 {"address": address, "current": True}]
+        atomic_write_bytes(record, (json.dumps(existing, indent=2, ensure_ascii=False) + "\n").encode())
+
     with write_lock(vault):
-        if source_id is None and not new_source:
-            repeats = sorted(d.parent.name for d in (vault / "sources").glob("*/source.json")
-                             if not d.parent.is_symlink() and exact_repeat(d.parent) is not None)
-            if len(repeats) == 1:
-                source_id = repeats[0]
-            else:
-                found = source_candidates(vault, address or "", body_hash, digest or "")
-                if repeats:  # Several sources hold this exact evidence: never pick one.
-                    found = {sid: title for sid, title in found.items() if sid in repeats}
-                if found:  # D13: no capture, preference, bundle ID or index change.
-                    return IngestResult("needs_selection", "", "", "", candidates=[
-                        {"source_id": sid, "title": shown} for sid, shown in found.items()])
-        if source_id is None:
-            source_id = new_source_id(vault, title)
         try:
             # Reading an asset is part of the write: a failure leaves an incomplete, retryable intake.
+            # Digest before any repeat comparison, since stored figure passages carry their sha256 (D5).
             digests = {name: file_sha256(file) for name, file in supplied.items()}
             for passage in passages:
                 if passage["kind"] == "figure" and "path" in passage:
                     passage["sha256"] = digests[passage["path"]]
+            if source_id is None and not new_source:
+                repeats = sorted(r.parent.name for r in source_records(vault) if exact_repeat(r.parent) is not None)
+                if len(repeats) == 1:
+                    source_id = repeats[0]
+                else:
+                    found = source_candidates(vault, address or "", body_hash, digest or "")
+                    if repeats:  # Several sources hold this exact evidence: never pick one.
+                        found = {sid: title for sid, title in found.items() if sid in repeats}
+                    if found:  # D13: no capture, preference, bundle ID or index change.
+                        return IngestResult("needs_selection", "", "", "", candidates=[
+                            {"source_id": sid, "title": shown} for sid, shown in found.items()])
+            if source_id is None:
+                source_id = new_source_id(vault, title)
             source_dir = vault / "sources" / source_id
             record = source_dir / "source.json"
             existing: dict = {}
@@ -1206,9 +1240,10 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                 existing = read_record(record.read_bytes(), "source")
                 if existing.get("source_id") != source_id:
                     raise KnowflakeError("source_path_conflict", "the source directory belongs to another source")
-                repeat = exact_repeat(source_dir)
+                repeat = exact_repeat(source_dir, moved=True)
                 if repeat is not None:
                     capture, stored = repeat
+                    record_move(record, existing)  # A location change alone keeps the capture (D5).
                     rel = capture.relative_to(vault).as_posix()
                     published = (stored.capture_id, rel)
                     if archive and original is not None:  # Restores a lost copy; never a second one.
@@ -1226,11 +1261,9 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             # Own the source before any fallible asset copy, so a retry recognizes an interrupted attempt (D5).
             if not record.exists():
                 write_new_record(record, {"schema_version": 1, "source_id": source_id, "title": title,
-                                          "addresses": [address] if address else []})
-            elif address and address not in existing.get("addresses", []):
-                # A confirmed move adds the current address; captures keep their own (D6 address history).
-                existing["addresses"] = [*existing.get("addresses", []), address]
-                atomic_write_bytes(record, (json.dumps(existing, indent=2, ensure_ascii=False) + "\n").encode())
+                                          "addresses": [{"address": address, "current": True}] if address else []})
+            else:
+                record_move(record, existing)  # Captures keep their own address at intake.
             for name, file in supplied.items():  # Same relative layout, so the unchanged embeds still resolve.
                 target = folder / name
                 safe_dir(vault, target.parent)
@@ -1269,7 +1302,7 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             rebuild_index(vault)
             return IngestResult("created", source_id, capture_id, rel, coverage=reported, warnings=warnings)
         except OSError:
-            return IngestResult("incomplete", source_id, *published, coverage=reported, warnings=[RETRY_HINT])
+            return IngestResult("incomplete", source_id or "", *published, coverage=reported, warnings=[RETRY_HINT])
 
 
 def _verify(vault: Path, rel: str, by: str) -> WriteResult:
