@@ -83,6 +83,109 @@ class ReadingTest(unittest.TestCase):
         self.assertIn("Zwei", duplicate.snippet)
         self.assertIsNone(duplicate.anchor)
 
+    def test_structured_passages_keep_occurrence_identity_across_rebuild(self):
+        text = ("# System\n\n## Limits\n\n1. Blue: 12 minutes\n\n1. Identical item\n\n"
+                "## Limits\n\n1. Green: 20 minutes\n\n1. Identical item")
+        bundle = Bundle(self.vault)
+        result = bundle.ingest(text=text, title="Limits manual", source_id="limits")
+        self.assertEqual((result.status, result.source_id), ("created", "limits"))
+        capture = bundle.read(result.path)
+        self.assertFalse(capture.metadata.get("original_sha256"))
+        self.assertFalse(capture.metadata.get("preserved_original"))
+        self.assertFalse(capture.metadata.get("source_address"))
+
+        blue, = bundle.search("Blue", passages=True, source_id="limits").hits
+        green, = bundle.search("Green", passages=True, source_id="limits").hits
+        same = bundle.search("Identical", passages=True, source_id="limits").hits
+        self.assertEqual(len(same), 2)
+        hits = [blue, green, *same]
+        citations = [hit.citation for hit in hits]
+        self.assertEqual(len(set(citations)), 4)
+        expected = ["1. Blue: 12 minutes", "1. Green: 20 minutes",
+                    "1. Identical item", "1. Identical item"]
+        self.assertEqual([bundle.resolve(c).text for c in citations], expected)
+
+        companion = json.loads((self.vault / result.path).with_name("capture.json").read_text(encoding="utf-8"))
+        sections = companion["sections"]
+        body = text.encode("utf-8")
+        limits = [s for s in sections if body[s["byte_range"][0]:s["byte_range"][1]] == b"## Limits"]
+        self.assertEqual(len(limits), 2)
+        self.assertNotEqual(limits[0]["id"], limits[1]["id"])
+        self.assertTrue(all(s.get("parent") for s in limits))
+        passage_sections = {p["section_id"] for p in companion["passages"] if p.get("section_id")}
+        self.assertTrue({s["id"] for s in limits} <= passage_sections)
+
+        bundle.index()
+        reopened = Bundle(self.vault)
+        self.assertEqual([reopened.resolve(c).text for c in citations], expected)
+        self.assertEqual({h.citation for h in reopened.search("Identical", passages=True, source_id="limits").hits},
+                         set(citations[2:]))
+        cli = json.loads(self.sb("search", "Blue", "--passages", "--source-id", "limits", "--json"))
+        self.assertEqual(cli["hits"][0]["citation"], citations[0])
+        resolved = json.loads(self.sb("evidence", citations[0], "--json"))
+        self.assertEqual(resolved["text"], expected[0])
+
+    def test_cli_ingest_json_is_immediately_searchable_from_python(self):
+        text = "## Limits\n\n1. Blue: 12 minutes"
+        result = json.loads(self.sb("ingest", "-", "--title", "Manual", "--source-id", "manual",
+                                    "--json", body=text))
+        self.assertEqual((result["status"], result["source_id"]), ("created", "manual"))
+        hit, = Bundle(self.vault).search("Blue", passages=True, source_id="manual").hits
+        self.assertEqual(Bundle(self.vault).resolve(hit.citation).text, "1. Blue: 12 minutes")
+
+    def test_long_unstructured_text_uses_code_points_and_utf8_ranges(self):
+        text = "é" * 4000 + "Z"
+        bundle = Bundle(self.vault)
+        result = bundle.ingest(text=text, title="Long", source_id="long")
+        companion = json.loads((self.vault / result.path).with_name("capture.json").read_text(encoding="utf-8"))
+        passages = companion["passages"]
+        self.assertEqual([p["byte_range"] for p in passages], [[0, 8000], [8000, 8001]])
+        identity = json.loads((self.vault / "bundle.json").read_text(encoding="utf-8"))["bundle_id"]
+        citations = [f"knowflake://{identity}/{result.capture_id}/{p['passage_id']}" for p in passages]
+        self.assertEqual([bundle.resolve(c).text for c in citations], ["é" * 4000, "Z"])
+
+    def test_long_prose_prefers_sentence_then_word_boundaries(self):
+        bundle = Bundle(self.vault)
+        examples = [("Sentence", "A" * 3990 + ". " + "B" * 20, {3991, 3992}),
+                    ("Word", "A" * 3990 + " " + "B" * 20, {3990, 3991})]
+        for title, text, boundaries in examples:
+            with self.subTest(title=title):
+                result = bundle.ingest(text=text, title=title, source_id=title.lower())
+                companion = json.loads((self.vault / result.path).with_name("capture.json").read_text(encoding="utf-8"))
+                ranges = [p["byte_range"] for p in companion["passages"]]
+                self.assertEqual(len(ranges), 2)
+                self.assertEqual(ranges[0][0], 0)
+                self.assertIn(ranges[0][1], boundaries)
+                self.assertEqual(ranges[0][1], ranges[1][0])
+                self.assertEqual(ranges[1][1], len(text.encode("utf-8")))
+
+    def test_unsupported_bundle_version_is_reported_without_rewriting(self):
+        descriptor = self.vault / "bundle.json"
+        descriptor.write_text(json.dumps({"schema_version": 999,
+                                          "bundle_id": "bc46dbcb-790b-49fa-9114-73152ae170b3"}),
+                              encoding="utf-8")
+        before = descriptor.read_bytes()
+        with self.assertRaises(ValueError):
+            Bundle(self.vault)
+        result = subprocess.run(["knowflake", "--vault", str(self.vault), "search", "missing", "--json"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)["status"], "error")
+        self.assertEqual(descriptor.read_bytes(), before)
+
+    def test_legacy_reads_never_assign_a_bundle_id(self):
+        old = self.capture("v1", "## Limits\nOne\n\n## Limits\nTwo")
+        (self.vault / "bundle.json").unlink(missing_ok=True)
+        before = {p.relative_to(self.vault): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()}
+        bundle = Bundle(self.vault)
+        self.assertEqual(bundle.resolve(old).text, "## Limits\nOne\n\n## Limits\nTwo")
+        with self.assertRaises(ValueError):
+            bundle.resolve(old + "#limits")
+        bundle.read(old)
+        self.assertEqual({p.relative_to(self.vault): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()},
+                         before)
+        self.assertFalse((self.vault / "bundle.json").exists())
+
     def test_equal_source_bytes_do_not_merge_identity_or_imply_a_twin(self):
         bundle = Bundle(self.vault)
         original = self.root / "shared.txt"
