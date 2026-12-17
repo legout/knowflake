@@ -2,14 +2,21 @@
 
 import hashlib
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
 
+from . import graph, write
 from .common import (
+    CITATION_RE,
+    KnowflakeError,
     anchored_sections,
+    body_sections,
+    bundle_id,
     frontmatter_values,
+    heading_anchor,
     is_bundle,
     is_personal,
     note_kind,
@@ -18,19 +25,33 @@ from .common import (
     split_note,
     strip_capture_tail,
     strip_superseded_footer,
+    structured_capture,
     verified_text,
     write_lock,
 )
-from . import graph, write
 from .doctor import Diagnosis, doctor_findings
-from .index import Evaluation, IndexReport, SearchResult, evaluate, rebuild_index, search_bundle
+from .index import (
+    Evaluation,
+    IndexReport,
+    SearchResult,
+    evaluate,
+    rebuild_index,
+    search_bundle,
+)
 from .maintenance import (
-    Duplicate, LintReport, Orphans, duplicate_pairs, fix_indexes, lint_findings, orphan_findings, unique_section,
+    Duplicate,
+    LintReport,
+    Orphans,
+    duplicate_pairs,
+    fix_indexes,
+    lint_findings,
+    orphan_findings,
+    unique_section,
 )
 from .page_jobs import PageResult, apply_pages, resume_pages
 from .pages import PagePreview, page_paths, preview_pages
 from .repair import RepairReport, repair_bundle, write_mapping
-from .write import WriteResult, evidence_set
+from .write import IngestResult, WriteResult, _ingest, evidence_set
 
 
 @dataclass
@@ -59,6 +80,19 @@ class Evidence:
     text: str
 
 
+@dataclass(frozen=True)
+class PassageEvidence(Evidence):
+    """`text` is the exact quotation; `sections` is context (outermost first), never part of it.
+    No original is claimed: supplied text has no original digest or archive."""
+    citation: str = ""
+    source_id: str = ""
+    capture_id: str = ""
+    passage_id: str = ""
+    byte_range: tuple[int, int] = (0, 0)
+    sections: tuple[str, ...] = ()
+    capture_scope: str = ""
+
+
 def _document(root: Path, path: Path) -> Document:
     data = path.read_bytes()
     text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -78,10 +112,19 @@ def _document(root: Path, path: Path) -> Document:
     relations = []
     links, sources = evidence_set(text)
     if kind == "capture":
-        original = verified_text(data)
-        body = original[1] if original else strip_capture_tail(body).rstrip()
+        # A structured capture is read from its own bounds; a broken or unsupported one is reported.
+        stored = structured_capture(path, data)
+        if stored:
+            body = stored.body.decode("utf-8")
+            found = body_sections(body)
+            counts = Counter(heading_anchor(h) for h, _ in found)
+            triples = [(h, b, a if counts[a] == 1 else "") for h, b in found for a in [heading_anchor(h)]]
+        else:
+            original = verified_text(data)
+            body = original[1] if original else strip_capture_tail(body).rstrip()
+            triples = anchored_sections(text, capture=True)
         sections = [Evidence(relative, anchor or None, heading or None, content)
-                    for heading, content, anchor in anchored_sections(text, capture=True)]
+                    for heading, content, anchor in triples]
         anchors = [s.anchor for s in sections if s.anchor]
         pairs = replaced_captures(root)
         twin = pairs.get(relative) or next((old for old, new in pairs.items() if new == relative), None)
@@ -109,6 +152,7 @@ class Bundle:
         self._project_root = Path(project_root).resolve() if project_root is not None else self._root.parent
         if not is_bundle(self._root):
             raise FileNotFoundError(f"Not a Knowflake bundle: {self._root}")
+        bundle_id(self._root)  # Report an unsupported bundle record; never read around it.
 
     @classmethod
     def init(cls, path: str | Path, *, language: str | None = None,
@@ -155,6 +199,12 @@ class Bundle:
             origin_projects=origin_projects, source_path=self._source_path,
         )
 
+    def ingest(self, *, text: str, title: str, source_id: str, scope: str = "unknown") -> IngestResult:
+        """Store supplied reading text under an explicit source ID; searchable on return.
+
+        No original, address or archive is recorded for supplied text."""
+        return _ingest(self._root, text=text, title=title, source_id=source_id, scope=scope)
+
     def page_paths(self, pages: list[dict]) -> PagePreview:
         """Resolve kinds and titles without approving a draft or writing files."""
         return page_paths(self._root, pages)
@@ -190,8 +240,10 @@ class Bundle:
             return write._verify(self._root, path, by)
 
     def search(self, query: str, *, limit: int = 5, show_all: bool = False,
-               raw: bool = False, personal: bool = False, passages: bool = False) -> SearchResult:
-        return search_bundle(self._root, query, limit, show_all, raw, personal, passages)
+               raw: bool = False, personal: bool = False, passages: bool = False,
+               source_id: str | None = None) -> SearchResult:
+        """`source_id` restricts passage hits to one source and requires `passages=True`."""
+        return search_bundle(self._root, query, limit, show_all, raw, personal, passages, source_id)
 
     def eval(self, cases: list[dict]) -> Evaluation:
         """Evaluate ordinary page ranking with q/gold cases in input order."""
@@ -260,7 +312,10 @@ class Bundle:
         return _document(self._root, self._path(path, personal))
 
     def resolve(self, citation: str, *, personal: bool = False) -> Evidence:
-        """Follow a bundle-relative citation; never substitute a newer version."""
+        """Follow a bundle-relative citation or a knowflake:// passage identity;
+        never substitute a newer version or another capture."""
+        if citation.startswith("knowflake://"):
+            return self._resolve_passage(citation)
         path, marker, fragment = citation.partition("#")
         if not marker:
             document = self.read(path, personal=personal)
@@ -270,5 +325,32 @@ class Bundle:
         header, _, _ = split_note(text, target.stem)
         capture = path.startswith("sources/") or frontmatter_values(header.splitlines()).get("type") == "source"
         anchor = unquote(fragment)
-        heading, body = unique_section(text, anchor, path, capture=capture)
+        stored = structured_capture(target, target.read_bytes()) if capture else None
+        if stored:
+            heading, body = unique_section("\n" + stored.body.decode("utf-8"), anchor, path, capture=False)
+        else:
+            heading, body = unique_section(text, anchor, path, capture=capture)
         return Evidence(path, anchor, heading, body)
+
+    def _resolve_passage(self, citation: str) -> Evidence:
+        match = CITATION_RE.fullmatch(citation)
+        if not match:
+            raise KnowflakeError("invalid_citation", "expected knowflake://<bundle>/<capture>/<passage>")
+        bundle, capture_id, passage_id = match.groups()
+        if bundle != bundle_id(self._root):
+            raise KnowflakeError("unknown_bundle", "the citation names another or an unidentified bundle")
+        found = [p for p in (self._root / "sources").glob(f"*/{capture_id}/capture.md")
+                 if not p.is_symlink() and p.resolve().is_relative_to(self._root)]
+        if len(found) != 1:
+            raise KnowflakeError("unknown_capture", "the cited capture is not in this bundle")
+        stored = structured_capture(found[0], found[0].read_bytes())
+        if stored is None or stored.capture_id != capture_id:
+            raise KnowflakeError("damaged_capture", "the cited capture is not a structured capture")
+        passage = next((p for p in stored.passages if p["passage_id"] == passage_id), None)
+        if passage is None:
+            raise KnowflakeError("unknown_passage", "the cited passage is not in this capture")
+        names = tuple(stored.section_path(passage))
+        start, end = passage["byte_range"]
+        return PassageEvidence(found[0].relative_to(self._root).as_posix(), None, names[-1] if names else None,
+                               stored.text(passage), citation, stored.source_id, capture_id, passage_id,
+                               (start, end), names, stored.fields.get("capture_scope", ""))

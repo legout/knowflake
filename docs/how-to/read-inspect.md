@@ -48,4 +48,20 @@ Each item in `doc.sections` has the heading, text and a nullable anchor.
 Repeated headings stay separate and cannot be cited by anchor. A recorded
 `twin` is the same evidence, not independent confirmation.
 
+## Cite one occurrence in supplied text
+
+```python
+result = bundle.ingest(text=manual_text, title="Limits manual", source_id="limits")
+hit, = bundle.search("Blue", passages=True, source_id="limits").hits
+evidence = bundle.resolve(hit.citation)
+print(evidence.text, evidence.sections)
+```
+
+`hit.citation` is `knowflake://<bundle>/<capture>/<passage>`. It names one
+occurrence, so two identical list items under two equal headings keep distinct
+citations, and an index rebuild does not change them. `evidence.text` is the
+exact supplied text; the section path is context, not part of the quotation.
+Supplied text records no original file, digest or address. The same citation
+works with `knowflake --vault knowledge evidence CITATION --json`.
+
 To plan linked drafts, continue with [Create linked drafts](linked-drafts.md).

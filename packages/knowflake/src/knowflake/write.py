@@ -4,25 +4,32 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import re
 import shutil
 import sys
 import urllib.parse
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from dataclasses import field as default
 from pathlib import Path
 
 from .common import (
     ACTOR,
+    ATX_HEADING_RE,
     FRONTMATTER_FIELD,
     LANGUAGE_RE,
     PAGE_FOLDERS,
     RESERVED,
+    SOURCE_ID_RE,
     VALID_STATUS,
     WIKILINK_RE,
+    KnowflakeError,
     _capture_fields,
+    assign_bundle_id,
     atomic_write_bytes,
     atomic_write_text,
     create_bundle,
@@ -41,14 +48,18 @@ from .common import (
     portable_source,
     preserved_original,
     project_origins,
+    read_record,
     require_complete,
     resolve_link,
+    safe_dir,
     slugify,
     source_link,
     strip_flow_comment,
+    structured_capture,
     vault_lock,
     write_lock,
     write_log,
+    write_new_record,
 )
 from .index import IndexReport, cmd_index, rebuild_index
 from .maintenance import (
@@ -501,7 +512,7 @@ def _capture(vault: Path, title: str, body: str, *, source: str, source_id: str 
             # One chain per source ID; captures without an ID chain by URI. The two never mix.
             in_chain = (meta.get("source_id") == source_id if source_id
                         else not meta.get("source_id") and meta.get("source_uri") == source)
-            if (not in_chain or meta.get("capture_scope") not in ("full", "excerpt")
+            if (not in_chain or meta.get("capture_id") or meta.get("capture_scope") not in ("full", "excerpt")
                     or not re.fullmatch(r"[0-9a-f]{64}", meta.get("content_sha256", ""))):
                 continue  # Ignore unrelated and unmarked or malformed captures.
             # Capture time is immutable; mtime changes when a capture is verified.
@@ -569,6 +580,193 @@ def _capture(vault: Path, title: str, body: str, *, source: str, source_id: str 
         shown = f"`{source}`" if source_id else source  # A portable address stays inert text.
         write_log(vault, "Source capture", f"`{snapshot.relative_to(vault)}` from {shown}")
         return WriteResult(snapshot.relative_to(vault).as_posix(), rebuild_index(vault))
+
+PROSE_LIMIT = 4000  # Unicode code points (spec 0001 D2).
+LIST_ITEM_RE = re.compile(r"^ {0,3}(?:\d{1,9}[.)]|[-*+])(?:[ \t]|$)")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+SENTENCE_END_RE = re.compile(r"[.!?][\"')\]]*\s+")
+TABLE_DELIMITER_RE = re.compile(r"^ {0,3}\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
+
+
+def prose_cuts(text: str) -> list[int]:
+    """Code point offsets splitting prose into pieces of at most PROSE_LIMIT code points: the last
+    sentence boundary within the limit, else the last word boundary, else the limit itself."""
+    cuts, start = [], 0
+    while len(text) - start > PROSE_LIMIT:
+        window = text[start:start + PROSE_LIMIT]
+        ends = [m.end() for m in SENTENCE_END_RE.finditer(window)]
+        words = [m.end() for m in re.finditer(r"\s+", window) if m.start() > 0]
+        start += ends[-1] if ends else words[-1] if words else PROSE_LIMIT
+        cuts.append(start)
+    return cuts
+
+
+def segment(text: str) -> tuple[list[dict], list[dict]]:
+    """(sections, passages) with UTF-8 byte ranges into text (spec 0001 D2, B19, B21).
+
+    Each ATX heading outside fenced code is a section; blank lines separate blocks; a list block
+    yields one passage per item with its continuation lines; long plain prose is split.
+    Fenced code, tables and other blocks stay whole."""
+    lines = []  # (code point start, byte start, line without its ending)
+    cp = byte = 0
+    for raw in re.findall(r"[^\n]*\n|[^\n]+$", text):
+        lines.append((cp, byte, raw.rstrip("\r\n")))
+        cp += len(raw)
+        byte += len(raw.encode("utf-8"))
+    sections: list[dict] = []
+    passages: list[dict] = []
+    stack: list[tuple[int, int]] = []  # (level, section id)
+
+    def span(first: int, last: int) -> tuple[int, int, int, int]:
+        start_cp, start_byte, _ = lines[first]
+        end_cp, end_byte, content = lines[last]
+        return start_cp, start_byte, end_cp + len(content), end_byte + len(content.encode("utf-8"))
+
+    def add(first: int, last: int, prose: bool) -> None:
+        start_cp, start_byte, end_cp, end_byte = span(first, last)
+        bounds = [start_byte]
+        if prose:
+            block = text[start_cp:end_cp]
+            bounds += [start_byte + len(block[:cut].encode("utf-8")) for cut in prose_cuts(block)]
+        for begin, end in zip(bounds, bounds[1:] + [end_byte], strict=True):
+            passage = {"passage_id": f"p{len(passages) + 1:06d}", "kind": "text", "byte_range": [begin, end]}
+            if stack:
+                passage["section_id"] = stack[-1][1]
+            passages.append(passage)
+
+    def flush(block: list[int]) -> None:
+        if not block:
+            return
+        first = lines[block[0]][2]
+        if LIST_ITEM_RE.match(first):
+            starts = [i for i in block if LIST_ITEM_RE.match(lines[i][2])]
+            for begin, end in zip(starts, starts[1:] + [block[-1] + 1], strict=True):
+                add(begin, end - 1, prose=False)
+        else:
+            texts = [lines[i][2] for i in block]
+            table = any("|" in above and "|" in row and TABLE_DELIMITER_RE.match(row)
+                        for above, row in itertools.pairwise(texts))
+            prose = not (FENCE_RE.match(first) or first.lstrip().startswith("|") or table
+                         or first.startswith(("    ", "\t")))
+            add(block[0], block[-1], prose)
+
+    block: list[int] = []
+    fence: tuple[str, int] | None = None
+    for i, (_, _, content) in enumerate(lines):
+        if fence is not None:
+            block.append(i)
+            closing = re.match(r"^ {0,3}(`+|~+)\s*$", content)
+            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
+                fence = None
+                if FENCE_RE.match(lines[block[0]][2]):  # A whole code block is its own passage.
+                    flush(block)
+                    block = []
+            continue
+        opening = FENCE_RE.match(content)
+        heading = ATX_HEADING_RE.match(content)
+        if opening:
+            if block and not LIST_ITEM_RE.match(lines[block[0]][2]):  # A list item keeps its code.
+                flush(block)
+                block = []
+            fence = (opening.group(1)[0], len(opening.group(1)))
+            block.append(i)
+        elif heading:
+            flush(block)
+            block = []
+            level = len(heading.group(1))
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            _, start_byte, _, end_byte = span(i, i)
+            section = {"id": len(sections) + 1, "byte_range": [start_byte, end_byte]}
+            if stack:
+                section["parent"] = stack[-1][1]
+            sections.append(section)
+            stack.append((level, section["id"]))
+        elif not content.strip():
+            flush(block)
+            block = []
+        else:
+            block.append(i)
+    flush(block)
+    return sections, passages
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    """Spec 0001 D13. `path` is bundle-relative; no preference is claimed before one exists."""
+    status: str
+    source_id: str
+    capture_id: str
+    path: str
+    preferred: bool = False
+    coverage: dict = default(default_factory=dict)
+    warnings: list[str] = default(default_factory=list)
+
+
+INGEST_SCOPES = ("full", "excerpt", "unknown")
+
+
+def _ingest(vault: Path, *, text: str, title: str, source_id: str, scope: str) -> IngestResult:
+    """Store supplied reading text as a structured capture and make it searchable at once."""
+    if not isinstance(source_id, str) or not SOURCE_ID_RE.fullmatch(source_id):
+        raise KnowflakeError("invalid_source_id", "source_id must match [a-z0-9][a-z0-9._-]*, at most 80 characters")
+    if scope not in INGEST_SCOPES:
+        raise KnowflakeError("invalid_scope", "scope must be full, excerpt or unknown")
+    title = title.strip() if isinstance(title, str) else ""
+    if not title or any(c in title for c in "\r\n"):
+        raise KnowflakeError("invalid_title", "title must be a single nonempty line")
+    if not isinstance(text, str) or not text.strip():
+        raise KnowflakeError("empty_text", "supplied text must not be empty")
+    body = text.encode("utf-8")
+    body_hash = hashlib.sha256(body).hexdigest()
+    with write_lock(vault):
+        source_dir = vault / "sources" / source_id
+        record = source_dir / "source.json"
+        if source_dir.exists() or source_dir.is_symlink():
+            if source_dir.is_symlink() or not record.is_file() or record.is_symlink():
+                raise KnowflakeError("source_path_conflict", "the source directory is used by other material")
+            existing = read_record(record.read_bytes(), "source")
+            if existing.get("source_id") != source_id:
+                raise KnowflakeError("source_path_conflict", "the source directory belongs to another source")
+            for capture in sorted(source_dir.glob("*/capture.md")):
+                try:
+                    stored = structured_capture(capture, capture.read_bytes())
+                except KnowflakeError:
+                    continue  # A damaged capture is never reused.
+                if (stored is not None and stored.fields.get("content_sha256") == body_hash
+                        and stored.fields.get("capture_scope") == scope
+                        and stored.title == title):
+                    return IngestResult("reused", source_id, stored.capture_id,
+                                        capture.relative_to(vault).as_posix(), coverage={"scope": scope})
+        assign_bundle_id(vault)  # A legacy bundle gets its ID on this first intake.
+        capture_id = str(uuid.uuid4())
+        folder = source_dir / capture_id
+        safe_dir(vault, folder)
+        if not record.exists():
+            write_new_record(record, {"schema_version": 1, "source_id": source_id, "title": title,
+                                      "addresses": []})
+        sections, passages = segment(text)
+        companion = {"schema_version": 1, "capture_id": capture_id, "content_sha256": body_hash,
+                     "sections": sections, "passages": passages}
+        companion_bytes = (json.dumps(companion, indent=2) + "\n").encode("utf-8")
+        with (folder / "capture.json").open("xb") as stream:
+            stream.write(companion_bytes)
+        frontmatter = (f'type: "source"\n'
+                       f"generated: {{ by: {ACTOR}, at: {now_utc()} }}\n"
+                       f"source_id: {json.dumps(source_id)}\n"
+                       f"capture_id: {json.dumps(capture_id)}\n"
+                       f"capture_scope: {json.dumps(scope)}\n"
+                       f"content_bytes: {len(body)}\n"
+                       f"content_sha256: {body_hash}\n"
+                       f"companion_sha256: {hashlib.sha256(companion_bytes).hexdigest()}\n")
+        capture = folder / "capture.md"
+        with capture.open("xb") as stream:
+            stream.write(f"---\n{frontmatter}---\n\n# {title}\n\n".encode() + body + b"\n")
+        rel = capture.relative_to(vault).as_posix()
+        write_log(vault, "Source capture", f"`{rel}` for source `{source_id}`")
+        rebuild_index(vault)
+        return IngestResult("created", source_id, capture_id, rel, coverage={"scope": scope})
+
 
 def _verify(vault: Path, rel: str, by: str) -> WriteResult:
     """OKF §5.2/§5.3: append a verification entry; the actor kind sets the trust tier."""

@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Callable
-from contextlib import closing
-from dataclasses import dataclass
 import json
 import os
 import re
@@ -13,29 +10,35 @@ import shlex
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
+
 from .common import (
-    INDEX_END,
     FTS_COLUMNS,
+    INDEX_END,
     INDEX_START,
-    PASSAGE_COLUMNS,
-    TRIGRAM_DDL,
-    has_trigram,
-    passage_layout,
-    passage_rows,
-    actor_kinds,
-    fts_layout,
     PAGE_FOLDERS,
+    PASSAGE_COLUMNS,
+    TARGETS_DDL,
+    TRIGRAM_DDL,
     _mask_fenced_code,
+    actor_kinds,
     atomic_write_text,
+    bundle_id,
     connect,
     db_path,
+    fts_layout,
+    has_trigram,
     is_personal,
     markdown_link,
     note_files,
     note_kind,
     parse_instant,
     parse_note,
+    passage_entries,
+    passage_layout,
     replaced_captures,
     require_complete,
 )
@@ -156,6 +159,7 @@ class IndexReport:
     files: int
     directories: int
     untyped: list[str]
+    unusable: list[str] = field(default_factory=list)  # "path: code" of unattestable structured captures
 
 
 def rebuild_index(vault: Path, *, before_navigation_write: Callable[[Path, str], None] | None = None) -> IndexReport:
@@ -174,6 +178,7 @@ def rebuild_index(vault: Path, *, before_navigation_write: Callable[[Path, str],
                 before_navigation_write(path, text)
             atomic_write_text(path, text)
 
+    unusable: list[str] = []
     fd, temp_name = tempfile.mkstemp(prefix=".index.db.", suffix=".tmp", dir=vault)
     os.close(fd)
     temp_db = Path(temp_name)
@@ -189,8 +194,10 @@ def rebuild_index(vault: Path, *, before_navigation_write: Callable[[Path, str],
                     )
                 if trigram:
                     con.execute(TRIGRAM_DDL)
-                for rowid, passage in enumerate(passage_rows(vault, rows), 1):
+                con.execute(TARGETS_DDL)
+                for rowid, (passage, target) in enumerate(passage_entries(vault, rows, unusable), 1):
                     con.execute(PASSAGE_INSERT, (rowid, *passage))
+                    con.execute("INSERT INTO passage_targets VALUES(?, ?, ?, ?)", (rowid, *target))
                     if trigram:  # Same rowid, so a fallback hit maps back to its passage.
                         con.execute(TRIGRAM_INSERT, (rowid, *passage[-3:]))  # heading, body, aliases
         finally:
@@ -198,7 +205,7 @@ def rebuild_index(vault: Path, *, before_navigation_write: Callable[[Path, str],
         os.replace(temp_db, db_path(vault))
     finally:
         temp_db.unlink(missing_ok=True)
-    return IndexReport(len(rows), len(indexes), untyped)
+    return IndexReport(len(rows), len(indexes), untyped, unusable)
 
 
 def print_index(vault: Path, report: IndexReport) -> int:
@@ -208,6 +215,11 @@ def print_index(vault: Path, report: IndexReport) -> int:
     if untyped:
         print(f"[knowflake] OKF WARNING: {len(untyped)} file(s) without 'type' (required by OKF):")
         for p in untyped[:10]:
+            print(f"    {p}")
+    if report.unusable:
+        print(f"[knowflake] {len(report.unusable)} structured capture(s) not searchable; their binding "
+              "or format cannot be attested:")
+        for p in report.unusable[:10]:
             print(f"    {p}")
     return 0
 
@@ -260,25 +272,35 @@ def fallback_terms(query: str) -> list[str]:
     Codes and identifiers (any digit, underscore or punctuation) always stay exact."""
     return list(dict.fromkeys(term for term in query.split() if term.isalpha() and len(term) >= 4))
 
+PERSONAL_FILTER = " AND (? OR p.path NOT LIKE 'personal/%')"
+SOURCE_FILTER = " AND p.rowid IN (SELECT rowid FROM passage_targets WHERE source_id = ?)"
+
+
 def passage_hits(con: sqlite3.Connection, query: str, show_all: bool, personal: bool,
-                 raw: bool) -> tuple[list[tuple], bool]:
+                 raw: bool, source_id: str | None = None) -> tuple[list[tuple], bool]:
     """(rows, fallback_unavailable), unlimited. Rows: (rowid, path, anchor, kind, heading, snippet, partial).
 
     Terms match independently, as in page search. Regular matches come first, ranked as FTS5
     ranks them; an identifier counts for a passage only where it occurs literally in its
     heading, text or aliases, and those passages precede ones matched only by a plain word. Every plain word without a regular match under the same filters
     is then looked up as a partial word in the trigram table; those passages follow.
-    Duplicates are removed by rowid.
+    Duplicates are removed by rowid. `source_id` scopes every one of these steps.
     """
-    filters = (show_all, personal)
-    rows = [(*row, False) for row in con.execute(PASSAGE_SEARCH, (fts_query(query, raw), *filters))]
+    filters: tuple = (show_all, personal)
+
+    def scoped(sql: str) -> str:
+        return sql.replace(PERSONAL_FILTER, PERSONAL_FILTER + SOURCE_FILTER) if source_id is not None else sql
+
+    if source_id is not None:
+        filters += (source_id,)
+    rows = [(*row, False) for row in con.execute(scoped(PASSAGE_SEARCH), (fts_query(query, raw), *filters))]
     codes = [] if raw else exact_terms(query)
     if codes:
         words = [term for term in query.split() if term.strip(".,;:!?()[]\"'") not in codes]
         texts = dict(con.execute("SELECT rowid, heading || char(10) || body || char(10) || aliases "
                                  "FROM passages").fetchall())
         by_word = {row[0]: (*row, False) for row in con.execute(
-            PASSAGE_SEARCH, (fts_query(" ".join(words), False), *filters))} if words else {}
+            scoped(PASSAGE_SEARCH), (fts_query(" ".join(words), False), *filters))} if words else {}
         # FTS5 reads `102-IN-38` and `102_IN_38` as one token, so its rank and snippet may favour the
         # wrong spelling. Passages where an identifier occurs literally come first, in FTS order; then
         # passages matched only by a plain word, ranked and highlighted by the plain words alone.
@@ -287,14 +309,14 @@ def passage_hits(con: sqlite3.Connection, query: str, show_all: bool, personal: 
         rows = literal + [row for rowid, row in by_word.items() if rowid not in taken]
     seen = {row[0] for row in rows}
     missing = [] if raw else [term for term in fallback_terms(query) if not con.execute(
-        PASSAGE_EXISTS, (fts_query(term, False), *filters)).fetchone()]
+        scoped(PASSAGE_EXISTS), (fts_query(term, False), *filters)).fetchone()]
     has_table = bool(con.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'passages_trigram'").fetchone())
     usable = has_table
     if missing and has_table:
         try:
             for term in missing:
-                for row in con.execute(TRIGRAM_SEARCH, ('"' + term.replace('"', '""') + '"', *filters)):
+                for row in con.execute(scoped(TRIGRAM_SEARCH), ('"' + term.replace('"', '""') + '"', *filters)):
                     if row[0] not in seen:
                         rows.append((*row, True))
                         seen.add(row[0])
@@ -317,6 +339,9 @@ class SearchHit:
     anchor: str | None = None
     heading: str = ""
     partial: bool = False
+    citation: str | None = None
+    source_id: str = ""
+    capture_id: str | None = None
 
 
 @dataclass
@@ -332,10 +357,13 @@ class OutdatedIndexError(ValueError):
 
 
 def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
-                  raw: bool, personal: bool, passages: bool) -> SearchResult:
+                  raw: bool, personal: bool, passages: bool, source_id: str | None = None) -> SearchResult:
     require_complete(vault)
+    bundle_id(vault)  # An unsupported bundle record is reported, never searched around.
     if limit < 1:
         raise ValueError("--limit must be at least 1")
+    if source_id is not None and not passages:
+        raise ValueError("--source-id needs --passages")
     db = db_path(vault)
     indexed = db.stat().st_mtime_ns
     now = dt.datetime.now(dt.timezone.utc)
@@ -351,14 +379,22 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
         if not index_layout_current(con):
             raise OutdatedIndexError("index.db has an older layout")
         if passages:
-            rows, unavailable = passage_hits(con, query, show_all, personal, raw)
+            has_targets = bool(con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'passage_targets'").fetchone())
+            if source_id is not None and not has_targets:
+                raise OutdatedIndexError("index.db has an older layout without source identities")
+            rows, unavailable = passage_hits(con, query, show_all, personal, raw, source_id)
+            targets = {row[0]: row[1:] for row in con.execute(
+                "SELECT rowid, citation, source_id, capture_id FROM passage_targets")} if has_targets else {}
             states = {p: (status, stale, verified) for p, status, stale, verified in con.execute(
                 "SELECT path, status, stale_after, verified FROM notes")}
             gone = {path for _, path, *_ in rows if not (vault / path).is_file()}
             visible = [row for row in rows if row[1] not in gone][:limit]
             hits = [hit(path, kind, snippet, *states.get(path, ("", "", "")),
-                        heading=heading, anchor=anchor or None, partial=partial)
-                    for _, path, anchor, kind, heading, snippet, partial in visible]
+                        heading=heading, anchor=anchor or None, partial=partial,
+                        **dict(zip(("citation", "source_id", "capture_id"),
+                                   targets.get(rowid, (None, "", None)), strict=True)))
+                    for rowid, path, anchor, kind, heading, snippet, partial in visible]
             return SearchResult(hits, unavailable, tuple(sorted(gone)))
 
         match = fts_query(query, raw)
@@ -376,9 +412,10 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
 
 
 def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
-               raw: bool = False, personal: bool = False, passages: bool = False) -> int:
+               raw: bool = False, personal: bool = False, passages: bool = False,
+               source_id: str | None = None) -> int:
     try:
-        result = search_bundle(vault, query, limit, show_all, raw, personal, passages)
+        result = search_bundle(vault, query, limit, show_all, raw, personal, passages, source_id)
     except FileNotFoundError:
         print(f"[knowflake] No search index yet; an authorized `index` run creates it. Meanwhile: {grep_hint(vault, query)}")
         return 1
@@ -400,8 +437,10 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
         if passages:
             marks = [item.kind, item.verification, status, "STALE" if item.stale else "",
                      "newer than index" if item.newer_than_index else "", "partial word" if item.partial else ""]
-            where = f"{item.path}#{item.anchor}" if item.anchor else f"{item.path}  (no unique anchor; not citable)"
-            print(f"{vault / where}\n    {item.heading or '(text before the first heading)'}  "
+            where = (f"{vault / item.path}  {item.citation}" if item.citation
+                     else f"{vault / item.path}#{item.anchor}" if item.anchor
+                     else f"{vault / item.path}  (no unique anchor; not citable)")
+            print(f"{where}\n    {item.heading or '(text before the first heading)'}  "
                   f"[{' '.join(m for m in marks if m)}]\n    …{item.snippet}…")
         else:
             meta = " ".join(x for x in (item.note_type, item.verification, status, item.tags) if x)

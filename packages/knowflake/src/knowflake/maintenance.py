@@ -237,8 +237,9 @@ def fts_drift(vault: Path, public_rows: list[dict] | None = None) -> bool:
     try:
         con = sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)
         try:
-            if fts_layout(con) != FTS_COLUMNS or passage_layout(con) != PASSAGE_COLUMNS:
-                return True  # An older layout, e.g. without passages, needs a rebuild.
+            if fts_layout(con) != FTS_COLUMNS or passage_layout(con) != PASSAGE_COLUMNS or not con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'passage_targets'").fetchone():
+                return True  # An older layout, e.g. without passages or their identities, needs a rebuild.
             indexed = {row[0]: row[1:] for row in con.execute(
                 "SELECT * FROM notes WHERE ? OR path NOT GLOB 'personal/*'", (not public,)
             )}

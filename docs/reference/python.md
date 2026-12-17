@@ -17,8 +17,8 @@ working directory. Opening a bundle never creates it or rebuilds an index.
 | Method | Result or purpose |
 | --- | --- |
 | `read(path, *, personal=False)` | Return a `Document`, including body, hash, metadata, citations and sections. |
-| `resolve(citation, *, personal=False)` | Return `Evidence` for a bundle-relative path or anchored citation. |
-| `search(query, *, limit=5, show_all=False, raw=False, personal=False, passages=False)` | Return a `SearchResult`; a miss has an empty `hits` list. |
+| `resolve(citation, *, personal=False)` | Return `Evidence` for a bundle-relative path or anchored citation, or `PassageEvidence` for a `knowflake://` passage citation. |
+| `search(query, *, limit=5, show_all=False, raw=False, personal=False, passages=False, source_id=None)` | Return a `SearchResult`; a miss has an empty `hits` list. `source_id` requires `passages=True`. |
 | `eval(cases)` | Evaluate ordinary page ranking for dictionaries containing `q` and `gold`. |
 | `neighbors(path)`, `path(start, goal)` | Inspect directed edges or find the shortest path, traversing links in either direction. |
 | `impact(path)`, `contradictions(path=None)` | Inspect dependent files and declared conflicts. |
@@ -26,7 +26,9 @@ working directory. Opening a bundle never creates it or rebuilds an index.
 
 `resolve` without a fragment returns the whole document. Missing bundles,
 files or indexes raise `FileNotFoundError`; invalid paths and missing or
-ambiguous anchors raise `ValueError`. Personal material requires explicit
+ambiguous anchors raise `ValueError`. Passage citations, unsupported
+`bundle.json` or companion versions and damaged structured captures raise
+`KnowflakeError`, a `ValueError` with a stable `code`. Personal material requires explicit
 opt-in for reads and search.
 
 ## Write
@@ -35,6 +37,7 @@ opt-in for reads and search.
 | --- | --- |
 | `add(title, body, ...)`, `idea(text, ...)` | Write a dated note or draft insight. |
 | `capture(title, body, *, source, ...)` | Write or reuse a source capture. |
+| `ingest(*, text, title, source_id, scope="unknown")` | Store supplied text as a structured capture; returns an `IngestResult` (`created` or `reused`) that is searchable at once. |
 | `page(kind, title, body, ...)` | Create a page; revisions require `expect_sha256` and `reason`. |
 | `verify(path, *, by)` | Record an actual review. |
 | `page_paths(pages)`, `preview_pages(pages)` | Plan or preview a linked draft batch without writes. |

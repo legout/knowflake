@@ -13,6 +13,14 @@ A capture records source text and its identity. A canonical page can link to
 captures as evidence; a citation may name a specific heading anchor.
 Resolving a citation follows the specified capture, not a newer version.
 Repeated headings remain separate and cannot be cited by an ambiguous anchor.
+
+New bundles carry a `bundle.json` with their identity. An `ingest` stores a
+structured capture under `sources/<source-id>/<capture-id>/`: the reading text
+in `capture.md` and its section and passage map with UTF-8 byte ranges in the
+bound `capture.json`. Passage identities are stored, not recomputed, so a
+rebuild keeps every citation. An existing bundle without `bundle.json` gets an
+ID only on its first `ingest`; reading never adds one. An unsupported
+`schema_version` is reported instead of being overwritten or ignored.
 A recorded twin represents the same evidence, not independent confirmation.
 
 Dated notes and ideas are not maintained canonical pages. The separate
