@@ -61,6 +61,129 @@ class WritingTest(unittest.TestCase):
         return {p.relative_to(self.vault): p.read_bytes()
                 for p in self.vault.rglob("*") if p.is_file()}
 
+    def test_source_selection_changed_address_and_cancellation(self):
+        bundle = Bundle.init(self.vault)
+        address = "https://example.org/manual"
+        first = bundle.ingest(text="Blue: 12", title="Manual", source_id="manual", address=address)  # type: ignore[call-arg]
+        repeat = bundle.ingest(text="Blue: 12", title="Manual", address=address)  # type: ignore[call-arg]
+        self.assertEqual((repeat.status, repeat.source_id, repeat.capture_id),
+                         ("reused", "manual", first.capture_id))
+        before = self.snapshot()
+        choice = bundle.ingest(text="Blue: 15", title="Manual", address=address)  # type: ignore[call-arg]
+        self.assertEqual(choice.status, "needs_selection")
+        self.assertFalse(choice.capture_id)
+        self.assertFalse(choice.preferred)
+        candidates = dataclasses.asdict(choice)["candidates"]
+        self.assertEqual({candidate["source_id"] for candidate in candidates}, {"manual"})
+        self.assertIn("Manual", json.dumps(candidates))
+        self.assertEqual(self.snapshot(), before)
+
+        cli = subprocess.run(["knowflake", "--vault", str(self.vault), "ingest", "-",
+                              "--title", "Manual", "--address", address, "--json"],
+                             input="Blue: 15", capture_output=True, text=True, timeout=15)
+        self.assertEqual(cli.returncode, 3)
+        result = json.loads(cli.stdout)
+        self.assertEqual(result["status"], "needs_selection")
+        self.assertEqual({candidate["source_id"] for candidate in result["candidates"]}, {"manual"})
+        self.assertNotIn("?", cli.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+        moved = bundle.ingest(text="Blue: 15", title="Manual", source_id="manual",
+                              address="https://example.org/moved")  # type: ignore[call-arg]
+        self.assertEqual((moved.status, moved.source_id), ("created", "manual"))
+        self.assertNotEqual(first.capture_id, moved.capture_id)
+        old_capture = bundle.read(first.path)
+        new_capture = bundle.read(moved.path)
+        self.assertIn("Blue: 12", old_capture.body)
+        self.assertIn("Blue: 15", new_capture.body)
+        self.assertEqual(old_capture.metadata["source_address"], address)
+        self.assertEqual(new_capture.metadata["source_address"], "https://example.org/moved")
+        old_address = bundle.ingest(text="Blue: 16", title="Manual", address=address)  # type: ignore[call-arg]
+        self.assertEqual(old_address.status, "needs_selection")
+        self.assertEqual({c["source_id"] for c in dataclasses.asdict(old_address)["candidates"]}, {"manual"})
+
+    def test_source_retry_ambiguity_and_independent_creation(self):
+        bundle = Bundle.init(self.vault)
+        original = self.root / "shared.txt"
+        original.write_text("Shared evidence", encoding="utf-8")
+        first = bundle.ingest(original, title="Shared", source_id="first")
+        retry = bundle.ingest(original, title="Shared", source_id="first")
+        self.assertEqual((retry.status, retry.capture_id), ("reused", first.capture_id))
+        second = bundle.ingest(original, title="Shared", source_id="second")
+        self.assertNotEqual(first.source_id, second.source_id)
+        self.assertNotEqual(first.capture_id, second.capture_id)
+        archived = [bundle.read(result.path).metadata["preserved_original"] for result in (first, second)]
+        self.assertEqual(archived[0], archived[1])
+        self.assertEqual((self.vault / cast(str, archived[0])).read_bytes(), b"Shared evidence")
+        before = self.snapshot()
+        ambiguous = bundle.ingest(original, title="Shared")  # type: ignore[call-arg]
+        self.assertEqual(ambiguous.status, "needs_selection")
+        self.assertEqual({c["source_id"] for c in dataclasses.asdict(ambiguous)["candidates"]},
+                         {"first", "second"})
+        self.assertEqual(self.snapshot(), before)
+        for _ in range(2):
+            result = bundle.ingest(original, title="Shared", new_source=True)  # type: ignore[call-arg]
+            self.assertEqual(result.status, "created")
+            self.assertNotIn(result.source_id, {first.source_id, second.source_id})
+            first = result
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            bundle.ingest(original, title="Shared", source_id="first", new_source=True)  # type: ignore[call-arg]
+        self.assertEqual(self.snapshot(), before)
+        cli = subprocess.run(["knowflake", "--vault", str(self.vault), "ingest", str(original),
+                              "--title", "Shared", "--source-id", "first", "--new-source", "--json"],
+                             capture_output=True, text=True, timeout=15)
+        self.assertEqual(cli.returncode, 2)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_candidate_visibility_and_safe_display(self):
+        bundle = Bundle.init(self.vault)
+        address = "https://example.org/shared"
+        bundle.ingest(text="Public evidence", title="Public manual", source_id="public", address=address)  # type: ignore[call-arg]
+        hidden = self.vault / "personal" / "secret-name.md"
+        hidden.parent.mkdir(exist_ok=True)
+        hidden.write_text("---\ntitle: Secret title\nsource_id: hidden\n"
+                          "source_uri: https://example.org/shared\n---\n\nPrivate evidence", encoding="utf-8")
+        before = self.snapshot()
+        choice = bundle.ingest(text="Changed evidence", title="Public manual", address=address)  # type: ignore[call-arg]
+        self.assertEqual(choice.status, "needs_selection")
+        candidates = dataclasses.asdict(choice)["candidates"]
+        self.assertEqual({c["source_id"] for c in candidates}, {"public"})
+        rendered = json.dumps(candidates)
+        for secret in ("hidden", "Secret title", "secret-name", str(self.root)):
+            self.assertNotIn(secret, rendered)
+        self.assertEqual(self.snapshot(), before)
+        unsafe = "https://user:password@example.org/shared?token=secret-token"
+        cli = subprocess.run(["knowflake", "--vault", str(self.vault), "ingest", "-",
+                              "--title", "Public manual", "--address", unsafe, "--json"],
+                             input="Changed evidence", capture_output=True, text=True, timeout=15)
+        self.assertNotIn("password", cli.stdout + cli.stderr)
+        self.assertNotIn("secret-token", cli.stdout + cli.stderr)
+        self.assertNotIn(str(self.root), cli.stdout + cli.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_legacy_bundle_id_only_after_confirmed_intake(self):
+        bundle = Bundle.init(self.vault)
+        first = bundle.capture("Manual", "Old content", source_id="manual",
+                               source="https://example.org/manual")
+        descriptor = self.vault / "bundle.json"
+        descriptor.unlink()
+        before = self.snapshot()
+        bundle = Bundle(self.vault)
+        self.assertIn("Old content", bundle.read(first.path).body)
+        selection = bundle.ingest(text="Changed content", title="Manual",  # type: ignore[call-arg]
+                                  address="https://example.org/manual")  # type: ignore[call-arg]
+        self.assertEqual(selection.status, "needs_selection")
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(descriptor.exists())
+        confirmed = bundle.ingest(text="Changed content", title="Manual", source_id="manual",
+                                  address="https://example.org/manual")  # type: ignore[call-arg]
+        self.assertEqual(confirmed.status, "created")
+        identity = json.loads(descriptor.read_text(encoding="utf-8"))["bundle_id"]
+        self.assertTrue(identity)
+        Bundle(self.vault).read(first.path)
+        self.assertEqual(json.loads(descriptor.read_text(encoding="utf-8"))["bundle_id"], identity)
+
     def test_mapped_original_remains_available_after_inputs_are_removed(self):
         for case in ("fresh", "legacy", "interrupted"):
             with self.subTest(case=case):
