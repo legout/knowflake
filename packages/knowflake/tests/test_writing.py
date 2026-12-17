@@ -88,6 +88,19 @@ class WritingTest(unittest.TestCase):
         self.assertNotIn("?", cli.stderr)
         self.assertEqual(self.snapshot(), before)
 
+        relocated = bundle.ingest(text="Blue: 12", title="Manual", source_id="manual",
+                                  address="https://example.org/moved")  # type: ignore[call-arg]
+        self.assertEqual((relocated.status, relocated.capture_id), ("reused", first.capture_id))
+        self.assertEqual(bundle.read(first.path).metadata["source_address"], address)
+        record = json.loads((self.vault / "sources" / "manual" / "source.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["addresses"], [{"address": address, "current": False},
+                                               {"address": "https://example.org/moved", "current": True}])
+        before = self.snapshot()
+        record_only = bundle.ingest(text="Blue: 14", title="Manual",  # type: ignore[call-arg]
+                                    address="https://example.org/moved")
+        self.assertEqual(record_only.status, "needs_selection")
+        self.assertEqual({c["source_id"] for c in dataclasses.asdict(record_only)["candidates"]}, {"manual"})
+        self.assertEqual(self.snapshot(), before)
         moved = bundle.ingest(text="Blue: 15", title="Manual", source_id="manual",
                               address="https://example.org/moved")  # type: ignore[call-arg]
         self.assertEqual((moved.status, moved.source_id), ("created", "manual"))
@@ -144,13 +157,24 @@ class WritingTest(unittest.TestCase):
         hidden.parent.mkdir(exist_ok=True)
         hidden.write_text("---\ntitle: Secret title\nsource_id: hidden\n"
                           "source_uri: https://example.org/shared\n---\n\nPrivate evidence", encoding="utf-8")
+        history = self.vault / "sources" / ".history" / "old.md"
+        history.parent.mkdir()
+        history.write_text("---\ntitle: History title\nsource_id: retired\n"
+                           "source_uri: https://example.org/shared\n---\n\nRetired evidence", encoding="utf-8")
+        private = self.vault / "personal" / "private-source"
+        private.mkdir()
+        (private / "source.json").write_text(json.dumps({
+            "schema_version": 1, "source_id": "alias", "title": "Alias title",
+            "addresses": [{"address": address, "current": True}]}), encoding="utf-8")
+        (self.vault / "sources" / "alias").symlink_to(private, target_is_directory=True)
         before = self.snapshot()
         choice = bundle.ingest(text="Changed evidence", title="Public manual", address=address)  # type: ignore[call-arg]
         self.assertEqual(choice.status, "needs_selection")
         candidates = dataclasses.asdict(choice)["candidates"]
         self.assertEqual({c["source_id"] for c in candidates}, {"public"})
         rendered = json.dumps(candidates)
-        for secret in ("hidden", "Secret title", "secret-name", str(self.root)):
+        for secret in ("hidden", "Secret title", "secret-name", "retired", "History title", "alias",
+                       "Alias title", str(self.root)):
             self.assertNotIn(secret, rendered)
         self.assertEqual(self.snapshot(), before)
         unsafe = "https://user:password@example.org/shared?token=secret-token"
@@ -612,6 +636,9 @@ class WritingTest(unittest.TestCase):
         first = bundle.ingest(original, reading_copy=reading, assets=["a.png"],
                               title="Manual", source_id="manual")
         first_dir = (self.vault / first.path).parent
+        repeat = bundle.ingest(original, reading_copy=reading, assets=["a.png"], title="Manual")
+        self.assertEqual((repeat.status, repeat.source_id, repeat.capture_id),
+                         ("reused", "manual", first.capture_id))
         saved = {p.relative_to(first_dir): p.read_bytes() for p in first_dir.rglob("*") if p.is_file()}
         image.write_bytes(b"second synthetic figure")
         second = bundle.ingest(original, reading_copy=reading, assets=["a.png"],
