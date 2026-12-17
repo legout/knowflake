@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -348,6 +349,8 @@ class WritingTest(unittest.TestCase):
                 {"kind": "figure", "byte_range": span("![Layout](images/a.png)"),
                  "path": "images/a.png", "label": "Figure 1",
                  "caption_range": span("Figure 1: Layout"), "locations": [{"pdf_page": 8}]},
+                {"kind": "text", "byte_range": span("Figure 1: Layout"),
+                 "locations": [{"pdf_page": 8}]},
                 {"kind": "text", "byte_range": span("Across two pages: exact continuation."),
                  "locations": [{"pdf_page": 7}, {"pdf_page": 8}]},
             ]}), encoding="utf-8")
@@ -383,8 +386,29 @@ class WritingTest(unittest.TestCase):
                 self.assertIn(location, cli["locations"])
         hits = bundle.search("Figure 1", passages=True, source_id="manual").hits
         self.assertTrue(hits)
-        figure = next(h for h in hits if {"pdf_page": 8} in bundle.resolve(h.citation).locations)
+        companion = json.loads((moved / result.path).with_name("capture.json").read_text())
+        figure_ids = {p["passage_id"] for p in companion["passages"] if p["kind"] == "figure"}
+        figure = next(h for h in hits if h.citation.rsplit("/", 1)[-1] in figure_ids)
+        self.assertIn({"pdf_page": 8}, bundle.resolve(figure.citation, verify=True).locations)
         self.assertNotIn("12 volts", bundle.resolve(figure.citation, verify=True).text)
+        baseline = json.loads(self.cli("evidence", figure.citation, "--verify", "--json"))
+        relative_asset = retained.relative_to(moved)
+        for damage in ("changed", "missing"):
+            with self.subTest(damage=damage):
+                copy = self.root / damage
+                shutil.copytree(moved, copy)
+                target = copy / relative_asset
+                if damage == "changed":
+                    target.write_bytes(b"corrupted image")
+                else:
+                    target.unlink()
+                run = subprocess.run(["knowflake", "--vault", str(copy), "evidence", figure.citation,
+                                      "--verify", "--json"], capture_output=True, text=True, timeout=15)
+                if run.returncode == 0:
+                    self.assertNotEqual(json.loads(run.stdout), baseline,
+                                        "damaged image must not repeat intact verified success")
+                else:
+                    self.assertNotIn("Traceback", run.stderr)
 
     def test_context_is_separate_from_exact_quote_on_python_and_cli(self):
         bundle = cast(Any, Bundle.init(self.vault))
@@ -392,6 +416,7 @@ class WritingTest(unittest.TestCase):
                 "Target exact quote.\n\nFollowing sentence.\n\n# Other\n\nUnrelated marker.")
         bundle.ingest(text=text, title="Manual", source_id="context")
         hit, = bundle.search("Target exact", passages=True, source_id="context").hits
+        bundle.ingest(text="# System\n\nOther capture marker.", title="Manual", source_id="context")
         for scope in ("section", "parent", "neighbors"):
             with self.subTest(scope=scope):
                 result = bundle.context(hit.citation, scope=scope)
@@ -402,6 +427,7 @@ class WritingTest(unittest.TestCase):
                                  (hit.citation, "Target exact quote.", scope))
                 self.assertEqual(result.context, cli["context"])
                 context = cli["context"]
+                self.assertNotIn("Other capture marker.", json.dumps(context))
                 if scope == "neighbors":
                     self.assertIn("Previous sentence.", context["before"])
                     self.assertIn("Following sentence.", context["after"])
@@ -476,6 +502,97 @@ class WritingTest(unittest.TestCase):
         self.assertNotIn("unrelated private bytes", run.stdout)
         self.assertFalse(any(p.is_file() and p.read_bytes() == outside.read_bytes()
                              for p in self.vault.rglob("*")))
+
+    def test_forbidden_references_never_open_unrelated_file(self):
+        Bundle.init(self.vault)
+        inputs = self.root / "input"
+        inputs.mkdir()
+        original = inputs / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        outside = self.root / "secret.png"
+        outside.write_bytes(b"synthetic private bytes")
+        (inputs / "escape.png").symlink_to(outside)
+        reading = inputs / "manual.md"
+        mapping = inputs / "mapping.json"
+        script = '''
+import json, os, sys
+from knowflake import Bundle
+vault, original, reading, mapping, outside, asset, source = sys.argv[1:]
+def audit(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)) and os.path.realpath(args[0]) == outside:
+        print("FORBIDDEN_OPEN", flush=True)
+        raise OSError("forbidden file read")
+    if event in ("socket.connect", "socket.getaddrinfo"):
+        print("NETWORK_ATTEMPT", flush=True)
+        raise OSError("forbidden network access")
+sys.addaudithook(audit)
+try:
+    kwargs = {"assets": [asset]} if asset else {}
+    result = Bundle(vault).ingest(original, reading_copy=reading, metadata=mapping, title="Manual", source_id=source, **kwargs)
+except (OSError, ValueError):
+    print("REJECTED")
+else:
+    print(json.dumps({"status": result.status}))
+'''
+        for index, (reference, explicit) in enumerate((
+            ("../secret.png", True), (str(outside), True), ("escape.png", True),
+            ("https://example.invalid/a.png", True), ("../secret.png", False),
+            ("escape.png", False), ("https://example.invalid/a.png", False),
+        )):
+            with self.subTest(reference=reference, explicit=explicit):
+                text = f"![image]({reference})"
+                reading.write_text(text, encoding="utf-8")
+                mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "excerpt",
+                    "items": [{"kind": "figure", "byte_range": [0, len(text.encode())],
+                               "path": reference}]}), encoding="utf-8")
+                run = subprocess.run([sys.executable, "-c", script, str(self.vault), str(original),
+                                      str(reading), str(mapping), str(outside.resolve()),
+                                      reference if explicit else "", f"denied-{index}"],
+                                     capture_output=True, text=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn("FORBIDDEN_OPEN", run.stdout)
+                self.assertNotIn("NETWORK_ATTEMPT", run.stdout)
+                if explicit and "REJECTED" not in run.stdout:
+                    self.assertNotIn(json.loads(run.stdout.splitlines()[-1])["status"], ("created", "reused"))
+
+    def test_interrupted_asset_read_preserves_old_evidence_and_retry(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        bundle.ingest(text="Earlier dependable evidence", title="Earlier", source_id="earlier")
+        old, = bundle.search("dependable", passages=True, source_id="earlier").hits
+        inputs = self.root / "input"
+        inputs.mkdir()
+        original = inputs / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        reading = inputs / "manual.md"
+        reading.write_text("![Figure](a.png)\n\nFigure 1: Layout", encoding="utf-8")
+        image = inputs / "a.png"
+        image.write_bytes(b"synthetic figure")
+        script = '''
+import json, os, sys
+from knowflake import Bundle
+vault, original, reading, image = sys.argv[1:]
+def audit(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes, os.PathLike)) and os.path.realpath(args[0]) == image:
+        print("ASSET_READ_REACHED", flush=True)
+        raise OSError("simulated asset read interruption")
+sys.addaudithook(audit)
+try:
+    result = Bundle(vault).ingest(original, reading_copy=reading, assets=["a.png"], title="Manual", source_id="manual")
+except OSError:
+    print("INTERRUPTED")
+else:
+    print(json.dumps({"status": result.status}))
+'''
+        run = subprocess.run([sys.executable, "-c", script, str(self.vault), str(original),
+                              str(reading), str(image.resolve())], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("ASSET_READ_REACHED", run.stdout)
+        self.assertTrue("INTERRUPTED" in run.stdout or json.loads(run.stdout.splitlines()[-1])["status"] == "incomplete")
+        self.assertEqual(bundle.resolve(old.citation).text, "Earlier dependable evidence")
+        retry = bundle.ingest(original, reading_copy=reading, assets=["a.png"], title="Manual", source_id="manual")
+        self.assertIn(retry.status, ("created", "reused"))
+        hit, = bundle.search("Layout", passages=True, source_id="manual").hits
+        self.assertEqual(bundle.resolve(hit.citation).text, "Figure 1: Layout")
 
     def test_cli_asset_and_missing_asset(self):
         bundle = Bundle.init(self.vault)
