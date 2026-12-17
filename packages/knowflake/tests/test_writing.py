@@ -6,6 +6,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -315,6 +317,186 @@ class WritingTest(unittest.TestCase):
                 self.assertEqual((vault / archive).read_bytes(), original.read_bytes())
                 digest = hashlib.sha256(original.read_bytes()).hexdigest()
                 self.assertEqual(len(list((vault / "_raw" / "sha256" / digest).glob("original.*"))), 1)
+
+    def test_figure_and_page_spanning_text_survive_relocation(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        inputs = self.root / "input"
+        (inputs / "images").mkdir(parents=True)
+        image = b"\x89PNG\r\n\x1a\nsynthetic-image-A"
+        (inputs / "images" / "a.png").write_bytes(image)
+        original = inputs / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        text = ("# System\n\nOuter marker.\n\n## Limits\n\n1. Blue: 12 minutes\n\n"
+                "1. Green: 20 minutes\n\n![Layout](images/a.png)\n\nFigure 1: Layout\n\n"
+                "Across two pages: exact continuation.\n\n## Other\n\nUnrelated marker.")
+        reading = inputs / "manual.md"
+        reading.write_text(text, encoding="utf-8")
+        def span(s):
+            start = len(text[:text.index(s)].encode())
+            return [start, start + len(s.encode())]
+        mapping = inputs / "mapping.json"
+        mapping.write_text(json.dumps({
+            "schema_version": 1, "capture_scope": "full",
+            "coverage": {"page_count": 8, "pages": [
+                {"pdf_page": n, "status": "visual_only" if n == 8 else "text", "method": "manual"}
+                for n in range(1, 9)]},
+            "items": [
+                {"kind": "text", "byte_range": span("1. Blue: 12 minutes"),
+                 "locations": [{"pdf_page": 3, "printed_label": "1"}]},
+                {"kind": "text", "byte_range": span("1. Green: 20 minutes"),
+                 "locations": [{"pdf_page": 7, "printed_label": "5"}]},
+                {"kind": "figure", "byte_range": span("![Layout](images/a.png)"),
+                 "path": "images/a.png", "label": "Figure 1",
+                 "caption_range": span("Figure 1: Layout"), "locations": [{"pdf_page": 8}]},
+                {"kind": "text", "byte_range": span("Across two pages: exact continuation."),
+                 "locations": [{"pdf_page": 7}, {"pdf_page": 8}]},
+            ]}), encoding="utf-8")
+        result = bundle.ingest(original, reading_copy=reading, metadata=mapping, assets=["images/a.png"],
+                               title="Manual", source_id="manual", edition="A")
+        self.assertEqual(result.status, "created")
+        shutil.rmtree(inputs)
+        moved = self.root / "relocated"
+        shutil.move(self.vault, moved)
+        self.vault = moved
+        bundle = cast(Any, Bundle(moved))
+        capture = bundle.read(result.path)
+        embed = re.search(r"!\[[^]]*\]\(([^)]+)\)", capture.body)
+        self.assertIsNotNone(embed)
+        assert embed is not None
+        retained = (moved / result.path).parent / embed.group(1)
+        self.assertTrue(retained.resolve().is_relative_to(moved.resolve()))
+        self.assertEqual(retained.read_bytes(), image)
+        for query, quotation, locations in (
+            ("Blue", "1. Blue: 12 minutes", [{"pdf_page": 3, "printed_label": "1"}]),
+            ("Green", "1. Green: 20 minutes", [{"pdf_page": 7, "printed_label": "5"}]),
+            ("continuation", "Across two pages: exact continuation.", [{"pdf_page": 7}, {"pdf_page": 8}]),
+            ("Layout", "Figure 1: Layout", [{"pdf_page": 8}]),
+        ):
+            hits = bundle.search(query, passages=True, source_id="manual").hits
+            candidates = [h for h in hits if bundle.resolve(h.citation).text == quotation]
+            self.assertEqual(len(candidates), 1)
+            evidence = bundle.resolve(candidates[0].citation, verify=True)
+            cli = json.loads(self.cli("evidence", candidates[0].citation, "--verify", "--json"))
+            self.assertEqual((evidence.text, cli["text"]), (quotation, quotation))
+            for location in locations:
+                self.assertIn(location, evidence.locations)
+                self.assertIn(location, cli["locations"])
+        hits = bundle.search("Figure 1", passages=True, source_id="manual").hits
+        self.assertTrue(hits)
+        figure = next(h for h in hits if {"pdf_page": 8} in bundle.resolve(h.citation).locations)
+        self.assertNotIn("12 volts", bundle.resolve(figure.citation, verify=True).text)
+
+    def test_context_is_separate_from_exact_quote_on_python_and_cli(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        text = ("# System\n\nOuter marker.\n\n## Limits\n\nPrevious sentence.\n\n"
+                "Target exact quote.\n\nFollowing sentence.\n\n# Other\n\nUnrelated marker.")
+        bundle.ingest(text=text, title="Manual", source_id="context")
+        hit, = bundle.search("Target exact", passages=True, source_id="context").hits
+        for scope in ("section", "parent", "neighbors"):
+            with self.subTest(scope=scope):
+                result = bundle.context(hit.citation, scope=scope)
+                cli = json.loads(self.cli("context", hit.citation, "--scope", scope, "--json"))
+                self.assertEqual((result.citation, result.text, result.scope),
+                                 (hit.citation, "Target exact quote.", scope))
+                self.assertEqual((cli["citation"], cli["text"], cli["scope"]),
+                                 (hit.citation, "Target exact quote.", scope))
+                self.assertEqual(result.context, cli["context"])
+                context = cli["context"]
+                if scope == "neighbors":
+                    self.assertIn("Previous sentence.", context["before"])
+                    self.assertIn("Following sentence.", context["after"])
+                else:
+                    self.assertIn("Target exact quote.", context)
+                    self.assertIn("Previous sentence.", context)
+                    self.assertNotIn("Unrelated marker.", context)
+                    if scope == "parent":
+                        self.assertIn("Outer marker.", context)
+                    else:
+                        self.assertNotIn("Outer marker.", context)
+
+    def test_changed_figure_creates_new_capture_without_rewriting_old(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        inputs = self.root / "input"
+        inputs.mkdir()
+        original = inputs / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        reading = inputs / "manual.md"
+        reading.write_text("![Figure](a.png)\n\nFigure 1: Layout", encoding="utf-8")
+        image = inputs / "a.png"
+        image.write_bytes(b"first synthetic figure")
+        first = bundle.ingest(original, reading_copy=reading, assets=["a.png"],
+                              title="Manual", source_id="manual")
+        first_dir = (self.vault / first.path).parent
+        saved = {p.relative_to(first_dir): p.read_bytes() for p in first_dir.rglob("*") if p.is_file()}
+        image.write_bytes(b"second synthetic figure")
+        second = bundle.ingest(original, reading_copy=reading, assets=["a.png"],
+                               title="Manual", source_id="manual")
+        self.assertNotEqual(first.capture_id, second.capture_id)
+        self.assertEqual({p.relative_to(first_dir): p.read_bytes() for p in first_dir.rglob("*") if p.is_file()}, saved)
+        self.assertTrue(any(p.read_bytes() == b"second synthetic figure"
+                            for p in (self.vault / second.path).parent.rglob("*") if p.is_file()))
+
+    def test_unauthorized_assets_are_not_read_or_fetched(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        inputs = self.root / "input"
+        inputs.mkdir()
+        outside = self.root / "secret.png"
+        outside.write_bytes(b"unrelated private bytes")
+        (inputs / "escape.png").symlink_to(outside)
+        reading = inputs / "manual.md"
+        original = inputs / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        for index, (reference, assets) in enumerate((
+            ("../secret.png", ["../secret.png"]),
+            (outside.as_posix(), [outside.as_posix()]),
+            ("escape.png", ["escape.png"]),
+            ("https://example.invalid/a.png", ["https://example.invalid/a.png"]),
+        )):
+            with self.subTest(reference=reference):
+                reading.write_text(f"![image]({reference})", encoding="utf-8")
+                real_read = Path.read_bytes
+                def guarded_read(path, real_read=real_read):
+                    if path.resolve() == outside.resolve():
+                        raise AssertionError("read outside authorized input")
+                    return real_read(path)
+                with patch.object(Path, "read_bytes", guarded_read), \
+                     patch("socket.socket", side_effect=AssertionError("unexpected network access")):
+                    try:
+                        result = bundle.ingest(original, reading_copy=reading, assets=assets,
+                                               title="Manual", source_id=f"denied-{index}")
+                    except (ValueError, OSError):
+                        pass
+                    else:
+                        self.assertNotIn(result.status, ("created", "reused"))
+        reading.write_text("![image](../secret.png)", encoding="utf-8")
+        run = subprocess.run(["knowflake", "--vault", str(self.vault), "ingest", str(original),
+                              "--reading-copy", str(reading), "--title", "Manual",
+                              "--source-id", "unauthorized", "--json"],
+                             capture_output=True, text=True, timeout=15)
+        self.assertNotIn("unrelated private bytes", run.stdout)
+        self.assertFalse(any(p.is_file() and p.read_bytes() == outside.read_bytes()
+                             for p in self.vault.rglob("*")))
+
+    def test_cli_asset_and_missing_asset(self):
+        bundle = Bundle.init(self.vault)
+        inputs = self.root / "input"
+        inputs.mkdir()
+        original = inputs / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        reading = inputs / "manual.md"
+        reading.write_text("![Figure](a.png)\n\nFigure 1: Layout", encoding="utf-8")
+        args = ["ingest", str(original), "--reading-copy", str(reading), "--asset", "a.png",
+                "--title", "Manual", "--source-id", "manual", "--json"]
+        failed = subprocess.run(["knowflake", "--vault", str(self.vault), *args],
+                                capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(bundle.search("Layout", passages=True, source_id="manual").hits)
+        (inputs / "a.png").write_bytes(b"synthetic figure")
+        result = json.loads(self.cli(*args))
+        self.assertEqual(result["status"], "created")
+        hit, = bundle.search("Layout", passages=True, source_id="manual").hits
+        assert hit.citation is not None
+        self.assertEqual(bundle.resolve(hit.citation).text, "Figure 1: Layout")
 
     def test_pdf_without_reading_copy_is_a_json_error(self):
         Bundle.init(self.vault)
