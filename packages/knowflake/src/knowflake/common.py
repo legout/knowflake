@@ -435,8 +435,11 @@ def passage_entries(vault: Path, metas: list[dict],
                 for passage in stored.passages:
                     pid = passage["passage_id"]
                     citation = f"knowflake://{identity[0]}/{stored.capture_id}/{pid}" if identity[0] else None
+                    # A figure is found by its supplied label and caption, never by generated text (D3).
+                    caption = (stored.text({"byte_range": passage["caption_range"]})
+                               if "caption_range" in passage else "")
                     row = (meta["path"], "", kind, meta["status"], " > ".join(stored.section_path(passage)),
-                           stored.text(passage), "")
+                           stored.text(passage), " ".join(filter(None, (passage.get("label", ""), caption))))
                     entries.append((row, (citation, stored.source_id, stored.capture_id)))
                 continue
             source_id = _capture_fields(path).get("source_id", "")
@@ -529,6 +532,18 @@ class StructuredCapture:
     def heading(self, section: dict) -> str:
         match = ATX_HEADING_RE.match(self.text(section))
         return (match.group(2) or "").strip() if match else self.text(section)
+
+    def section_text(self, section_id: int) -> str:
+        """A section's heading and content up to the next heading outside it (B21)."""
+        start = self.sections[section_id]["byte_range"][0]
+        end = len(self.body)
+        for other in self.sections.values():
+            current, inside = other.get("parent"), False
+            while current is not None and not inside:
+                inside, current = current == section_id, self.sections[current].get("parent")
+            if other["byte_range"][0] > start and not inside:
+                end = min(end, other["byte_range"][0])
+        return self.body[start:end].decode("utf-8").rstrip()
 
     def section_path(self, passage: dict) -> list[str]:
         names, current = [], passage.get("section_id")

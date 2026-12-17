@@ -86,4 +86,28 @@ after `verify=True` (`evidence CITATION --verify`), `damaged`. If an ingest
 returns `incomplete`, repeat it with the same source ID: earlier evidence
 stays resolvable and the retry completes one capture and one archived copy.
 
+## Keep figures and read context
+
+```python
+result = bundle.ingest("manual.pdf", reading_copy="manual.md", metadata="mapping.json",
+                       assets=["images/a.png"], title="Manual", source_id="manual")
+evidence = bundle.resolve(figure_citation, verify=True)
+print(evidence.text, evidence.locations, evidence.figure_status)
+print(bundle.context(hit.citation, scope="parent").context)
+```
+
+Only images named in `assets` (`--asset images/a.png`) are read: each is a
+path relative to the reading copy, embedded as its own Markdown block, and is
+copied beside the capture in the same relative layout, so the embed still
+works offline after the inputs are removed and the bundle is moved. Other
+image references are left as text and reported in `warnings`; nothing is
+fetched. A mapping `figure` item may add `label`, `caption_range` and page
+locations; the label and caption make the figure searchable, and the figure's
+quotation is the embed itself, never a value read from the drawing.
+`evidence CITATION --verify` reports `figure_status` `damaged` when the stored
+image changed and `missing` when it is gone. Supplying a changed image creates
+a new capture; the earlier one is never rewritten. `context` (`knowflake
+context CITATION --scope ... --json`) returns section, parent or neighboring
+text separately from the unchanged quotation.
+
 To plan linked drafts, continue with [Create linked drafts](linked-drafts.md).

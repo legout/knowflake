@@ -160,7 +160,8 @@ def cmd_ingest(vault: Path, args: argparse.Namespace) -> int:
     if supplied.get("metadata"):
         supplied["metadata"] = Path(supplied["metadata"]).expanduser()
     result = Bundle(vault).ingest(**supplied, title=args.title, source_id=args.source_id, scope=args.scope,
-                                  archive_original=not args.no_archive_original)
+                                  archive_original=not args.no_archive_original, assets=args.asset,
+                                  edition=args.edition)
     if args.json:
         emit(asdict(result))
     else:
@@ -196,6 +197,11 @@ def cmd_evidence(vault: Path, path: str, verify: bool = False) -> int:
                                                "content_sha256", "capture_scope")}
     print(json.dumps({**fields, "path": doc.path, "twin": doc.twin,
                       "sections": [asdict(section) for section in doc.sections]}, ensure_ascii=False))
+    return 0
+
+
+def cmd_context(vault: Path, args: argparse.Namespace) -> int:
+    emit({"status": "ok", **asdict(Bundle(vault).context(args.citation, scope=args.scope))})
     return 0
 
 
@@ -260,6 +266,10 @@ def main() -> int:
                                          "or '-' to read supplied text from stdin")
     ap_ingest.add_argument("--reading-copy", help="UTF-8 Markdown reading copy; required for a PDF or other binary")
     ap_ingest.add_argument("--metadata", help="optional JSON intake mapping: coverage and page locations")
+    ap_ingest.add_argument("--edition", help="publisher's edition or version label of this capture")
+    ap_ingest.add_argument("--asset", action="append", default=[],
+                           help="authorize one local image, relative to the reading copy and embedded as its "
+                                "own block (repeatable); nothing else is read or fetched")
     ap_ingest.add_argument("--no-archive-original", action="store_true",
                            help="copying is prohibited: keep the original's digest, not its bytes")
     ap_ingest.add_argument("--title", required=True, help="display title of the capture")
@@ -291,6 +301,11 @@ def main() -> int:
                           help="JSON errors on stdout (results are always JSON)")
     evidence.add_argument("--verify", action="store_true",
                           help="with a citation: also hash the archived original now (original_status, verified_now)")
+    ap_context = sub.add_parser("context", help="section, parent or neighboring text of a passage citation, "
+                                                "separate from its exact quotation (JSON)")
+    ap_context.add_argument("citation", help="knowflake:// passage citation")
+    ap_context.add_argument("--scope", choices=("section", "parent", "neighbors"), default="section")
+    ap_context.add_argument("--json", action="store_true", help="JSON errors on stdout (results are always JSON)")
     pages = sub.add_parser("pages", help="plan, create or explicitly resume linked drafts")
     pages.add_argument("action", choices=("paths", "preview", "apply", "resume"))
     pages.add_argument("file", help="JSON file, '-' for stdin, or the job ID for resume")
@@ -406,6 +421,7 @@ def main() -> int:
         "page": lambda: cmd_page(vault, args),
         "pages": lambda: cmd_pages(vault, args.action, args.file, args.expect_preview),
         "evidence": lambda: cmd_evidence(vault, args.path, args.verify),
+        "context": lambda: cmd_context(vault, args),
         "capture": lambda: cmd_capture(vault, args),
         "idea": lambda: cmd_idea(vault, args.text, args),
         "verify": lambda: cmd_verify(vault, args.path, args.by),
@@ -418,8 +434,8 @@ def main() -> int:
     }[args.cmd]
     if args.cmd == "ingest":
         if args.input == "-":
-            if args.reading_copy or args.metadata or args.no_archive_original:
-                ap.error("ingest -: --reading-copy, --metadata and --no-archive-original need an original file")
+            if args.reading_copy or args.metadata or args.no_archive_original or args.asset:
+                ap.error("ingest -: --reading-copy, --metadata, --asset and --no-archive-original need an original file")
             args.body_file = "-"
         else:
             args.body = None

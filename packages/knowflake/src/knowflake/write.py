@@ -724,6 +724,67 @@ def _page_list(pages: Sequence[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
+EMBED_RE = re.compile(r"!\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^\s)]+)(?:\s+\"[^\"\n]*\")?\s*\)")
+
+
+def asset_name(value: object) -> str:
+    """A supplied resource path as a normalized path relative to the reading copy (spec 0001 D15).
+    URLs, absolute paths, traversal and hidden parts are refused without touching the filesystem."""
+    text = urllib.parse.unquote(value) if isinstance(value, str) else ""
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if (not parts or text.startswith("/") or "\\" in text or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", text)
+            or any(p.startswith(".") or "\0" in p for p in parts)):
+        raise KnowflakeError("unauthorized_asset", "assets must be local paths relative to the reading copy, "
+                                                    "without traversal, hidden parts or URLs")
+    return "/".join(parts)
+
+
+def authorized_assets(base: Path, assets: Sequence[str]) -> dict[str, Path]:
+    """Explicitly supplied assets by normalized name. No file is opened; a symlink anywhere below
+    the reading copy's directory is refused, so nothing outside the authorized set can be read."""
+    found: dict[str, Path] = {}
+    for value in assets:
+        name = asset_name(value)
+        current = base
+        for part in name.split("/"):
+            current = current / part
+            if current.is_symlink():
+                raise KnowflakeError("unauthorized_asset", "an asset path must not pass through a symlink")
+        if not current.is_file():
+            raise KnowflakeError("asset_not_found", f"asset {name} is not a readable file")
+        found[name] = current
+    return found
+
+
+def embed_target(text: str) -> str | None:
+    """The normalized local destination of a block that is exactly one image embed, else None."""
+    match = EMBED_RE.fullmatch(text.strip())
+    if not match:
+        return None
+    try:
+        return asset_name(match.group(1).strip("<>"))
+    except KnowflakeError:
+        return None
+
+
+def copy_asset(source: Path, target: Path, digest: str) -> None:
+    """Publish an asset whole; changed bytes since hashing fail instead of binding other content."""
+    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        copied = hashlib.sha256()
+        with source.open("rb") as stream, temp.open("xb") as output:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                copied.update(chunk)
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        if copied.hexdigest() != digest:
+            raise KnowflakeError("asset_changed", "an asset changed during intake")
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def read_mapping(data: bytes, body: bytes) -> dict:
     """Validate an optional intake mapping (Gate B, B19) against the exact reading body."""
     record = read_record(data, "mapping")
@@ -769,17 +830,72 @@ def read_mapping(data: bytes, body: bytes) -> dict:
     if not isinstance(items, list):
         raise bad("items must be a list")
     for item in items:
-        if not isinstance(item, dict) or item.get("kind") != "text":
-            raise KnowflakeError("unsupported_item", "only text items are supported; figures and tables are not yet")
+        if not isinstance(item, dict) or item.get("kind") not in ("text", "figure"):
+            raise KnowflakeError("unsupported_item", "only text and figure items are supported; tables are not yet")
+        allowed = {"kind", "byte_range", "locations"}
+        if item["kind"] == "figure":
+            allowed |= {"path", "label", "caption_range", "crop"}
+            item["path"] = asset_name(item.get("path"))
+            if ("label" in item and not (isinstance(item["label"], str) and item["label"])
+                    or "caption_range" in item and not _valid_range({"byte_range": item["caption_range"]}, body)
+                    or "crop" in item and not isinstance(item["crop"], dict)):
+                raise bad("has an invalid figure label, caption_range or crop")
         locations = item.get("locations")
-        if (set(item) - {"kind", "byte_range", "locations"} or not _valid_range(item, body)
+        if (set(item) - allowed or not _valid_range(item, body)
                 or not isinstance(locations, list) or not locations
                 or not all(isinstance(loc, dict) and loc and not set(loc) - {"pdf_page", "printed_label"}
                            and ("pdf_page" not in loc or page_number(loc["pdf_page"]))
                            and ("printed_label" not in loc or isinstance(loc["printed_label"], str)
                                 and loc["printed_label"]) for loc in locations)):
-            raise bad("has an invalid text item, range or location")
+            raise bad("has an invalid item, range or location")
     return record
+
+
+def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, Path]) -> list[str]:
+    """Turn each block that is exactly one embed of an authorized asset into a figure passage, with
+    any supplied label, caption range and crop; return warnings. A mapped figure must name an
+    authorized asset and cover a whole block; every asset must be embedded so its digest is bound."""
+    supplied = {tuple(i["byte_range"]): i for i in mapping.get("items", []) if i["kind"] == "figure"}
+    for item in supplied.values():
+        if item["path"] not in assets:
+            raise KnowflakeError("unauthorized_asset", f"figure {item['path']} was not supplied as an asset")
+    used = set()
+    for passage in passages:
+        start, end = passage["byte_range"]
+        target = embed_target(body[start:end].decode("utf-8"))
+        item = supplied.pop((start, end), None)
+        if item is not None and item["path"] != target:
+            raise KnowflakeError("invalid_mapping", "mapping figure range is not an embed of its path")
+        if target in assets:
+            passage.update(kind="figure", path=target)
+            passage.update({k: item[k] for k in ("label", "caption_range", "crop") if item and k in item})
+            used.add(target)
+    if supplied:
+        raise KnowflakeError("invalid_mapping", "a mapping figure range is not a whole image block")
+    if set(assets) - used:
+        raise KnowflakeError("unbound_asset", "each asset must be embedded as its own block in the reading copy")
+    skipped = sum(asset_name_or_none(m.group(1).strip("<>")) not in assets
+                  for m in EMBED_RE.finditer(body.decode("utf-8")))
+    return [f"{skipped} image reference(s) not supplied as assets; not retained"] if skipped else []
+
+
+def figure_status(folder: Path, passage: dict, *, verify: bool) -> str:
+    """available, missing or (only when hashed now) damaged for a stored figure's image."""
+    image = folder / passage.get("path", "")
+    if (not isinstance(passage.get("path"), str) or asset_name_or_none(passage["path"]) != passage["path"]
+            or any(p.is_symlink() for p in (image, *image.parents) if p.is_relative_to(folder))
+            or not image.is_file()):
+        return "missing"
+    if verify and file_sha256(image) != passage.get("sha256"):
+        return "damaged"
+    return "available"
+
+
+def asset_name_or_none(value: str) -> str | None:
+    try:
+        return asset_name(value)
+    except KnowflakeError:
+        return None
 
 
 def locate(passages: list[dict], mapping: dict) -> list[str]:
@@ -855,7 +971,7 @@ def archive_bytes(vault: Path, original: Path, digest: str) -> Path:
 
 def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, reading_copy: Path | None = None,
             metadata: Path | None = None, title: str, source_id: str, scope: str | None = None,
-            archive_original: bool = True) -> IngestResult:
+            archive_original: bool = True, assets: Sequence[str] = (), edition: str | None = None) -> IngestResult:
     """Store supplied reading text, optionally bound to an original and a page mapping, as a
     structured capture and make it searchable at once. A retry under the same source ID finishes
     what an interrupted attempt left (spec 0001 D5)."""
@@ -869,9 +985,14 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
     original = digest = None
     mapping: dict = {}
     default_scope = "unknown"
+    if edition is not None and (not isinstance(edition, str) or not edition.strip()
+                                or any(c in edition for c in "\r\n")):
+        raise KnowflakeError("invalid_edition", "edition must be a single nonempty line")
+    if isinstance(assets, str):
+        raise KnowflakeError("invalid_request", "assets must be a list of paths")
     if path is None:
-        if reading_copy is not None or metadata is not None:
-            raise KnowflakeError("invalid_request", "a reading copy or mapping needs an original file")
+        if reading_copy is not None or metadata is not None or assets:
+            raise KnowflakeError("invalid_request", "a reading copy, mapping or asset needs an original file")
     else:
         if text is not None:
             raise KnowflakeError("invalid_request", "supply either text or an original file, not both")
@@ -903,12 +1024,16 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
         if scope is not None and mapping.get("capture_scope", scope) != scope:
             raise KnowflakeError("scope_conflict", "scope contradicts the mapping's capture_scope")
     scope = scope or mapping.get("capture_scope") or default_scope
+    # Only explicitly supplied assets are authorized; nothing is opened yet (spec 0001 D15).
+    supplied = authorized_assets(Path(reading_copy or str(original)).parent, assets) if assets else {}
+    if {"capture.md", "capture.json"} & set(supplied):
+        raise KnowflakeError("unauthorized_asset", "an asset must not be named like the capture files")
     sections, passages = segment(text)
-    warnings = []
+    warnings = figures(passages, mapping, body, supplied)
     if mapping:
-        warnings = locate(passages, mapping)
+        warnings = locate(passages, mapping) + warnings
     elif reading_copy is not None:
-        warnings = ["no page mapping supplied; original locations are unknown"]
+        warnings = ["no page mapping supplied; original locations are unknown", *warnings]
     coverage = mapping.get("coverage")
     extraction = mapping.get("extraction")
 
@@ -925,6 +1050,11 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
     published = ("", "")
     with write_lock(vault):
         try:
+            # Reading an asset is part of the write: a failure leaves an incomplete, retryable intake.
+            digests = {name: file_sha256(file) for name, file in supplied.items()}
+            for passage in passages:
+                if passage["kind"] == "figure":
+                    passage["sha256"] = digests[passage["path"]]
             source_dir = vault / "sources" / source_id
             record = source_dir / "source.json"
             if source_dir.exists() or source_dir.is_symlink():
@@ -942,11 +1072,14 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                     if (stored is None or stored.title != title
                             or stored.fields.get("content_sha256") != body_hash
                             or stored.fields.get("capture_scope") != scope
+                            or stored.fields.get("source_version", "") != (edition or "")
                             or stored.fields.get("original_sha256", "") != (digest or "")
                             or bool(stored.fields.get("preserved_original")) != archive):
                         continue
                     kept = json.loads(capture.with_name("capture.json").read_bytes())
-                    if {**kept, "capture_id": None} == expected:
+                    intact = all(figure_status(capture.parent, p, verify=True) == "available"
+                                 for p in kept["passages"] if p.get("kind") == "figure")
+                    if intact and {**kept, "capture_id": None} == expected:
                         rel = capture.relative_to(vault).as_posix()
                         published = (stored.capture_id, rel)
                         if archive and original is not None:  # Restores a lost copy; never a second one.
@@ -961,6 +1094,10 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             capture_id = str(uuid.uuid4())
             folder = source_dir / capture_id
             safe_dir(vault, folder)
+            for name, file in supplied.items():  # Same relative layout, so the unchanged embeds still resolve.
+                target = folder / name
+                safe_dir(vault, target.parent)
+                copy_asset(file, target, digests[name])
             if not record.exists():
                 write_new_record(record, {"schema_version": 1, "source_id": source_id, "title": title,
                                           "addresses": []})
@@ -969,6 +1106,8 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                            f"source_id: {json.dumps(source_id)}\n"
                            f"capture_id: {json.dumps(capture_id)}\n"
                            f"capture_scope: {json.dumps(scope)}\n")
+            if edition is not None:
+                frontmatter += f"source_version: {json.dumps(edition, ensure_ascii=False)}\n"
             if original is not None:
                 frontmatter += (f"original_name: {json.dumps(original.name, ensure_ascii=False)}\n"
                                 f"original_sha256: {digest}\n")
