@@ -97,7 +97,8 @@ print(bundle.context(hit.citation, scope="parent").context)
 ```
 
 Only images named in `assets` (`--asset images/a.png`) are read: each is a
-path relative to the reading copy, embedded as its own Markdown block, and is
+path relative to the reading copy, embedded as its own Markdown block or inline
+within a paragraph (the paragraph text stays unchanged), and is
 copied beside the capture in the same relative layout, so the embed still
 works offline after the inputs are removed and the bundle is moved. Other
 image references are left as text and reported in `warnings`; nothing is

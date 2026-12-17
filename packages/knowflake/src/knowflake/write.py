@@ -852,30 +852,50 @@ def read_mapping(data: bytes, body: bytes) -> dict:
 
 
 def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, Path]) -> list[str]:
-    """Turn each block that is exactly one embed of an authorized asset into a figure passage, with
-    any supplied label, caption range and crop; return warnings. A mapped figure must name an
-    authorized asset and cover a whole block; every asset must be embedded so its digest is bound."""
+    """Mark each embed of an authorized asset as a figure passage, with any supplied label, caption
+    range and crop; return warnings. A block that is exactly one embed becomes the figure; an embed
+    inside other text gets its own figure passage over just the embed, nested in the unchanged text
+    passage. A mapped figure must name an authorized asset and range exactly one embed of it; every
+    asset must be embedded so its digest is bound."""
     supplied = {tuple(i["byte_range"]): i for i in mapping.get("items", []) if i["kind"] == "figure"}
     for item in supplied.values():
         if item["path"] not in assets:
             raise KnowflakeError("unauthorized_asset", f"figure {item['path']} was not supplied as an asset")
-    used = set()
-    for passage in passages:
-        start, end = passage["byte_range"]
-        target = embed_target(body[start:end].decode("utf-8"))
+    text = body.decode("utf-8")
+    used, skipped, nested = set(), 0, []
+    for match in EMBED_RE.finditer(text):
+        start = len(text[:match.start()].encode("utf-8"))
+        end = start + len(match.group(0).encode("utf-8"))
+        target = asset_name_or_none(match.group(1).strip("<>"))
+        owner = next((p for p in passages if p["byte_range"][0] <= start < p["byte_range"][1]), None)
+        whole = owner is not None and embed_target(body[slice(*owner["byte_range"])].decode("utf-8")) == target
         item = supplied.pop((start, end), None)
+        if whole and item is None and owner is not None:
+            item = supplied.pop(tuple(owner["byte_range"]), None)  # A standalone block may be mapped whole.
         if item is not None and item["path"] != target:
             raise KnowflakeError("invalid_mapping", "mapping figure range is not an embed of its path")
-        if target in assets:
-            passage.update(kind="figure", path=target)
-            passage.update({k: item[k] for k in ("label", "caption_range", "crop") if item and k in item})
-            used.add(target)
+        if target not in assets:
+            skipped += 1
+            continue
+        passage: dict
+        if whole and owner is not None:
+            passage = owner
+        else:
+            passage = {"passage_id": "", "kind": "figure", "byte_range": [start, end]}
+            if owner is not None and "section_id" in owner:
+                passage["section_id"] = owner["section_id"]
+            nested.append(passage)
+        passage.update(kind="figure", path=target)
+        passage.update({k: item[k] for k in ("label", "caption_range", "crop") if item and k in item})
+        used.add(target)
     if supplied:
-        raise KnowflakeError("invalid_mapping", "a mapping figure range is not a whole image block")
+        raise KnowflakeError("invalid_mapping", "a mapping figure range is not an image embed")
     if set(assets) - used:
-        raise KnowflakeError("unbound_asset", "each asset must be embedded as its own block in the reading copy")
-    skipped = sum(asset_name_or_none(m.group(1).strip("<>")) not in assets
-                  for m in EMBED_RE.finditer(body.decode("utf-8")))
+        raise KnowflakeError("unbound_asset", "each asset must be embedded in the reading copy")
+    if nested:  # Keep reading order: a nested figure follows the passage holding it; IDs stay sequential.
+        passages[:] = sorted(passages + nested, key=lambda p: (p["byte_range"][0], -p["byte_range"][1]))
+        for number, passage in enumerate(passages, 1):
+            passage["passage_id"] = f"p{number:06d}"
     return [f"{skipped} image reference(s) not supplied as assets; not retained"] if skipped else []
 
 
