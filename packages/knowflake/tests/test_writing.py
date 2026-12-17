@@ -59,6 +59,12 @@ class WritingTest(unittest.TestCase):
                 for p in self.vault.rglob("*") if p.is_file()}
 
     def test_mapped_original_remains_available_after_inputs_are_removed(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.vault = self.root / ("legacy" if legacy else "fresh") / "knowledge"
+                self.check_mapped_original(legacy)
+
+    def check_mapped_original(self, legacy):
         bundle = Bundle.init(self.vault)
         original = self.root / "manual.pdf"
         original_bytes = synthetic_manual()
@@ -78,6 +84,14 @@ class WritingTest(unittest.TestCase):
                 {"kind": "text", "byte_range": [21, 41],
                  "locations": [{"pdf_page": 7, "printed_label": "5"}]}],
         }), encoding="utf-8")
+        legacy_archive = None
+        if legacy:  # An original archived by an earlier capture is reused where it lies (D1, B7).
+            earlier = bundle.capture("Manual (earlier)", "Earlier capture", source="https://example.com/manual",
+                                     original=original, archive_original=True)
+            legacy_path = bundle.read(earlier.path).metadata["preserved_original"]
+            assert isinstance(legacy_path, str)
+            legacy_archive = self.vault / legacy_path
+            self.assertEqual(legacy_archive.read_bytes(), original_bytes)
         result = bundle.ingest(original, reading_copy=reading, metadata=mapping,  # type: ignore[call-arg]
                                title="Manual", source_id="manual")
         self.assertEqual(result.status, "created")
@@ -85,6 +99,10 @@ class WritingTest(unittest.TestCase):
         archive_path = capture.metadata["preserved_original"]
         assert isinstance(archive_path, str)
         archive = self.vault / archive_path
+        if legacy_archive is not None:
+            self.assertEqual(archive, legacy_archive)
+        copies = [p for p in (self.vault / "_raw").rglob("*") if p.is_file() and p.read_bytes() == original_bytes]
+        self.assertEqual(copies, [archive])
         self.assertEqual(capture.metadata["original_sha256"], hashlib.sha256(original_bytes).hexdigest())
         original.unlink()
         reading.unlink()
