@@ -1,6 +1,7 @@
 """Alternate the installed CLI and Python API on the same bundle."""
 
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 from knowflake import Bundle
@@ -93,8 +95,9 @@ class WritingTest(unittest.TestCase):
                                                ("Green", "1. Green: 20 minutes", 7, "5")):
             hit, = bundle.search(query, passages=True, source_id="manual").hits
             assert hit.citation is not None
-            evidence = bundle.resolve(hit.citation)
+            evidence = cast(Any, bundle.resolve(hit.citation))
             self.assertEqual(evidence.text, quotation)
+            self.assertIn({"pdf_page": page, "printed_label": label}, evidence.locations)
             passage = next(p for p in companion["passages"] if p["passage_id"] == hit.citation.rsplit("/", 1)[-1])
             self.assertIn({"pdf_page": page, "printed_label": label}, passage["locations"])
             cli = json.loads(self.cli("evidence", hit.citation, "--json"))
@@ -144,6 +147,155 @@ class WritingTest(unittest.TestCase):
         digest = hashlib.sha256(original.read_bytes()).hexdigest()
         self.assertEqual(len(list((self.vault / "_raw" / "sha256" / digest).glob("original.*"))), 1)
 
+    def test_original_availability_and_explicit_verification(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        original = self.root / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        reading = self.root / "manual.md"
+        reading.write_text("Verifiable original evidence", encoding="utf-8")
+        result = bundle.ingest(original, reading_copy=reading, title="Manual", source_id="manual")
+        hit, = bundle.search("Verifiable", passages=True, source_id="manual").hits
+        citation = hit.citation
+        self.assertIsNotNone(citation)
+        archive = self.vault / bundle.read(result.path).metadata["preserved_original"]
+        original.unlink()
+
+        def check(status):
+            evidence = bundle.resolve(citation, verify=True)
+            cli = json.loads(self.cli("evidence", citation, "--verify", "--json"))
+            self.assertEqual(evidence.text, "Verifiable original evidence")
+            self.assertEqual(evidence.original_status, status)
+            self.assertTrue(evidence.verified_now)
+            self.assertEqual(cli["text"], evidence.text)
+            self.assertEqual(cli["original_status"], status)
+            self.assertTrue(cli["verified_now"])
+
+        check("available")
+        archive.write_bytes(b"damaged original")
+        check("damaged")
+        archive.unlink()
+        check("missing")
+
+    def test_prohibited_original_is_not_copied_on_python_and_cli(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        original = self.root / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        reading = self.root / "manual.md"
+        reading.write_text("Restricted archival evidence", encoding="utf-8")
+        result = bundle.ingest(original, reading_copy=reading, title="Python", source_id="python",
+                               archive_original=False)
+        self.assertEqual(result.status, "created")
+        cli_result = json.loads(self.cli("ingest", str(original), "--reading-copy", str(reading),
+                                          "--title", "CLI", "--source-id", "cli",
+                                          "--no-archive-original", "--json"))
+        self.assertEqual(cli_result["status"], "created")
+        original.unlink()
+        for source in ("python", "cli"):
+            hit, = bundle.search("Restricted", passages=True, source_id=source).hits
+            evidence = bundle.resolve(hit.citation, verify=True)
+            self.assertEqual(evidence.text, "Restricted archival evidence")
+            self.assertEqual(evidence.original_status, "not_archived")
+            self.assertTrue(evidence.verified_now)
+            cli = json.loads(self.cli("evidence", hit.citation, "--verify", "--json"))
+            self.assertEqual(cli["original_status"], "not_archived")
+            self.assertEqual(cli["text"], evidence.text)
+            self.assertTrue(cli["verified_now"])
+        self.assertFalse(any(p.is_file() for p in (self.vault / "_raw").rglob("*")))
+
+    def test_unmapped_excerpt_and_missing_page_are_searchable_gaps(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        original = self.root / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        reading = self.root / "manual.md"
+        reading.write_text("1. Blue: 12 minutes\n\n1. Green: 20 minutes", encoding="utf-8")
+        mapping = self.root / "mapping.json"
+        mapping.write_text(json.dumps({
+            "schema_version": 1, "capture_scope": "excerpt",
+            "coverage": {"page_count": 8, "pages": [
+                *[{"pdf_page": p, "status": "blank", "method": "manual"} for p in (1, 2, 4, 5, 6, 8)],
+                {"pdf_page": 3, "status": "text", "method": "native"}]},
+            "items": [{"kind": "text", "byte_range": [0, 19],
+                       "locations": [{"pdf_page": 3, "printed_label": "1"}]}],
+        }), encoding="utf-8")
+        result = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                               title="Manual", source_id="manual")
+        self.assertEqual(result.status, "created")
+        self.assertTrue(result.warnings)
+        cli_result = json.loads(self.cli("ingest", str(original), "--reading-copy", str(reading),
+                                          "--metadata", str(mapping), "--title", "Manual",
+                                          "--source-id", "cli-manual", "--json"))
+        self.assertEqual(cli_result["status"], "created")
+        self.assertTrue(cli_result["warnings"])
+        companion = json.loads((self.vault / result.path).with_name("capture.json").read_text())
+
+        def gaps(coverage):
+            if dataclasses.is_dataclass(coverage) and not isinstance(coverage, type):
+                coverage = dataclasses.asdict(coverage)
+            coverage = cast(dict[str, Any], coverage)
+            self.assertEqual(coverage["page_count"], 8)
+            pages = {p["pdf_page"]: p["status"] for p in coverage["pages"]}
+            return {p for p in range(1, 9) if p not in pages or pages[p] == "unknown"}
+
+        for coverage in (result.coverage, cli_result["coverage"], companion["coverage"]):
+            self.assertEqual(gaps(coverage), {7})
+        cli_hits = json.loads(self.cli("search", "Green", "--passages", "--source-id", "cli-manual", "--json"))
+        self.assertEqual(len(cli_hits["hits"]), 1)
+        hit, = bundle.search("Green", passages=True, source_id="manual").hits
+        evidence = bundle.resolve(hit.citation)
+        self.assertEqual(evidence.text, "1. Green: 20 minutes")
+        self.assertFalse(evidence.locations)
+        cli = json.loads(self.cli("evidence", hit.citation, "--json"))
+        self.assertFalse(cli["locations"])
+        self.assertEqual(cli["text"], evidence.text)
+
+    def test_retry_after_archive_and_capture_publication_interruptions(self):
+        for stage in ("archive", "capture"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temp:
+                vault = Path(temp) / "knowledge"
+                bundle = cast(Any, Bundle.init(vault))
+                bundle.ingest(text="Earlier dependable evidence", title="Earlier", source_id="earlier")
+                old, = bundle.search("dependable", passages=True, source_id="earlier").hits
+                original = Path(temp) / "manual.pdf"
+                original.write_bytes(synthetic_manual())
+                reading = Path(temp) / "manual.md"
+                reading.write_text("New searchable evidence", encoding="utf-8")
+                real_replace = os.replace
+                stopped = False
+
+                def stop_after_publication(src, dst, *, vault=vault, stage=stage, real_replace=real_replace):
+                    nonlocal stopped
+                    target = Path(dst)
+                    relative = target.relative_to(vault) if target.is_relative_to(vault) else None
+                    matches = (relative is not None and
+                               ((stage == "archive" and relative.parts[0] == "_raw" and
+                                 target.name.startswith("original.")) or
+                                (stage == "capture" and relative.parts[0] == "sources" and
+                                 target.name == "capture.md")))
+                    result = real_replace(src, dst)
+                    if matches and not stopped:
+                        stopped = True
+                        raise OSError("simulated interruption after publication")
+                    return result
+
+                with patch("os.replace", side_effect=stop_after_publication):
+                    try:
+                        interrupted = bundle.ingest(original, reading_copy=reading,
+                                                    title="Manual", source_id="manual")
+                    except OSError:
+                        pass
+                    else:
+                        self.assertEqual(interrupted.status, "incomplete")
+                self.assertTrue(stopped, f"interruption must reach {stage} publication")
+                self.assertEqual(bundle.resolve(old.citation).text, "Earlier dependable evidence")
+                retry = bundle.ingest(original, reading_copy=reading, title="Manual", source_id="manual")
+                self.assertIn(retry.status, ("created", "reused"))
+                hit, = bundle.search("searchable", passages=True, source_id="manual").hits
+                self.assertEqual(bundle.resolve(hit.citation).text, "New searchable evidence")
+                archive = bundle.read(retry.path).metadata["preserved_original"]
+                self.assertEqual((vault / archive).read_bytes(), original.read_bytes())
+                digest = hashlib.sha256(original.read_bytes()).hexdigest()
+                self.assertEqual(len(list((vault / "_raw" / "sha256" / digest).glob("original.*"))), 1)
+
     def test_pdf_without_reading_copy_is_a_json_error(self):
         Bundle.init(self.vault)
         original = self.root / "manual.pdf"
@@ -172,6 +324,7 @@ class WritingTest(unittest.TestCase):
         self.assertNotEqual(old, new)
         self.assertEqual(bundle.read(new).metadata["original_sha256"],
                          hashlib.sha256(original.read_bytes()).hexdigest())
+        self.assertNotIn("preserved_original", bundle.read(new).metadata)
         body = (f"Historisch: [Regel](../{old}#grenze).\n\n"
                 f"## Relations\n\n- depends_on: [Quelle](../{old})")
         result = bundle.page("reference", "Fristen", body, related=[old], aliases=["Altfrist"])
