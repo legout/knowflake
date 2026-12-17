@@ -154,12 +154,20 @@ def emit_error(code: str, message: str) -> int:
 
 
 def cmd_ingest(vault: Path, args: argparse.Namespace) -> int:
-    result = Bundle(vault).ingest(text=args.body, title=args.title, source_id=args.source_id, scope=args.scope)
+    supplied = {"text": args.body} if args.input == "-" else {
+        "path": Path(args.input).expanduser(), "metadata": args.metadata,
+        "reading_copy": Path(args.reading_copy).expanduser() if args.reading_copy else None}
+    if supplied.get("metadata"):
+        supplied["metadata"] = Path(supplied["metadata"]).expanduser()
+    result = Bundle(vault).ingest(**supplied, title=args.title, source_id=args.source_id, scope=args.scope,
+                                  archive_original=not args.no_archive_original)
     if args.json:
         emit(asdict(result))
     else:
         print(f"[knowflake] {result.status}: {result.path} (source {result.source_id}, capture {result.capture_id})")
-    return 0
+        for warning in result.warnings:
+            print(f"[knowflake] warning: {warning}", file=sys.stderr)
+    return 1 if result.status == "incomplete" else 0
 
 
 def cmd_search_json(vault: Path, args: argparse.Namespace) -> int:
@@ -171,11 +179,13 @@ def cmd_search_json(vault: Path, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_evidence(vault: Path, path: str) -> int:
+def cmd_evidence(vault: Path, path: str, verify: bool = False) -> int:
     if path.startswith("knowflake://"):
-        evidence = Bundle(vault).resolve(path)
+        evidence = Bundle(vault).resolve(path, verify=verify)
         emit({"status": "ok", **asdict(evidence)})
         return 0
+    if verify:
+        raise ValueError("--verify needs a knowflake:// passage citation")
     try:
         doc = Bundle(vault).read(path)
     except (OSError, RuntimeError, ValueError):
@@ -244,13 +254,20 @@ def main() -> int:
     sp.add_argument("--source-id", help="with --passages: only passages of this source")
     sp.add_argument("--json", action="store_true",
                     help="one JSON result or error on stdout; exit 0 even for an empty hit list")
-    ap_ingest = sub.add_parser("ingest", help="store supplied text under a source ID; searchable at once")
-    ap_ingest.add_argument("input", help="'-' reads the reading text from stdin (the only supported input)")
+    ap_ingest = sub.add_parser("ingest", help="store an original or supplied text under a source ID; "
+                                              "searchable at once")
+    ap_ingest.add_argument("input", help="original file (a text original is its own reading copy), "
+                                         "or '-' to read supplied text from stdin")
+    ap_ingest.add_argument("--reading-copy", help="UTF-8 Markdown reading copy; required for a PDF or other binary")
+    ap_ingest.add_argument("--metadata", help="optional JSON intake mapping: coverage and page locations")
+    ap_ingest.add_argument("--no-archive-original", action="store_true",
+                           help="copying is prohibited: keep the original's digest, not its bytes")
     ap_ingest.add_argument("--title", required=True, help="display title of the capture")
     ap_ingest.add_argument("--source-id", required=True,
                            help="caller-chosen source ID; repeat it on retry to reuse an identical capture")
-    ap_ingest.add_argument("--scope", choices=("full", "excerpt", "unknown"), default="unknown",
-                           help="declared extent of the supplied text (default: unknown)")
+    ap_ingest.add_argument("--scope", choices=("full", "excerpt", "unknown"),
+                           help="declared extent (default: the mapping's capture_scope, full for a text "
+                                "original, else unknown)")
     ap_ingest.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
     ap_eval = sub.add_parser("eval", help="read-only hit@k and MRR@10 for the current search ranking")
     ap_eval.add_argument("cases", help="JSONL with q and gold vault-relative Markdown paths")
@@ -272,6 +289,8 @@ def main() -> int:
     evidence.add_argument("path", help="bundle-relative capture path, or a knowflake:// passage citation")
     evidence.add_argument("--json", action="store_true",
                           help="JSON errors on stdout (results are always JSON)")
+    evidence.add_argument("--verify", action="store_true",
+                          help="with a citation: also hash the archived original now (original_status, verified_now)")
     pages = sub.add_parser("pages", help="plan, create or explicitly resume linked drafts")
     pages.add_argument("action", choices=("paths", "preview", "apply", "resume"))
     pages.add_argument("file", help="JSON file, '-' for stdin, or the job ID for resume")
@@ -386,7 +405,7 @@ def main() -> int:
         "add": lambda: cmd_add(vault, args),
         "page": lambda: cmd_page(vault, args),
         "pages": lambda: cmd_pages(vault, args.action, args.file, args.expect_preview),
-        "evidence": lambda: cmd_evidence(vault, args.path),
+        "evidence": lambda: cmd_evidence(vault, args.path, args.verify),
         "capture": lambda: cmd_capture(vault, args),
         "idea": lambda: cmd_idea(vault, args.text, args),
         "verify": lambda: cmd_verify(vault, args.path, args.by),
@@ -398,12 +417,12 @@ def main() -> int:
         "repair": lambda: cmd_repair(vault, args.mapping, args.write_mapping, args.apply, args.project_root),
     }[args.cmd]
     if args.cmd == "ingest":
-        if args.input != "-":
-            message = "only supplied text on stdin ('-') is supported; files and originals are not yet"
-            if args.json:
-                return emit_error("unsupported_input", message)
-            sys.exit(f"[knowflake] ingest: {message}")
-        args.body_file = "-"
+        if args.input == "-":
+            if args.reading_copy or args.metadata or args.no_archive_original:
+                ap.error("ingest -: --reading-copy, --metadata and --no-archive-original need an original file")
+            args.body_file = "-"
+        else:
+            args.body = None
     if getattr(args, "body_file", None) is not None:
         # Read input before taking the lock so a slow stdin cannot block other sessions.
         try:

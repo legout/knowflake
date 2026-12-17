@@ -15,6 +15,7 @@ from .common import (
     anchored_sections,
     body_sections,
     bundle_id,
+    file_sha256,
     frontmatter_values,
     heading_anchor,
     is_bundle,
@@ -83,7 +84,9 @@ class Evidence:
 @dataclass(frozen=True)
 class PassageEvidence(Evidence):
     """`text` is the exact quotation; `sections` is context (outermost first), never part of it.
-    No original is claimed: supplied text has no original digest or archive."""
+    `locations` holds only supplied pdf_page/printed_label pairs. `original_status` is
+    not_archived, available, missing or damaged; `verified_now` says the bound material,
+    including a retained original, was hashed by this call."""
     citation: str = ""
     source_id: str = ""
     capture_id: str = ""
@@ -91,6 +94,9 @@ class PassageEvidence(Evidence):
     byte_range: tuple[int, int] = (0, 0)
     sections: tuple[str, ...] = ()
     capture_scope: str = ""
+    locations: tuple[dict, ...] = ()
+    original_status: str = "not_archived"
+    verified_now: bool = False
 
 
 def _document(root: Path, path: Path) -> Document:
@@ -199,11 +205,18 @@ class Bundle:
             origin_projects=origin_projects, source_path=self._source_path,
         )
 
-    def ingest(self, *, text: str, title: str, source_id: str, scope: str = "unknown") -> IngestResult:
-        """Store supplied reading text under an explicit source ID; searchable on return.
-
-        No original, address or archive is recorded for supplied text."""
-        return _ingest(self._root, text=text, title=title, source_id=source_id, scope=scope)
+    def ingest(self, path: str | Path | None = None, *, text: str | None = None,
+               reading_copy: str | Path | None = None, metadata: str | Path | None = None,
+               title: str, source_id: str, scope: str | None = None,
+               archive_original: bool = True) -> IngestResult:
+        """Store an original with its reading copy and optional page mapping, or supplied text alone,
+        under an explicit source ID; searchable on return. Permitted originals are archived by default;
+        `archive_original=False` keeps only their digest. A PDF or other binary needs `reading_copy`.
+        Repeat the same call to finish an interrupted (`incomplete`) intake."""
+        return _ingest(self._root, Path(path) if path is not None else None, text=text,
+                       reading_copy=Path(reading_copy) if reading_copy is not None else None,
+                       metadata=Path(metadata) if metadata is not None else None,
+                       title=title, source_id=source_id, scope=scope, archive_original=archive_original)
 
     def page_paths(self, pages: list[dict]) -> PagePreview:
         """Resolve kinds and titles without approving a draft or writing files."""
@@ -311,11 +324,14 @@ class Bundle:
         """Read a bundle-relative page, note or capture and its file hash."""
         return _document(self._root, self._path(path, personal))
 
-    def resolve(self, citation: str, *, personal: bool = False) -> Evidence:
+    def resolve(self, citation: str, *, personal: bool = False, verify: bool = False) -> Evidence:
         """Follow a bundle-relative citation or a knowflake:// passage identity;
-        never substitute a newer version or another capture."""
+        never substitute a newer version or another capture. `verify=True` also hashes a
+        passage's archived original now."""
         if citation.startswith("knowflake://"):
-            return self._resolve_passage(citation)
+            return self._resolve_passage(citation, verify)
+        if verify:
+            raise KnowflakeError("invalid_request", "verify applies to knowflake:// passage citations")
         path, marker, fragment = citation.partition("#")
         if not marker:
             document = self.read(path, personal=personal)
@@ -332,7 +348,19 @@ class Bundle:
             heading, body = unique_section(text, anchor, path, capture=capture)
         return Evidence(path, anchor, heading, body)
 
-    def _resolve_passage(self, citation: str) -> Evidence:
+    def _original_status(self, fields: dict[str, str], verify: bool) -> str:
+        kept = fields.get("preserved_original")
+        if not kept:
+            return "not_archived"
+        path = self._root / kept
+        if (Path(kept).is_absolute() or ".." in Path(kept).parts or path.is_symlink()
+                or not path.is_file()):
+            return "missing"
+        if verify and file_sha256(path) != fields.get("original_sha256"):
+            return "damaged"
+        return "available"
+
+    def _resolve_passage(self, citation: str, verify: bool = False) -> Evidence:
         match = CITATION_RE.fullmatch(citation)
         if not match:
             raise KnowflakeError("invalid_citation", "expected knowflake://<bundle>/<capture>/<passage>")
@@ -353,4 +381,6 @@ class Bundle:
         start, end = passage["byte_range"]
         return PassageEvidence(found[0].relative_to(self._root).as_posix(), None, names[-1] if names else None,
                                stored.text(passage), citation, stored.source_id, capture_id, passage_id,
-                               (start, end), names, stored.fields.get("capture_scope", ""))
+                               (start, end), names, stored.fields.get("capture_scope", ""),
+                               tuple(passage.get("locations", ())),
+                               self._original_status(stored.fields, verify), verify)

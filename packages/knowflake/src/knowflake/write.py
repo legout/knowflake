@@ -24,11 +24,13 @@ from .common import (
     LANGUAGE_RE,
     PAGE_FOLDERS,
     RESERVED,
+    SHA256_RE,
     SOURCE_ID_RE,
     VALID_STATUS,
     WIKILINK_RE,
     KnowflakeError,
     _capture_fields,
+    _valid_range,
     assign_bundle_id,
     atomic_write_bytes,
     atomic_write_text,
@@ -704,68 +706,286 @@ class IngestResult:
 
 
 INGEST_SCOPES = ("full", "excerpt", "unknown")
+TEXT_ORIGINALS = (".md", ".markdown", ".txt")  # Usable as their own reading copy.
+PAGE_STATUSES = ("text", "partial", "visual_only", "blank", "failed", "unknown")
+PAGE_METHODS = ("native", "ocr", "manual", "vision", "mixed", "unknown")
+ACCOUNTED = ("text", "visual_only", "blank")  # Spec 0001 D4: partial, failed and unknown are gaps.
+RETRY_HINT = "intake did not finish; repeat it with the same source ID to complete it"
 
 
-def _ingest(vault: Path, *, text: str, title: str, source_id: str, scope: str) -> IngestResult:
-    """Store supplied reading text as a structured capture and make it searchable at once."""
+def _page_list(pages: Sequence[int]) -> str:
+    """1, 2, 4, 5, 6 -> '1-2, 4-6'."""
+    runs: list[list[int]] = []
+    for page in pages:
+        if runs and page == runs[-1][1] + 1:
+            runs[-1][1] = page
+        else:
+            runs.append([page, page])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def read_mapping(data: bytes, body: bytes) -> dict:
+    """Validate an optional intake mapping (Gate B, B19) against the exact reading body."""
+    record = read_record(data, "mapping")
+
+    def bad(why: str) -> KnowflakeError:
+        return KnowflakeError("invalid_mapping", f"mapping {why}")
+
+    unknown = set(record) - {"schema_version", "capture_scope", "coverage", "items", "original_sha256", "extraction"}
+    if unknown:
+        raise bad("has unsupported fields: " + ", ".join(sorted(unknown)))
+    if record.get("capture_scope", "unknown") not in INGEST_SCOPES:
+        raise bad("capture_scope must be full, excerpt or unknown")
+    digest = record.get("original_sha256")
+    if digest is not None and not (isinstance(digest, str) and SHA256_RE.fullmatch(digest)):
+        raise bad("original_sha256 must be 64 lowercase hexadecimal characters")
+    extraction = record.get("extraction", {})
+    if (not isinstance(extraction, dict) or set(extraction) - {"tool", "version", "review"}
+            or not all(isinstance(v, str) for v in extraction.values())):
+        raise bad("extraction may only name tool, version and review as text")
+    coverage = record.get("coverage", {})
+    if not isinstance(coverage, dict) or set(coverage) - {"page_count", "pages"}:
+        raise bad("coverage may only hold page_count and pages")
+    count = coverage.get("page_count")
+    if count is not None and not (type(count) is int and count >= 1):
+        raise bad("page_count must be a positive integer")
+
+    def page_number(value: object) -> bool:
+        return type(value) is int and value >= 1 and (count is None or value <= count)
+
+    pages = coverage.get("pages", [])
+    if not isinstance(pages, list):
+        raise bad("pages must be a list")
+    seen = set()
+    for page in pages:
+        if (not isinstance(page, dict) or set(page) - {"pdf_page", "status", "method", "issues"}
+                or not page_number(page.get("pdf_page")) or page["pdf_page"] in seen
+                or page.get("status") not in PAGE_STATUSES or page.get("method", "unknown") not in PAGE_METHODS
+                or not isinstance(page.get("issues", []), list)
+                or not all(isinstance(issue, str) for issue in page.get("issues", []))):
+            raise bad("has an invalid or repeated page entry")
+        seen.add(page["pdf_page"])
+    items = record.get("items", [])
+    if not isinstance(items, list):
+        raise bad("items must be a list")
+    for item in items:
+        if not isinstance(item, dict) or item.get("kind") != "text":
+            raise KnowflakeError("unsupported_item", "only text items are supported; figures and tables are not yet")
+        locations = item.get("locations")
+        if (set(item) - {"kind", "byte_range", "locations"} or not _valid_range(item, body)
+                or not isinstance(locations, list) or not locations
+                or not all(isinstance(loc, dict) and loc and not set(loc) - {"pdf_page", "printed_label"}
+                           and ("pdf_page" not in loc or page_number(loc["pdf_page"]))
+                           and ("printed_label" not in loc or isinstance(loc["printed_label"], str)
+                                and loc["printed_label"]) for loc in locations)):
+            raise bad("has an invalid text item, range or location")
+    return record
+
+
+def locate(passages: list[dict], mapping: dict) -> list[str]:
+    """Give each passage the supplied locations of the items it overlaps; return coverage warnings.
+    Nothing is guessed: an unmapped passage keeps no location, a missing page stays a gap."""
+    items = mapping.get("items", [])
+    for passage in passages:
+        start, end = passage["byte_range"]
+        found: list[dict] = []
+        for item in items:
+            first, last = item["byte_range"]
+            for location in item["locations"] if first < end and start < last else ():
+                if location not in found:
+                    found.append(dict(location))
+        if found:
+            passage["locations"] = found
+    warnings = []
+    unlocated = sum("locations" not in p for p in passages)
+    if unlocated:
+        warnings.append(f"{unlocated} of {len(passages)} passage(s) have no supplied original location")
+    coverage = mapping.get("coverage", {})
+    status = {p["pdf_page"]: p["status"] for p in coverage.get("pages", [])}
+    count = coverage.get("page_count")
+    if count is not None:
+        gaps = [p for p in range(1, count + 1) if status.get(p) not in ACCOUNTED]
+        if gaps:
+            warnings.append(f"page(s) {_page_list(gaps)} of {count} not accounted for "
+                            "(missing, partial, failed or unknown)")
+    elif status:
+        warnings.append("page count unknown; coverage cannot be confirmed complete")
+    empty = sorted({loc["pdf_page"] for item in items for loc in item["locations"]
+                    if status.get(loc.get("pdf_page")) in ("blank", "failed")})
+    if empty:
+        warnings.append(f"text mapped to page(s) {_page_list(empty)} reported blank or failed")
+    return warnings
+
+
+def archive_bytes(vault: Path, original: Path, digest: str) -> Path:
+    """Publish the original once at _raw/sha256/<digest>/ (B7); reuse matching bytes, never overwrite others."""
+    folder = vault / "_raw" / "sha256" / digest
+    safe_dir(vault, folder)
+    for existing in sorted(folder.glob("original*")):
+        if existing.is_file() and not existing.is_symlink() and file_sha256(existing) == digest:
+            return existing
+        raise KnowflakeError("archive_conflict", "the archive for this digest holds other bytes; not overwritten")
+    suffix = original.suffix.lower()
+    target = folder / ("original" + (suffix if re.fullmatch(r"\.[a-z0-9]{1,10}", suffix) else ""))
+    temp = folder / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        copied = hashlib.sha256()
+        with original.open("rb") as source, temp.open("xb") as output:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                copied.update(chunk)
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        if copied.hexdigest() != digest:
+            raise KnowflakeError("original_changed", "the original changed during intake")
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+    return target
+
+
+def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, reading_copy: Path | None = None,
+            metadata: Path | None = None, title: str, source_id: str, scope: str | None = None,
+            archive_original: bool = True) -> IngestResult:
+    """Store supplied reading text, optionally bound to an original and a page mapping, as a
+    structured capture and make it searchable at once. A retry under the same source ID finishes
+    what an interrupted attempt left (spec 0001 D5)."""
     if not isinstance(source_id, str) or not SOURCE_ID_RE.fullmatch(source_id):
         raise KnowflakeError("invalid_source_id", "source_id must match [a-z0-9][a-z0-9._-]*, at most 80 characters")
-    if scope not in INGEST_SCOPES:
+    if scope is not None and scope not in INGEST_SCOPES:
         raise KnowflakeError("invalid_scope", "scope must be full, excerpt or unknown")
     title = title.strip() if isinstance(title, str) else ""
     if not title or any(c in title for c in "\r\n"):
         raise KnowflakeError("invalid_title", "title must be a single nonempty line")
+    original = digest = None
+    mapping: dict = {}
+    default_scope = "unknown"
+    if path is None:
+        if reading_copy is not None or metadata is not None:
+            raise KnowflakeError("invalid_request", "a reading copy or mapping needs an original file")
+    else:
+        if text is not None:
+            raise KnowflakeError("invalid_request", "supply either text or an original file, not both")
+        original = Path(path)
+        if not original.is_file():
+            raise KnowflakeError("original_not_found", "the original is not a readable file")
+        if reading_copy is None:
+            if original.suffix.lower() not in TEXT_ORIGINALS:
+                raise KnowflakeError("reading_copy_required",
+                                     "this original needs a reading copy; archival alone is not searchable intake")
+            default_scope = "full"  # A fully read text original (spec 0001 D3).
+        try:
+            text = Path(reading_copy or original).read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise KnowflakeError("unreadable_input", "the reading copy is not readable UTF-8") from None
+        digest = file_sha256(original)
     if not isinstance(text, str) or not text.strip():
         raise KnowflakeError("empty_text", "supplied text must not be empty")
     body = text.encode("utf-8")
     body_hash = hashlib.sha256(body).hexdigest()
+    if metadata is not None:
+        try:
+            data = Path(metadata).read_bytes()
+        except OSError:
+            raise KnowflakeError("unreadable_mapping", "the mapping is not readable") from None
+        mapping = read_mapping(data, body)
+        if mapping.get("original_sha256", digest) != digest:
+            raise KnowflakeError("original_mismatch", "the mapping's original_sha256 does not match the original")
+        if scope is not None and mapping.get("capture_scope", scope) != scope:
+            raise KnowflakeError("scope_conflict", "scope contradicts the mapping's capture_scope")
+    scope = scope or mapping.get("capture_scope") or default_scope
+    sections, passages = segment(text)
+    warnings = []
+    if mapping:
+        warnings = locate(passages, mapping)
+    elif reading_copy is not None:
+        warnings = ["no page mapping supplied; original locations are unknown"]
+    coverage = mapping.get("coverage")
+    extraction = mapping.get("extraction")
+
+    def companion_for(capture_id: str) -> dict:
+        companion = {"schema_version": 1, "capture_id": capture_id, "content_sha256": body_hash}
+        if coverage is not None:
+            companion["coverage"] = coverage
+        if extraction:
+            companion["extraction"] = extraction
+        return {**companion, "sections": sections, "passages": passages}
+
+    archive = archive_original and original is not None
+    reported = {"scope": scope, **(coverage or {})}
+    published = ("", "")
     with write_lock(vault):
-        source_dir = vault / "sources" / source_id
-        record = source_dir / "source.json"
-        if source_dir.exists() or source_dir.is_symlink():
-            if source_dir.is_symlink() or not record.is_file() or record.is_symlink():
-                raise KnowflakeError("source_path_conflict", "the source directory is used by other material")
-            existing = read_record(record.read_bytes(), "source")
-            if existing.get("source_id") != source_id:
-                raise KnowflakeError("source_path_conflict", "the source directory belongs to another source")
-            for capture in sorted(source_dir.glob("*/capture.md")):
-                try:
-                    stored = structured_capture(capture, capture.read_bytes())
-                except KnowflakeError:
-                    continue  # A damaged capture is never reused.
-                if (stored is not None and stored.fields.get("content_sha256") == body_hash
-                        and stored.fields.get("capture_scope") == scope
-                        and stored.title == title):
-                    return IngestResult("reused", source_id, stored.capture_id,
-                                        capture.relative_to(vault).as_posix(), coverage={"scope": scope})
-        assign_bundle_id(vault)  # A legacy bundle gets its ID on this first intake.
-        capture_id = str(uuid.uuid4())
-        folder = source_dir / capture_id
-        safe_dir(vault, folder)
-        if not record.exists():
-            write_new_record(record, {"schema_version": 1, "source_id": source_id, "title": title,
-                                      "addresses": []})
-        sections, passages = segment(text)
-        companion = {"schema_version": 1, "capture_id": capture_id, "content_sha256": body_hash,
-                     "sections": sections, "passages": passages}
-        companion_bytes = (json.dumps(companion, indent=2) + "\n").encode("utf-8")
-        with (folder / "capture.json").open("xb") as stream:
-            stream.write(companion_bytes)
-        frontmatter = (f'type: "source"\n'
-                       f"generated: {{ by: {ACTOR}, at: {now_utc()} }}\n"
-                       f"source_id: {json.dumps(source_id)}\n"
-                       f"capture_id: {json.dumps(capture_id)}\n"
-                       f"capture_scope: {json.dumps(scope)}\n"
-                       f"content_bytes: {len(body)}\n"
-                       f"content_sha256: {body_hash}\n"
-                       f"companion_sha256: {hashlib.sha256(companion_bytes).hexdigest()}\n")
-        capture = folder / "capture.md"
-        with capture.open("xb") as stream:
-            stream.write(f"---\n{frontmatter}---\n\n# {title}\n\n".encode() + body + b"\n")
-        rel = capture.relative_to(vault).as_posix()
-        write_log(vault, "Source capture", f"`{rel}` for source `{source_id}`")
-        rebuild_index(vault)
-        return IngestResult("created", source_id, capture_id, rel, coverage={"scope": scope})
+        try:
+            source_dir = vault / "sources" / source_id
+            record = source_dir / "source.json"
+            if source_dir.exists() or source_dir.is_symlink():
+                if source_dir.is_symlink() or not record.is_file() or record.is_symlink():
+                    raise KnowflakeError("source_path_conflict", "the source directory is used by other material")
+                existing = read_record(record.read_bytes(), "source")
+                if existing.get("source_id") != source_id:
+                    raise KnowflakeError("source_path_conflict", "the source directory belongs to another source")
+                expected = {**companion_for(""), "capture_id": None}
+                for capture in sorted(source_dir.glob("*/capture.md")):
+                    try:
+                        stored = structured_capture(capture, capture.read_bytes())
+                    except KnowflakeError:
+                        continue  # A damaged capture is never reused.
+                    if (stored is None or stored.title != title
+                            or stored.fields.get("content_sha256") != body_hash
+                            or stored.fields.get("capture_scope") != scope
+                            or stored.fields.get("original_sha256", "") != (digest or "")
+                            or bool(stored.fields.get("preserved_original")) != archive):
+                        continue
+                    kept = json.loads(capture.with_name("capture.json").read_bytes())
+                    if {**kept, "capture_id": None} == expected:
+                        rel = capture.relative_to(vault).as_posix()
+                        published = (stored.capture_id, rel)
+                        if archive and original is not None:  # Restores a lost copy; never a second one.
+                            archive_bytes(vault, original, str(digest))
+                        rebuild_index(vault)  # An interrupted attempt may have left search incomplete.
+                        return IngestResult("reused", source_id, stored.capture_id, rel,
+                                            coverage=reported, warnings=warnings)
+            assign_bundle_id(vault)  # A legacy bundle gets its ID on this first intake.
+            # Archive first: an interruption then leaves at most a reusable original, no capture folder.
+            kept_original = (archive_bytes(vault, original, str(digest)).relative_to(vault).as_posix()
+                             if archive and original is not None else "")
+            capture_id = str(uuid.uuid4())
+            folder = source_dir / capture_id
+            safe_dir(vault, folder)
+            if not record.exists():
+                write_new_record(record, {"schema_version": 1, "source_id": source_id, "title": title,
+                                          "addresses": []})
+            frontmatter = (f'type: "source"\n'
+                           f"generated: {{ by: {ACTOR}, at: {now_utc()} }}\n"
+                           f"source_id: {json.dumps(source_id)}\n"
+                           f"capture_id: {json.dumps(capture_id)}\n"
+                           f"capture_scope: {json.dumps(scope)}\n")
+            if original is not None:
+                frontmatter += (f"original_name: {json.dumps(original.name, ensure_ascii=False)}\n"
+                                f"original_sha256: {digest}\n")
+                if kept_original:
+                    frontmatter += f"preserved_original: {json.dumps(kept_original, ensure_ascii=False)}\n"
+            companion_bytes = (json.dumps(companion_for(capture_id), indent=2, ensure_ascii=False) + "\n").encode()
+            with (folder / "capture.json").open("xb") as stream:
+                stream.write(companion_bytes)
+            frontmatter += (f"content_bytes: {len(body)}\n"
+                            f"content_sha256: {body_hash}\n"
+                            f"companion_sha256: {hashlib.sha256(companion_bytes).hexdigest()}\n")
+            capture = folder / "capture.md"
+            temp = folder / ".capture.md.tmp"
+            try:  # Publish whole: a reader never sees a partly written capture.
+                with temp.open("xb") as stream:
+                    stream.write(f"---\n{frontmatter}---\n\n# {title}\n\n".encode() + body + b"\n")
+                os.replace(temp, capture)
+            finally:
+                temp.unlink(missing_ok=True)
+            rel = capture.relative_to(vault).as_posix()
+            published = (capture_id, rel)
+            write_log(vault, "Source capture", f"`{rel}` for source `{source_id}`")
+            rebuild_index(vault)
+            return IngestResult("created", source_id, capture_id, rel, coverage=reported, warnings=warnings)
+        except OSError:
+            return IngestResult("incomplete", source_id, *published, coverage=reported, warnings=[RETRY_HINT])
 
 
 def _verify(vault: Path, rel: str, by: str) -> WriteResult:

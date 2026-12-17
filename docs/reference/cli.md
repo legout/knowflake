@@ -17,8 +17,8 @@ and constraints.
 | `eval` | Evaluate search ranking against a JSONL file of `q` and `gold` paths. |
 | `add`, `idea` | Create a dated note or draft idea. |
 | `capture` | Record a repeat-safe source snapshot. |
-| `ingest - --title T --source-id ID` | Store supplied text from stdin as a structured capture, searchable at once; `--scope` is `unknown` by default; `--json` emits the result. |
-| `evidence` | Return capture metadata and sections as JSON, or the exact passage for a `knowflake://` citation. |
+| `ingest FILE\|- --title T --source-id ID` | Store an original file, or supplied text from stdin, as a structured capture, searchable at once. A PDF or other binary needs `--reading-copy TEXT`; `--metadata MAP` adds coverage and page locations; `--no-archive-original` keeps the digest, not the bytes. `--scope` defaults to the mapping, `full` for a text original, else `unknown`. `--json` emits the result. |
+| `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original now. |
 | `page` | Create or revise one canonical page. |
 | `pages` | Plan, preview, apply or resume a linked draft batch. |
 | `verify` | Record a real review with `--by human:<id>` or `agent:<id>`. |
@@ -33,9 +33,10 @@ and constraints.
 
 With `--json`, `ingest`, `search` and `evidence` print one JSON object on
 stdout: a result, or `{"status": "error", "code": ..., "message": ...}` with
-exit 1. An empty hit list is a success (exit 0). `ingest` currently accepts
-only supplied text on stdin; a file argument is reported as
-`unsupported_input`, not imported.
+exit 1. An empty hit list is a success (exit 0). An ingest with coverage
+`warnings` (for example an unmapped passage or a missing page) is a success;
+an interrupted write reports `incomplete` with exit 1 and is finished by
+repeating the same command.
 
 `lint --share` examines staged files, not Git history, secrets in prose or
 distribution rights. It is not permission to share. For safeguards on

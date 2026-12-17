@@ -17,7 +17,9 @@ Repeated headings remain separate and cannot be cited by an ambiguous anchor.
 New bundles carry a `bundle.json` with their identity. An `ingest` stores a
 structured capture under `sources/<source-id>/<capture-id>/`: the reading text
 in `capture.md` and its section and passage map with UTF-8 byte ranges in the
-bound `capture.json`. Passage identities are stored, not recomputed, so a
+bound `capture.json`. An archived original is stored once per digest under
+`_raw/sha256/<digest>/` and named by the capture's `preserved_original`; supplied
+page locations and coverage live in `capture.json`. Passage identities are stored, not recomputed, so a
 rebuild keeps every citation. An existing bundle without `bundle.json` gets an
 ID only on its first `ingest`; reading never adds one. An unsupported
 `schema_version` is reported instead of being overwritten or ignored.
