@@ -333,6 +333,8 @@ class WritingTest(unittest.TestCase):
         (inputs / "images" / "a.png").write_bytes(image)
         plot = b"\x89PNG\r\n\x1a\nsynthetic-plot"
         (inputs / "images" / "plot(1).png").write_bytes(plot)
+        nested_plot = b"\x89PNG\r\n\x1a\nsynthetic-plot-rev"
+        (inputs / "images" / "plot(rev(1)).png").write_bytes(nested_plot)
         original = inputs / "manual.pdf"
         original.write_bytes(synthetic_manual())
         figure_line = ("Before diagram ![Layout](images/a.png) after diagram."
@@ -340,6 +342,7 @@ class WritingTest(unittest.TestCase):
         text = ("# System\n\nOuter marker.\n\n## Limits\n\n1. Blue: 12 minutes\n\n"
                 f"1. Green: 20 minutes\n\n{figure_line}\n\nFigure 1: Layout\n\n"
                 "![Plot](images/plot(1).png)\n\n"
+                "Revised ![Rev](images/plot(rev(1)).png) inline.\n\n"
                 "Across two pages: exact continuation.\n\n## Other\n\nUnrelated marker.")
         reading = inputs / "manual.md"
         reading.write_text(text, encoding="utf-8")
@@ -364,10 +367,13 @@ class WritingTest(unittest.TestCase):
                  "locations": [{"pdf_page": 8}]},
                 {"kind": "figure", "byte_range": span("![Plot](images/plot(1).png)"),
                  "path": "images/plot(1).png", "locations": [{"pdf_page": 8}]},
+                {"kind": "figure", "byte_range": span("![Rev](images/plot(rev(1)).png)"),
+                 "path": "images/plot(rev(1)).png", "locations": [{"pdf_page": 8}]},
                 {"kind": "text", "byte_range": span("Across two pages: exact continuation."),
                  "locations": [{"pdf_page": 7}, {"pdf_page": 8}]},
             ]}), encoding="utf-8")
-        result = bundle.ingest(original, reading_copy=reading, metadata=mapping, assets=["images/a.png", "images/plot(1).png"],
+        result = bundle.ingest(original, reading_copy=reading, metadata=mapping, assets=["images/a.png", "images/plot(1).png",
+                                                                                   "images/plot(rev(1)).png"],
                                title="Manual", source_id="manual", edition="A")
         self.assertEqual(result.status, "created")
         shutil.rmtree(inputs)
@@ -409,13 +415,17 @@ class WritingTest(unittest.TestCase):
         self.assertIn({"pdf_page": 8}, bundle.resolve(figure.citation, verify=True).locations)
         self.assertNotIn("12 volts", bundle.resolve(figure.citation, verify=True).text)
         baseline = json.loads(self.cli("evidence", figure.citation, "--verify", "--json"))
-        plot_id, = (p["passage_id"] for p in companion["passages"]
-                    if p["kind"] == "figure" and p["passage_id"] not in {figure.citation.rsplit("/", 1)[-1]})
-        plot_evidence = bundle.resolve(figure.citation.rsplit("/", 1)[0] + "/" + plot_id, verify=True)
-        self.assertEqual(plot_evidence.text, "![Plot](images/plot(1).png)")
-        self.assertIn({"pdf_page": 8}, plot_evidence.locations)
-        self.assertEqual(plot_evidence.figure_status, "available")
-        self.assertEqual(((moved / result.path).parent / "images" / "plot(1).png").read_bytes(), plot)
+        plot_ids = [p["passage_id"] for p in companion["passages"]
+                    if p["kind"] == "figure" and p["passage_id"] not in {figure.citation.rsplit("/", 1)[-1]}]
+        self.assertEqual(len(plot_ids), 2)
+        plot_evidence = [bundle.resolve(figure.citation.rsplit("/", 1)[0] + "/" + i, verify=True) for i in plot_ids]
+        for evidence, quotation, name, data in zip(
+                plot_evidence, ("![Plot](images/plot(1).png)", "![Rev](images/plot(rev(1)).png)"),
+                ("plot(1).png", "plot(rev(1)).png"), (plot, nested_plot), strict=True):
+            self.assertEqual(evidence.text, quotation)
+            self.assertIn({"pdf_page": 8}, evidence.locations)
+            self.assertEqual(evidence.figure_status, "available")
+            self.assertEqual(((moved / result.path).parent / "images" / name).read_bytes(), data)
         self.assertEqual(bundle.resolve(figure.citation, verify=True).figure_status, "available")
         self.assertEqual(baseline["figure_status"], "available")
         relative_asset = retained.relative_to(moved)
