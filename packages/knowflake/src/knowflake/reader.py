@@ -12,6 +12,7 @@ from . import graph, write
 from .common import (
     CITATION_RE,
     KnowflakeError,
+    StructuredCapture,
     anchored_sections,
     body_sections,
     bundle_id,
@@ -97,6 +98,20 @@ class PassageEvidence(Evidence):
     locations: tuple[dict, ...] = ()
     original_status: str = "not_archived"
     verified_now: bool = False
+    figure_status: str = ""
+
+
+@dataclass(frozen=True)
+class PassageContext:
+    """`text` is the unchanged quotation; `context` is the enclosing section or parent section text,
+    or {"before", "after"} for the neighboring passages, None where absent. Same capture only."""
+    citation: str
+    text: str
+    scope: str
+    context: str | dict | None
+
+
+CONTEXT_SCOPES = ("section", "parent", "neighbors")
 
 
 def _document(root: Path, path: Path) -> Document:
@@ -208,15 +223,18 @@ class Bundle:
     def ingest(self, path: str | Path | None = None, *, text: str | None = None,
                reading_copy: str | Path | None = None, metadata: str | Path | None = None,
                title: str, source_id: str, scope: str | None = None,
-               archive_original: bool = True) -> IngestResult:
+               archive_original: bool = True, assets: Sequence[str] = (),
+               edition: str | None = None) -> IngestResult:
         """Store an original with its reading copy and optional page mapping, or supplied text alone,
         under an explicit source ID; searchable on return. Permitted originals are archived by default;
         `archive_original=False` keeps only their digest. A PDF or other binary needs `reading_copy`.
-        Repeat the same call to finish an interrupted (`incomplete`) intake."""
+        Repeat the same call to finish an interrupted (`incomplete`) intake. `assets` explicitly
+        authorizes individual local images, relative to the reading copy, embedded as their own block."""
         return _ingest(self._root, Path(path) if path is not None else None, text=text,
                        reading_copy=Path(reading_copy) if reading_copy is not None else None,
                        metadata=Path(metadata) if metadata is not None else None,
-                       title=title, source_id=source_id, scope=scope, archive_original=archive_original)
+                       title=title, source_id=source_id, scope=scope, archive_original=archive_original,
+                       assets=assets, edition=edition)
 
     def page_paths(self, pages: list[dict]) -> PagePreview:
         """Resolve kinds and titles without approving a draft or writing files."""
@@ -360,7 +378,23 @@ class Bundle:
             return "damaged"
         return "available"
 
-    def _resolve_passage(self, citation: str, verify: bool = False) -> Evidence:
+    def context(self, citation: str, *, scope: str = "section") -> PassageContext:
+        """Context around a knowflake:// passage from the same capture, kept apart from the quotation."""
+        if scope not in CONTEXT_SCOPES:
+            raise KnowflakeError("invalid_scope", "scope must be section, parent or neighbors")
+        _, stored, passage = self._stored_passage(citation)
+        if scope == "neighbors":
+            index = stored.passages.index(passage)
+            before = stored.text(stored.passages[index - 1]) if index else None
+            after = stored.text(stored.passages[index + 1]) if index + 1 < len(stored.passages) else None
+            return PassageContext(citation, stored.text(passage), scope, {"before": before, "after": after})
+        section = passage.get("section_id")
+        if scope == "parent" and section is not None:
+            section = stored.sections[section].get("parent")
+        return PassageContext(citation, stored.text(passage), scope,
+                              None if section is None else stored.section_text(section))
+
+    def _stored_passage(self, citation: str) -> tuple[Path, StructuredCapture, dict]:
         match = CITATION_RE.fullmatch(citation)
         if not match:
             raise KnowflakeError("invalid_citation", "expected knowflake://<bundle>/<capture>/<passage>")
@@ -377,10 +411,17 @@ class Bundle:
         passage = next((p for p in stored.passages if p["passage_id"] == passage_id), None)
         if passage is None:
             raise KnowflakeError("unknown_passage", "the cited passage is not in this capture")
+        return found[0], stored, passage
+
+    def _resolve_passage(self, citation: str, verify: bool = False) -> Evidence:
+        path, stored, passage = self._stored_passage(citation)
+        capture_id, passage_id = stored.capture_id, passage["passage_id"]
+        figure = (write.figure_status(path.parent, passage, verify=verify)
+                  if passage.get("kind") == "figure" else "")
         names = tuple(stored.section_path(passage))
         start, end = passage["byte_range"]
-        return PassageEvidence(found[0].relative_to(self._root).as_posix(), None, names[-1] if names else None,
+        return PassageEvidence(path.relative_to(self._root).as_posix(), None, names[-1] if names else None,
                                stored.text(passage), citation, stored.source_id, capture_id, passage_id,
                                (start, end), names, stored.fields.get("capture_scope", ""),
                                tuple(passage.get("locations", ())),
-                               self._original_status(stored.fields, verify), verify)
+                               self._original_status(stored.fields, verify), verify, figure)

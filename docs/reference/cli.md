@@ -17,8 +17,9 @@ and constraints.
 | `eval` | Evaluate search ranking against a JSONL file of `q` and `gold` paths. |
 | `add`, `idea` | Create a dated note or draft idea. |
 | `capture` | Record a repeat-safe source snapshot. |
-| `ingest FILE\|- --title T --source-id ID` | Store an original file, or supplied text from stdin, as a structured capture, searchable at once. A PDF or other binary needs `--reading-copy TEXT`; `--metadata MAP` adds coverage and page locations; `--no-archive-original` keeps the digest, not the bytes. `--scope` defaults to the mapping, `full` for a text original, else `unknown`. `--json` emits the result. |
-| `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original now. |
+| `ingest FILE\|- --title T --source-id ID` | Store an original file, or supplied text from stdin, as a structured capture, searchable at once. A PDF or other binary needs `--reading-copy TEXT`; `--metadata MAP` adds coverage and page locations; `--asset PATH` (repeatable) authorizes one local image relative to the reading copy; `--edition E` records the version; `--no-archive-original` keeps the digest, not the bytes. `--scope` defaults to the mapping, `full` for a text original, else `unknown`. `--json` emits the result. |
+| `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original and any figure image now (`figure_status`). |
+| `context CITATION --scope section\|parent\|neighbors` | Print the passage's `citation`, unchanged `text`, `scope` and separate same-capture `context` as JSON. |
 | `page` | Create or revise one canonical page. |
 | `pages` | Plan, preview, apply or resume a linked draft batch. |
 | `verify` | Record a real review with `--by human:<id>` or `agent:<id>`. |
@@ -31,7 +32,7 @@ and constraints.
 | `retract` | Preview removal of a value read from stdin or a hidden prompt; `--apply` writes changes. |
 | `selftest` | Run round-trip checks in temporary bundles; do not pass `--vault`. |
 
-With `--json`, `ingest`, `search` and `evidence` print one JSON object on
+With `--json`, `ingest`, `search`, `evidence` and `context` print one JSON object on
 stdout: a result, or `{"status": "error", "code": ..., "message": ...}` with
 exit 1. An empty hit list is a success (exit 0). An ingest with coverage
 `warnings` (for example an unmapped passage or a missing page) is a success;
