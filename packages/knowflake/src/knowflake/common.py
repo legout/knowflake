@@ -970,6 +970,10 @@ def portable_source(source_id: str, address: str, version: str, project_root: Pa
     if version and (len(version) > 1024 or "`" in version
                     or any(c.isspace() or not c.isprintable() for c in version)):
         raise ValueError("--source-version must be printable, without spaces or backticks, at most 1024 characters")
+    return portable_address(address, project_root)
+
+def portable_address(address: str, project_root: Path) -> Path | None:
+    """Validate a stored source address; messages never echo the value (credentials, signed links)."""
     if "`" in address or any(not c.isprintable() or c.isspace() and c != " " for c in address):
         raise ValueError("a portable --source must not contain backticks, tabs, line breaks or control characters")
     if address.startswith("repo:"):

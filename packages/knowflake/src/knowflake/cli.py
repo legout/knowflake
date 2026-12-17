@@ -159,16 +159,21 @@ def cmd_ingest(vault: Path, args: argparse.Namespace) -> int:
         "reading_copy": Path(args.reading_copy).expanduser() if args.reading_copy else None}
     if supplied.get("metadata"):
         supplied["metadata"] = Path(supplied["metadata"]).expanduser()
-    result = Bundle(vault).ingest(**supplied, title=args.title, source_id=args.source_id, scope=args.scope,
+    result = Bundle(vault).ingest(**supplied, title=args.title, source_id=args.source_id, address=args.address,
+                                  new_source=args.new_source, scope=args.scope,
                                   archive_original=not args.no_archive_original, assets=args.asset,
                                   edition=args.edition)
     if args.json:
         emit(asdict(result))
+    elif result.status == "needs_selection":
+        print("[knowflake] needs_selection: nothing written; repeat with --source-id ID or --new-source")
+        for candidate in result.candidates:
+            print(f"  {candidate['source_id']}\t{candidate['title']}")
     else:
         print(f"[knowflake] {result.status}: {result.path} (source {result.source_id}, capture {result.capture_id})")
         for warning in result.warnings:
             print(f"[knowflake] warning: {warning}", file=sys.stderr)
-    return 1 if result.status == "incomplete" else 0
+    return {"incomplete": 1, "needs_selection": 3}.get(result.status, 0)
 
 
 def cmd_search_json(vault: Path, args: argparse.Namespace) -> int:
@@ -273,8 +278,14 @@ def main() -> int:
     ap_ingest.add_argument("--no-archive-original", action="store_true",
                            help="copying is prohibited: keep the original's digest, not its bytes")
     ap_ingest.add_argument("--title", required=True, help="display title of the capture")
-    ap_ingest.add_argument("--source-id", required=True,
-                           help="caller-chosen source ID; repeat it on retry to reuse an identical capture")
+    ingest_source = ap_ingest.add_mutually_exclusive_group()
+    ingest_source.add_argument("--source-id",
+                               help="select or establish this source; repeat it on retry to reuse an identical "
+                                    "capture (default: reuse an exact repeat, else list candidates, exit 3)")
+    ingest_source.add_argument("--new-source", action="store_true",
+                               help="create an independent source with a generated ID, without matching")
+    ap_ingest.add_argument("--address", help="source address (repo:, https://, s3://, msgraph:); with an "
+                                             "existing --source-id a new address confirms a move")
     ap_ingest.add_argument("--scope", choices=("full", "excerpt", "unknown"),
                            help="declared extent (default: the mapping's capture_scope, full for a text "
                                 "original, else unknown)")

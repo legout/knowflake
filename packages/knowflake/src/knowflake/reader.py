@@ -222,19 +222,25 @@ class Bundle:
 
     def ingest(self, path: str | Path | None = None, *, text: str | None = None,
                reading_copy: str | Path | None = None, metadata: str | Path | None = None,
-               title: str, source_id: str, scope: str | None = None,
+               title: str, source_id: str | None = None, address: str | None = None,
+               new_source: bool = False, scope: str | None = None,
                archive_original: bool = True, assets: Sequence[str] = (),
                edition: str | None = None) -> IngestResult:
         """Store an original with its reading copy and optional page mapping, or supplied text alone,
         under an explicit source ID; searchable on return. Permitted originals are archived by default;
         `archive_original=False` keeps only their digest. A PDF or other binary needs `reading_copy`.
         Repeat the same call to finish an interrupted (`incomplete`) intake. `assets` explicitly
-        authorizes individual local images, relative to the reading copy, embedded as their own block."""
+        authorizes individual local images, relative to the reading copy, embedded as their own block.
+        Without `source_id`, a single exact repeat is reused, matching visible sources return
+        `needs_selection` with candidates and nothing written, and no match creates a new source;
+        resubmit with a candidate's `source_id` or `new_source=True`. `address` records the source
+        address; an existing `source_id` with a new address confirms a move and keeps older captures' address."""
         return _ingest(self._root, Path(path) if path is not None else None, text=text,
                        reading_copy=Path(reading_copy) if reading_copy is not None else None,
                        metadata=Path(metadata) if metadata is not None else None,
-                       title=title, source_id=source_id, scope=scope, archive_original=archive_original,
-                       assets=assets, edition=edition)
+                       title=title, source_id=source_id, address=address, new_source=new_source, scope=scope,
+                       archive_original=archive_original, assets=assets, edition=edition,
+                       project_root=self._project_root)
 
     def page_paths(self, pages: list[dict]) -> PagePreview:
         """Resolve kinds and titles without approving a draft or writing files."""
