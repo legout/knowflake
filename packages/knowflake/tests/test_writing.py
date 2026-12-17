@@ -320,6 +320,12 @@ class WritingTest(unittest.TestCase):
                 self.assertEqual(len(list((vault / "_raw" / "sha256" / digest).glob("original.*"))), 1)
 
     def test_figure_and_page_spanning_text_survive_relocation(self):
+        self.check_figure_and_page_spanning_text_survive_relocation(inline=False)
+
+    def test_inline_figure_and_page_spanning_text_survive_relocation(self):
+        self.check_figure_and_page_spanning_text_survive_relocation(inline=True)
+
+    def check_figure_and_page_spanning_text_survive_relocation(self, inline):
         bundle = cast(Any, Bundle.init(self.vault))
         inputs = self.root / "input"
         (inputs / "images").mkdir(parents=True)
@@ -327,8 +333,10 @@ class WritingTest(unittest.TestCase):
         (inputs / "images" / "a.png").write_bytes(image)
         original = inputs / "manual.pdf"
         original.write_bytes(synthetic_manual())
+        figure_line = ("Before diagram ![Layout](images/a.png) after diagram."
+                       if inline else "![Layout](images/a.png)")
         text = ("# System\n\nOuter marker.\n\n## Limits\n\n1. Blue: 12 minutes\n\n"
-                "1. Green: 20 minutes\n\n![Layout](images/a.png)\n\nFigure 1: Layout\n\n"
+                f"1. Green: 20 minutes\n\n{figure_line}\n\nFigure 1: Layout\n\n"
                 "Across two pages: exact continuation.\n\n## Other\n\nUnrelated marker.")
         reading = inputs / "manual.md"
         reading.write_text(text, encoding="utf-8")
@@ -369,6 +377,10 @@ class WritingTest(unittest.TestCase):
         retained = (moved / result.path).parent / embed.group(1)
         self.assertTrue(retained.resolve().is_relative_to(moved.resolve()))
         self.assertEqual(retained.read_bytes(), image)
+        if inline:
+            self.assertIn("Before diagram ", capture.body)
+            self.assertIn(" after diagram.", capture.body)
+            self.assertIn("Before diagram " + embed.group(0) + " after diagram.", capture.body)
         for query, quotation, locations in (
             ("Blue", "1. Blue: 12 minutes", [{"pdf_page": 3, "printed_label": "1"}]),
             ("Green", "1. Green: 20 minutes", [{"pdf_page": 7, "printed_label": "5"}]),
@@ -392,6 +404,8 @@ class WritingTest(unittest.TestCase):
         self.assertIn({"pdf_page": 8}, bundle.resolve(figure.citation, verify=True).locations)
         self.assertNotIn("12 volts", bundle.resolve(figure.citation, verify=True).text)
         baseline = json.loads(self.cli("evidence", figure.citation, "--verify", "--json"))
+        self.assertEqual(bundle.resolve(figure.citation, verify=True).figure_status, "available")
+        self.assertEqual(baseline["figure_status"], "available")
         relative_asset = retained.relative_to(moved)
         for damage in ("changed", "missing"):
             with self.subTest(damage=damage):
