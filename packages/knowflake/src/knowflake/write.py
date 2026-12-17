@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -644,7 +645,7 @@ def segment(text: str) -> tuple[list[dict], list[dict]]:
         else:
             texts = [lines[i][2] for i in block]
             table = any("|" in above and "|" in row and TABLE_DELIMITER_RE.match(row)
-                        for above, row in zip(texts, texts[1:], strict=False))
+                        for above, row in itertools.pairwise(texts))
             prose = not (FENCE_RE.match(first) or first.lstrip().startswith("|") or table
                          or first.startswith(("    ", "\t")))
             add(block[0], block[-1], prose)
