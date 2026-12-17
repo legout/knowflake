@@ -820,7 +820,9 @@ def locate(passages: list[dict], mapping: dict) -> list[str]:
 def archive_bytes(vault: Path, original: Path, digest: str) -> Path:
     """Publish the original once at _raw/sha256/<digest>/ (B7); reuse matching bytes, never overwrite others."""
     folder = vault / "_raw" / "sha256" / digest
-    if not folder.exists() and not folder.is_symlink():  # A verified copy in an older layout stays in place.
+    # A verified copy in an older layout stays in place, also after an interrupted copy left an empty folder (D5).
+    if not folder.is_symlink() and (not folder.exists()
+                                    or folder.is_dir() and not any(folder.glob("original*"))):
         for capture in (vault / "sources").rglob("*.md"):
             fields = {} if capture.name in RESERVED else _capture_fields(capture)
             found = (preserved_original(vault, capture, fields, digest)

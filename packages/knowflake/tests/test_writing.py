@@ -59,12 +59,12 @@ class WritingTest(unittest.TestCase):
                 for p in self.vault.rglob("*") if p.is_file()}
 
     def test_mapped_original_remains_available_after_inputs_are_removed(self):
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy):
-                self.vault = self.root / ("legacy" if legacy else "fresh") / "knowledge"
-                self.check_mapped_original(legacy)
+        for case in ("fresh", "legacy", "interrupted"):
+            with self.subTest(case=case):
+                self.vault = self.root / case / "knowledge"
+                self.check_mapped_original(legacy=case != "fresh", interrupted=case == "interrupted")
 
-    def check_mapped_original(self, legacy):
+    def check_mapped_original(self, legacy, interrupted):
         bundle = Bundle.init(self.vault)
         original = self.root / "manual.pdf"
         original_bytes = synthetic_manual()
@@ -92,6 +92,8 @@ class WritingTest(unittest.TestCase):
             assert isinstance(legacy_path, str)
             legacy_archive = self.vault / legacy_path
             self.assertEqual(legacy_archive.read_bytes(), original_bytes)
+        if interrupted:  # An earlier copy attempt failed after creating the digest directory (D5).
+            (self.vault / "_raw" / "sha256" / hashlib.sha256(original_bytes).hexdigest()).mkdir(parents=True)
         result = bundle.ingest(original, reading_copy=reading, metadata=mapping,  # type: ignore[call-arg]
                                title="Manual", source_id="manual")
         self.assertEqual(result.status, "created")
