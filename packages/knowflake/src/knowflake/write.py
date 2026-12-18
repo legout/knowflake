@@ -1207,7 +1207,12 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             kept = json.loads(capture.with_name("capture.json").read_bytes())
             intact = all(figure_status(capture.parent, p, verify=True) in ("available", "not_supplied")
                          for p in kept["passages"] if p.get("kind") == "figure")
-            if intact and {**kept, "capture_id": None} == expected:
+            kept = {**kept, "capture_id": None}
+            # A located capture from before D3/D4 omitted an absent coverage; text without metadata has no locations.
+            if ("coverage" not in kept and expected.get("coverage") == {}
+                    and any("locations" in p for p in kept["passages"])):
+                kept["coverage"] = {}
+            if intact and kept == expected:
                 return capture, stored
         return None
 

@@ -154,6 +154,25 @@ class WritingTest(unittest.TestCase):
                              capture_output=True, text=True, timeout=15)
         self.assertEqual(cli.returncode, 2)
         self.assertEqual(self.snapshot(), before)
+        # A mapped capture from main 688b2f9 stored no coverage when its mapping omitted it (D5, D10).
+        older = self.root / "older.txt"
+        older.write_text("Blue twelve", encoding="utf-8")
+        mapping = self.root / "older-mapping.json"
+        mapping.write_text(json.dumps({"schema_version": 1, "items": [
+            {"kind": "text", "byte_range": [0, 11], "locations": [{"printed_label": "1"}]}]}), encoding="utf-8")
+        made = bundle.ingest(older, metadata=mapping, title="Older", source_id="older")  # type: ignore[call-arg]
+        capture = self.vault / made.path
+        companion = json.loads(capture.with_name("capture.json").read_text(encoding="utf-8"))
+        companion.pop("coverage", None)
+        companion_bytes = (json.dumps(companion, indent=2, ensure_ascii=False) + "\n").encode()
+        capture.with_name("capture.json").write_bytes(companion_bytes)
+        capture.write_bytes(re.sub(rb"companion_sha256: \w+", b"companion_sha256: "
+                                   + hashlib.sha256(companion_bytes).hexdigest().encode(), capture.read_bytes()))
+        before = self.snapshot()
+        for kwargs in ({"source_id": "older"}, {}):
+            again = bundle.ingest(older, metadata=mapping, title="Older", **kwargs)  # type: ignore[call-arg]
+            self.assertEqual((again.status, again.source_id, again.capture_id), ("reused", "older", made.capture_id))
+            self.assertEqual(self.snapshot(), before)
 
     def test_candidate_visibility_and_safe_display(self):
         bundle = Bundle.init(self.vault)
