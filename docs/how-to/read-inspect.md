@@ -76,7 +76,9 @@ prints the same link. Put it in the page body: the relative destination opens
 the reading copy in an ordinary Markdown reader, and the quoted title binds the
 link to that passage. Reading the page, `impact`, `lint` and resolution follow
 the title, not the path, so promoting a later edition does not change what the
-page cites.
+page cites. The same holds for a titled link in `## Sources` (a `cites` edge) or
+in `## Relations` (its typed edge), for `pages preview`/`apply`, `doctor`, and
+the evidence `contradictions` reports, which lists the bare URI.
 
 - If the capture moved inside the bundle, the identity still resolves and
   `lint` reports a `stale citation path` hint.

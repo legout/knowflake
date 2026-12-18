@@ -278,11 +278,11 @@ def bundle_path(vault: Path, raw: str) -> Path:
 
 def markdown_targets(text: str, pattern: re.Pattern[str]):
     """Destinations outside code, including URLs so callers can reject local file URIs."""
-    for label, path, fragment, _ in _titled_targets(text, pattern):
+    for label, path, fragment, _ in titled_targets(text, pattern):
         yield label, path, fragment
 
 
-def _titled_targets(text: str, pattern: re.Pattern[str]):
+def titled_targets(text: str, pattern: re.Pattern[str]):
     for line in markdown_outside_code(text).splitlines():
         for match in pattern.finditer(line):
             target = match.group("destination").strip("<>")
@@ -297,7 +297,7 @@ def md_citation_links(text: str) -> list[tuple[str, str, str, str]]:
     """(label, file path, fragment, bound URI) like md_link_targets. Spec 0001 D8: a link title starting
     with knowflake:// binds the link to that identity; any other title is ordinary and gives ''."""
     return [(label, path, fragment, title if title.startswith("knowflake://") else "")
-            for label, path, fragment, title in _titled_targets(text, LINK_RE)
+            for label, path, fragment, title in titled_targets(text, LINK_RE)
             if not EXTERNAL_SCHEME_RE.match(path)]
 
 

@@ -319,3 +319,25 @@ Bundle(root).apply_pages(json.load(sys.stdin)['pages'], expect_preview=digest)
         self.assertGreaterEqual(sum(p.entry == 2 and p.field == "body" for p in result.blockers), 7)
         self.compare_cli("preview", result, 1)
         self.assertEqual(before, self.snapshot())
+
+        # A knowflake:// link title is validated like a single-page write: a path naming another
+        # capture or an unknown identity blocks the batch; the bound capture is a dependency (D8).
+        a = self.bundle.ingest(text="## Limit\n\n12", title="Limit", source_id="limit", edition="A")
+        b = self.bundle.ingest(text="## Limit\n\n15", title="Limit", source_id="limit", edition="B")
+        uri = self.bundle.search("12", passages=True, capture_id=a.capture_id).hits[0].citation
+        assert uri is not None
+        unknown = uri.rsplit("/", 1)[0] + "/p999999"
+        self.pages = [{"kind": "reference", "title": "Bound", "related": [b.path],
+                       "body": f'[A](../{b.path} "{uri}") [U](../{a.path} "{unknown}")\n\n'
+                               f'## Relations\n\n- depends_on: [B](../{b.path} "{unknown}")'}]
+        bound = self.bundle.preview_pages(self.pages)
+        self.assertIsNone(bound.digest)
+        self.assertEqual([(p.entry, p.field) for p in bound.blockers],
+                         [(1, "body"), (1, "body"), (1, "relations")], bound.blockers)
+        self.compare_cli("preview", bound, 1)
+        self.pages[0]["body"] = f'[A](../{a.path} "{uri}")'
+        valid = self.bundle.preview_pages(self.pages)
+        self.assertTrue(valid.digest, valid.blockers)
+        self.assertEqual(valid.requires, sorted([a.path, b.path]))
+        with self.assertRaises(ValueError):
+            self.bundle.page("reference", "Single", f'[A](../{b.path} "{uri}")', related=[b.path])

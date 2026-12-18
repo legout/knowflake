@@ -163,6 +163,9 @@ class ReadingTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Blue: 15 minutes", result.stdout + result.stderr)
         self.assertNotIn(page, bundle.impact(b.path))
+        # Diagnosis agrees: the unresolved identity is no anchored evidence, so only the page-level
+        # Related link remains (D7, D8).
+        self.assertIn(("page_only", page), [(h.kind, h.path) for h in bundle.doctor().hints])
 
     def test_foreign_bundle_uri_does_not_expose_or_substitute_evidence(self):
         bundle, _, _, _, page, destination, _ = self.citation_fixture()

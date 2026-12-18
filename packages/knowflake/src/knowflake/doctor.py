@@ -191,8 +191,8 @@ def doctor_findings(vault: Path) -> Diagnosis:
     linked = set()
     for page, body in pages:
         # A bound knowflake:// title is passage evidence for the capture it names (D8).
-        targets = [((bound_capture(vault, uri) or resolve_link(vault, page, target)) if uri
-                    else resolve_link(vault, page, target), fragment or uri)
+        # An unresolvable identity contributes nothing: no substituted file, no anchor (D7).
+        targets = [(bound_capture(vault, uri), uri) if uri else (resolve_link(vault, page, target), fragment)
                    for _, target, fragment, uri in md_citation_links(body)]
         links = [(p, anchor) for p, anchor in targets if p in sources]
         linked.update(sources[p] for p, _ in links)

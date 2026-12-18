@@ -167,7 +167,7 @@ def _document(root: Path, path: Path) -> Document:
         related = sorted(resolve_link(root, path, link).resolve().relative_to(root).as_posix()
                          for link in links)
         for _, edge, target, fragment in sorted(graph.page_edges(root, path, text)):
-            reference = target + ("#" + fragment if fragment else "")
+            reference = fragment if fragment.startswith("knowflake://") else target + ("#" + fragment if fragment else "")
             if edge == "cites" and not fragment.startswith("knowflake://"):
                 citations.append(reference)
             elif edge in graph.RELATION_TYPES:
