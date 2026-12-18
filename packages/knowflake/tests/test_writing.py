@@ -311,6 +311,15 @@ class WritingTest(unittest.TestCase):
         self.assertTrue(stopped, "the interruption must reach index replacement")
         self.assertEqual(bundle.resolve(old_hit.citation).text, "Earlier dependable evidence")
         self.assertEqual(bundle.read(old.path).title, "Earlier")
+        pending, = (self.vault / "sources" / "manual").rglob("capture.md")
+        match = re.search(r'^capture_id:\s*["\']?([0-9a-f-]+)', pending.read_text(), re.MULTILINE)
+        self.assertIsNotNone(match)
+        assert match is not None
+        pending_id = match.group(1)
+        with self.assertRaises((ValueError, OSError)):
+            cast(Any, bundle).promote(pending_id)
+        record = json.loads((pending.parent.parent / "source.json").read_text())
+        self.assertNotEqual(record.get("preferred_capture_id"), pending_id)
         retry = bundle.ingest(original, reading_copy=reading, title="Manual",  # type: ignore[call-arg]
                               source_id="manual")
         self.assertIn(retry.status, ("created", "reused"))
@@ -423,6 +432,43 @@ class WritingTest(unittest.TestCase):
         cli = json.loads(self.cli("evidence", hit.citation, "--json"))
         self.assertFalse(cli["locations"])
         self.assertEqual(cli["text"], evidence.text)
+
+    def test_explicit_incomplete_preference_retains_gap_after_complete_intake(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        original = self.root / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        reading = self.root / "manual.md"
+        reading.write_text("1. Blue: 12 minutes", encoding="utf-8")
+        mapping = self.root / "mapping.json"
+        def write_mapping(include_seven):
+            pages = [{"pdf_page": p, "status": "text" if p == 3 else "blank", "method": "native"}
+                     for p in range(1, 9) if include_seven or p != 7]
+            mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "full",
+                "coverage": {"page_count": 8, "pages": pages},
+                "items": [{"kind": "text", "byte_range": [0, 19],
+                           "locations": [{"pdf_page": 3}]}]}), encoding="utf-8")
+        write_mapping(False)
+        incomplete = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                   title="Manual", source_id="manual")
+        self.assertEqual(incomplete.status, "created")
+        self.assertTrue(incomplete.warnings)
+        record = self.vault / "sources" / "manual" / "source.json"
+        self.assertNotIn("preferred_capture_id", json.loads(record.read_text()))
+        self.cli("promote", incomplete.capture_id, "--json")
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], incomplete.capture_id)
+        write_mapping(True)
+        complete = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                 title="Manual", source_id="manual")
+        self.assertNotEqual(incomplete.capture_id, complete.capture_id)
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], incomplete.capture_id)
+        hit, = bundle.search("Blue", passages=True, source_id="manual").hits
+        self.assertEqual(hit.capture_id, incomplete.capture_id)
+        companion = json.loads((self.vault / incomplete.path).with_name("capture.json").read_text())
+        pages = {p["pdf_page"]: p["status"] for p in companion["coverage"]["pages"]}
+        self.assertTrue(7 not in pages or pages[7] == "unknown")
+        cli = json.loads(self.cli("search", "Blue", "--passages", "--source-id", "manual", "--json"))
+        self.assertEqual(cli["hits"][0]["citation"], hit.citation)
+        self.assertEqual(bundle.resolve(hit.citation).text, "1. Blue: 12 minutes")
 
     def test_retry_after_archive_and_capture_publication_interruptions(self):
         for stage in ("archive", "capture"):
