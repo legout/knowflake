@@ -11,19 +11,26 @@ from urllib.parse import unquote
 from . import graph, write
 from .common import (
     CITATION_RE,
+    CaptureInfo,
     KnowflakeError,
+    SourceInfo,
     StructuredCapture,
     anchored_sections,
     body_sections,
     bundle_id,
-    file_sha256,
+    capture_warnings,
+    check_preference,
     frontmatter_values,
     heading_anchor,
     is_bundle,
     is_personal,
     note_kind,
+    original_status,
     replaced_captures,
     resolve_link,
+    source_info,
+    source_preferences,
+    source_records,
     split_note,
     strip_capture_tail,
     strip_superseded_footer,
@@ -53,7 +60,7 @@ from .maintenance import (
 from .page_jobs import PageResult, apply_pages, resume_pages
 from .pages import PagePreview, page_paths, preview_pages
 from .repair import RepairReport, repair_bundle, write_mapping
-from .write import IngestResult, WriteResult, _ingest, evidence_set
+from .write import IngestResult, WriteResult, _ingest, _promote, evidence_set
 
 
 @dataclass
@@ -87,7 +94,8 @@ class PassageEvidence(Evidence):
     """`text` is the exact quotation; `sections` is context (outermost first), never part of it.
     `locations` holds only supplied pdf_page/printed_label pairs. `original_status` is
     not_archived, available, missing or damaged; `verified_now` says the bound material,
-    including a retained original, was hashed by this call."""
+    including a retained original, was hashed by this call. `preferred` is false for a historical
+    capture; `warnings` are the capture's retained scope and coverage limits."""
     citation: str = ""
     source_id: str = ""
     capture_id: str = ""
@@ -99,6 +107,8 @@ class PassageEvidence(Evidence):
     original_status: str = "not_archived"
     verified_now: bool = False
     figure_status: str = ""
+    preferred: bool = False
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -278,9 +288,38 @@ class Bundle:
 
     def search(self, query: str, *, limit: int = 5, show_all: bool = False,
                raw: bool = False, personal: bool = False, passages: bool = False,
-               source_id: str | None = None) -> SearchResult:
-        """`source_id` restricts passage hits to one source and requires `passages=True`."""
-        return search_bundle(self._root, query, limit, show_all, raw, personal, passages, source_id)
+               source_id: str | None = None, capture_id: str | None = None,
+               history: bool = False) -> SearchResult:
+        """`source_id` restricts passage hits to one source and requires `passages=True`. Passage
+        search covers each source's preferred capture only; `history=True` includes all captures and
+        `capture_id` targets one regardless of preference. Neither widens private scope or `show_all`."""
+        return search_bundle(self._root, query, limit, show_all, raw, personal, passages, source_id,
+                             capture_id, history)
+
+    def sources(self) -> list[SourceInfo]:
+        """Every visible source with its captures, edition labels, coverage, archive state and preference."""
+        return [self._inspect(record, source_info(self._root, record)) for record in source_records(self._root)]
+
+    def _inspect(self, record: Path, info: SourceInfo) -> SourceInfo:
+        # Inspection reports a broken preference (B17); rebuild and saved citations do not need it.
+        if info.preferred_capture_id is not None:
+            check_preference(self._root, record, info.source_id, info.preferred_capture_id)
+        return info
+
+    def source(self, source_id: str) -> SourceInfo:
+        record = self._root / "sources" / source_id / "source.json"
+        if record not in source_records(self._root):
+            raise KnowflakeError("unknown_source", "the source is not in this bundle")
+        info = source_info(self._root, record)
+        if info.source_id != source_id:
+            raise KnowflakeError("source_path_conflict", "the source directory belongs to another source")
+        return self._inspect(record, info)
+
+    def promote(self, capture_id: str) -> CaptureInfo:
+        """Make a finished capture the preferred one of its source. Saved citations keep their
+        capture; the returned capture keeps its scope and coverage `warnings`."""
+        with write_lock(self._root):
+            return _promote(self._root, capture_id)
 
     def eval(self, cases: list[dict]) -> Evaluation:
         """Evaluate ordinary page ranking with q/gold cases in input order."""
@@ -372,18 +411,6 @@ class Bundle:
             heading, body = unique_section(text, anchor, path, capture=capture)
         return Evidence(path, anchor, heading, body)
 
-    def _original_status(self, fields: dict[str, str], verify: bool) -> str:
-        kept = fields.get("preserved_original")
-        if not kept:
-            return "not_archived"
-        path = self._root / kept
-        if (Path(kept).is_absolute() or ".." in Path(kept).parts or path.is_symlink()
-                or not path.is_file()):
-            return "missing"
-        if verify and file_sha256(path) != fields.get("original_sha256"):
-            return "damaged"
-        return "available"
-
     def context(self, citation: str, *, scope: str = "section") -> PassageContext:
         """Context around a knowflake:// passage from the same capture, kept apart from the quotation."""
         if scope not in CONTEXT_SCOPES:
@@ -430,4 +457,6 @@ class Bundle:
                                stored.text(passage), citation, stored.source_id, capture_id, passage_id,
                                (start, end), names, stored.fields.get("capture_scope", ""),
                                tuple(passage.get("locations", ())),
-                               self._original_status(stored.fields, verify), verify, figure)
+                               original_status(self._root, stored.fields, verify), verify, figure,
+                               source_preferences(self._root).get(stored.source_id) == capture_id,
+                               tuple(capture_warnings(stored)))

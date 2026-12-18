@@ -21,6 +21,7 @@ from .common import (
     PAGE_FOLDERS,
     VALID_STATUS,
     VALID_TYPES,
+    CaptureInfo,
     KnowflakeError,
     bundle_path,
     is_bundle,
@@ -178,10 +179,57 @@ def cmd_ingest(vault: Path, args: argparse.Namespace) -> int:
 
 def cmd_search_json(vault: Path, args: argparse.Namespace) -> int:
     result = Bundle(vault).search(args.query, limit=args.limit, show_all=args.all, raw=args.fts,
-                                  personal=args.personal, passages=args.passages, source_id=args.source_id)
+                                  personal=args.personal, passages=args.passages, source_id=args.source_id,
+                                  capture_id=args.capture_id, history=args.history)
     emit({"status": "ok", "hits": [asdict(hit) for hit in result.hits],
           "fallback_unavailable": result.fallback_unavailable, "missing": list(result.missing),
-          "hidden": result.hidden})
+          "hidden": result.hidden, "warnings": list(result.warnings)})
+    return 0
+
+
+def print_capture(capture: CaptureInfo) -> None:
+    label = ", ".join(filter(None, (capture.edition and f"edition {capture.edition}", capture.scope,
+                                    f"original {capture.original_status}",
+                                    "preferred" if capture.preferred else "not preferred")))
+    print(f"  {capture.capture_id}  {capture.path}\n    {capture.title}  [{label}]  {capture.captured_at}")
+    for warning in capture.warnings:
+        print(f"    warning: {warning}")
+
+
+def cmd_sources(vault: Path, args: argparse.Namespace) -> int:
+    sources = Bundle(vault).sources()
+    if args.json:
+        emit({"status": "ok", "sources": [asdict(source) for source in sources]})
+        return 0
+    for source in sources:
+        current = source.preferred_capture_id or "none"
+        print(f"{source.source_id}\t{source.title}\t{len(source.captures)} capture(s)\tpreferred: {current}")
+    if not sources:
+        print("[knowflake] No sources yet.")
+    return 0
+
+
+def cmd_source(vault: Path, args: argparse.Namespace) -> int:
+    source = Bundle(vault).source(args.source_id)
+    if args.json:
+        emit({"status": "ok", **asdict(source)})
+        return 0
+    print(f"{source.source_id}  {source.title}  ({source.path})")
+    for address in source.addresses:
+        print(f"  address: {address.get('address')}{'' if address.get('current') else ' (former)'}")
+    print(f"  preferred capture: {source.preferred_capture_id or 'none; every capture is searchable'}")
+    for capture in source.captures:
+        print_capture(capture)
+    return 0
+
+
+def cmd_promote(vault: Path, args: argparse.Namespace) -> int:
+    capture = Bundle(vault).promote(args.capture_id)
+    if args.json:
+        emit({"status": "ok", **asdict(capture)})
+        return 0
+    print(f"[knowflake] promoted: source {capture.source_id} now prefers")
+    print_capture(capture)
     return 0
 
 
@@ -263,6 +311,9 @@ def main() -> int:
     sp.add_argument("--personal", action="store_true",
                     help="include personal/ notes; only when the owner asked for them")
     sp.add_argument("--source-id", help="with --passages: only passages of this source")
+    sp.add_argument("--capture-id", help="with --passages: only this capture, whether preferred or not")
+    sp.add_argument("--history", action="store_true",
+                    help="with --passages: include captures other than each source's preferred one")
     sp.add_argument("--json", action="store_true",
                     help="one JSON result or error on stdout; exit 0 even for an empty hit list")
     ap_ingest = sub.add_parser("ingest", help="store an original or supplied text under a source ID; "
@@ -290,6 +341,16 @@ def main() -> int:
                            help="declared extent (default: the mapping's capture_scope, full for a text "
                                 "original, else unknown)")
     ap_ingest.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
+    ap_sources = sub.add_parser("sources", help="list sources with their capture count and preference")
+    ap_sources.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
+    ap_source = sub.add_parser("source", help="inspect one source: captures, editions, coverage, archive "
+                                               "state, preference and retained warnings")
+    ap_source.add_argument("source_id")
+    ap_source.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
+    ap_promote = sub.add_parser("promote", help="make a finished capture the preferred one of its source; "
+                                                "saved citations are unchanged")
+    ap_promote.add_argument("capture_id")
+    ap_promote.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
     ap_eval = sub.add_parser("eval", help="read-only hit@k and MRR@10 for the current search ranking")
     ap_eval.add_argument("cases", help="JSONL with q and gold vault-relative Markdown paths")
     ap_add = sub.add_parser("add", help="create a dated OKF note with sources and links")
@@ -425,7 +486,10 @@ def main() -> int:
         "index": lambda: print_index(vault.resolve(), Bundle(vault).index()),
         "search": lambda: (cmd_search_json(vault, args) if args.json else
                            cmd_search(vault, args.query, args.limit, args.all, args.fts, args.personal,
-                                      args.passages, args.source_id)),
+                                      args.passages, args.source_id, args.capture_id, args.history)),
+        "sources": lambda: cmd_sources(vault, args),
+        "source": lambda: cmd_source(vault, args),
+        "promote": lambda: cmd_promote(vault, args),
         "ingest": lambda: cmd_ingest(vault, args),
         "eval": lambda: cmd_eval(vault, Path(args.cases).expanduser()),
         "add": lambda: cmd_add(vault, args),

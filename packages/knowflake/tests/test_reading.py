@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 from knowflake import Bundle, KnowflakeError
@@ -99,7 +100,7 @@ class ReadingTest(unittest.TestCase):
         same = bundle.search("Identical", passages=True, source_id="limits").hits
         self.assertEqual(len(same), 2)
         hits = [blue, green, *same]
-        citations = [hit.citation for hit in hits]
+        citations = [cast(str, hit.citation) for hit in hits]
         self.assertEqual(len(set(citations)), 4)
         expected = ["1. Blue: 12 minutes", "1. Green: 20 minutes",
                     "1. Identical item", "1. Identical item"]
@@ -139,6 +140,7 @@ class ReadingTest(unittest.TestCase):
                                     "--json", body=text))
         self.assertEqual((result["status"], result["source_id"]), ("created", "manual"))
         hit, = Bundle(self.vault).search("Blue", passages=True, source_id="manual").hits
+        assert hit.citation is not None
         self.assertEqual(Bundle(self.vault).resolve(hit.citation).text, "1. Blue: 12 minutes")
 
         def run(*args, vault=self.vault, body=None):
@@ -161,6 +163,132 @@ class ReadingTest(unittest.TestCase):
             self.assertEqual((failed.returncode, failed.stdout), (1, b""))
             self.assertTrue(failed.stderr.startswith(b"[knowflake]"))
         self.assertEqual(run("search", "--json").returncode, 2)
+
+    def test_edition_preference_history_and_source_navigation_survive_rebuild(self):
+        bundle = cast(Any, Bundle(self.vault))
+        # A supported legacy capture under the same source ID stays searchable beside the editions.
+        bundle.capture("Manual notes", "Red: legacy note", source="https://example.org/manual",
+                       source_id="manual")
+        original = self.root / "manual.txt"
+        original.write_text("1. Blue: 12 minutes", encoding="utf-8")
+        a = bundle.ingest(original, title="Manual", source_id="manual", edition="A")
+        blue, = bundle.search("Blue", passages=True, source_id="manual").hits
+        saved = blue.citation
+        record = self.vault / "sources" / "manual" / "source.json"
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], a.capture_id)
+        original.write_text("1. Blue: 15 minutes", encoding="utf-8")
+        b = bundle.ingest(original, title="Manual", source_id="manual", edition="B")
+        current, = bundle.search("Blue", passages=True, source_id="manual").hits
+        self.assertEqual(bundle.resolve(current.citation).text, "1. Blue: 12 minutes")
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], a.capture_id)
+        legacy, = bundle.search("Red", passages=True, source_id="manual").hits
+        self.assertIsNone(legacy.capture_id)
+        self.assertEqual(bundle.search("unrelated-token", passages=True).hits, [])
+
+        bundle.promote(b.capture_id)
+        original.write_text("1. Blue: 12 minutes", encoding="utf-8")
+        corrected = self.root / "corrected.md"
+        corrected.write_text("1. Blue: 12 corrected minutes", encoding="utf-8")
+        c = bundle.ingest(original, reading_copy=corrected, title="Manual", source_id="manual", edition="A")
+        self.assertEqual(len({a.capture_id, b.capture_id, c.capture_id}), 3)
+        current, = bundle.search("Blue", passages=True, source_id="manual").hits
+        self.assertEqual(bundle.resolve(current.citation).text, "1. Blue: 15 minutes")
+        self.assertEqual(bundle.resolve(saved).text, "1. Blue: 12 minutes")
+        historical = bundle.search("Blue", passages=True, source_id="manual", history=True).hits
+        self.assertEqual({h.capture_id for h in historical}, {a.capture_id, b.capture_id, c.capture_id})
+        specific, = bundle.search("Blue", passages=True, capture_id=c.capture_id).hits
+        self.assertEqual(bundle.resolve(specific.citation).text, "1. Blue: 12 corrected minutes")
+        self.assertIn("manual", json.dumps(json.loads(self.sb("sources", "--json"))))
+        inspection = json.dumps(json.loads(self.sb("source", "manual", "--json")))
+        self.assertIsNotNone(bundle.sources())
+        self.assertIsNotNone(bundle.source("manual"))
+        for capture in (a, b, c):
+            self.assertIn(capture.capture_id, inspection)
+
+        overview = self.vault / "sources" / "manual" / "index.md"
+        import re
+        from urllib.parse import unquote, urlsplit
+        def targets():
+            links = re.findall(r"\]\(([^\s)]+)(?:\s+[^)]*)?\)", overview.read_text())
+            return {(overview.parent / unquote(urlsplit(link).path)).resolve() for link in links}
+        self.assertTrue({(self.vault / a.path).resolve(), (self.vault / b.path).resolve()} <= targets())
+        before = {h.citation for h in historical}
+        overview.unlink()
+        (self.vault / "index.db").unlink()
+        bundle.index()
+        reopened = cast(Any, Bundle(self.vault))
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], b.capture_id)
+        self.assertEqual({h.citation for h in reopened.search("Blue", passages=True, source_id="manual", history=True).hits}, before)
+        self.assertEqual(reopened.resolve(saved).text, "1. Blue: 12 minutes")
+        self.assertTrue({(self.vault / a.path).resolve(), (self.vault / b.path).resolve()} <= targets())
+        current, = reopened.search("Blue", passages=True, source_id="manual").hits
+        self.assertEqual(reopened.resolve(current.citation).text, "1. Blue: 15 minutes")
+        cli = json.loads(self.sb("search", "Blue", "--passages", "--source-id", "manual", "--history", "--json"))
+        self.assertEqual({h["citation"] for h in cli["hits"]}, before)
+
+        # A preference whose capture is gone is an error, never a miss or a fallback to A or C.
+        import shutil
+        shutil.rmtree((self.vault / b.path).parent)
+        reopened.index()
+        for scope in ({"source_id": "manual"}, {}):
+            with self.assertRaises(KnowflakeError) as broken:
+                reopened.search("Blue", passages=True, **scope)
+            self.assertEqual(broken.exception.code, "broken_preference")
+        failed = subprocess.run(["knowflake", "--vault", str(self.vault), "search", "Blue", "--passages",
+                                 "--source-id", "manual", "--json"], capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(json.loads(failed.stdout)["code"], "broken_preference")
+        self.assertEqual(reopened.resolve(saved).text, "1. Blue: 12 minutes")
+        self.assertEqual(len(reopened.search("Blue", passages=True, source_id="manual", history=True).hits), 2)
+        # Public inspection reports the broken preference too, on Python and the CLI.
+        for inspect in (lambda: reopened.source("manual"), reopened.sources):
+            with self.assertRaises(KnowflakeError) as broken:
+                inspect()
+            self.assertEqual(broken.exception.code, "broken_preference")
+        for args in (("source", "manual"), ("sources",)):
+            failed = subprocess.run(["knowflake", "--vault", str(self.vault), *args, "--json"],
+                                    capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 1)
+            self.assertEqual(json.loads(failed.stdout)["code"], "broken_preference")
+
+    def test_source_inspection_and_promotion_on_python_and_cli(self):
+        bundle = cast(Any, Bundle(self.vault))
+        a = bundle.ingest(text="Blue twelve", title="Manual", source_id="manual", edition="A")
+        b = bundle.ingest(text="Blue fifteen", title="Manual", source_id="manual", edition="B")
+        self.assertIsNotNone(bundle.sources())
+        self.assertIsNotNone(bundle.source("manual"))
+        self.assertIn("manual", json.dumps(json.loads(self.sb("sources", "--json"))))
+        source = json.dumps(json.loads(self.sb("source", "manual", "--json")))
+        self.assertIn(a.capture_id, source)
+        self.assertIn(b.capture_id, source)
+        bundle.promote(a.capture_id)
+        record = self.vault / "sources" / "manual" / "source.json"
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], a.capture_id)
+        self.sb("promote", b.capture_id, "--json")
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], b.capture_id)
+
+    def test_history_and_capture_filters_keep_distinct_evidence(self):
+        bundle = cast(Any, Bundle(self.vault))
+        a = bundle.ingest(text="Blue twelve", title="Manual", source_id="manual", edition="A")
+        b = bundle.ingest(text="Blue fifteen", title="Manual", source_id="manual", edition="B")
+        bundle.ingest(text="Blue elsewhere", title="Elsewhere", source_id="other")
+        for capture, expected in ((a, "Blue twelve"), (b, "Blue fifteen")):
+            hit, = bundle.search("Blue", passages=True, capture_id=capture.capture_id).hits
+            self.assertEqual(bundle.resolve(hit.citation).text, expected)
+            result = json.loads(self.sb("search", "Blue", "--passages", "--capture-id", capture.capture_id, "--json"))
+            self.assertEqual([h["citation"] for h in result["hits"]], [hit.citation])
+        hits = bundle.search("Blue", passages=True, source_id="manual", history=True).hits
+        self.assertEqual({bundle.resolve(h.citation).text for h in hits}, {"Blue twelve", "Blue fifteen"})
+
+    def test_plain_and_json_search_misses_keep_their_exit_contract(self):
+        plain = subprocess.run(["knowflake", "--vault", str(self.vault), "search", "no-such-evidence-token"],
+                               capture_output=True, text=True)
+        structured = subprocess.run(["knowflake", "--vault", str(self.vault), "search", "no-such-evidence-token", "--json"],
+                                    capture_output=True, text=True)
+        self.assertEqual(plain.returncode, 1)
+        self.assertEqual(structured.returncode, 0)
+        self.assertEqual(json.loads(structured.stdout)["hits"], [])
+        self.assertEqual(Bundle(self.vault).search("no-such-evidence-token").hits, [])
 
     def test_long_unstructured_text_uses_code_points_and_utf8_ranges(self):
         text = "é" * 4000 + "Z"
@@ -309,6 +437,11 @@ class ReadingTest(unittest.TestCase):
                              if line.startswith(str(self.vault))]
                     self.assertEqual([str(self.vault / h.path) for h in hits], paths)
                     self.assertEqual(len(hits), 3 if personal else 2)
+            before = {h.path for h in bundle.search("Orchard", show_all=True).hits}
+            bundle.index()
+            self.assertEqual({h.path for h in bundle.search("Orchard", show_all=True).hits}, before)
+            history = cast(Any, bundle).search("Orchard", passages=True, history=True).hits
+            self.assertNotIn("personal/note.md", {h.path for h in history})
 
     def test_errors_are_silent_and_reads_do_not_write(self):
         def snapshot():

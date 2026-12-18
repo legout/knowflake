@@ -154,6 +154,25 @@ class WritingTest(unittest.TestCase):
                              capture_output=True, text=True, timeout=15)
         self.assertEqual(cli.returncode, 2)
         self.assertEqual(self.snapshot(), before)
+        # A mapped capture from main 688b2f9 stored no coverage when its mapping omitted it (D5, D10).
+        older = self.root / "older.txt"
+        older.write_text("Blue twelve", encoding="utf-8")
+        mapping = self.root / "older-mapping.json"
+        mapping.write_text(json.dumps({"schema_version": 1, "items": [
+            {"kind": "text", "byte_range": [0, 11], "locations": [{"printed_label": "1"}]}]}), encoding="utf-8")
+        made = bundle.ingest(older, metadata=mapping, title="Older", source_id="older")  # type: ignore[call-arg]
+        capture = self.vault / made.path
+        companion = json.loads(capture.with_name("capture.json").read_text(encoding="utf-8"))
+        companion.pop("coverage", None)
+        companion_bytes = (json.dumps(companion, indent=2, ensure_ascii=False) + "\n").encode()
+        capture.with_name("capture.json").write_bytes(companion_bytes)
+        capture.write_bytes(re.sub(rb"companion_sha256: \w+", b"companion_sha256: "
+                                   + hashlib.sha256(companion_bytes).hexdigest().encode(), capture.read_bytes()))
+        before = self.snapshot()
+        for kwargs in ({"source_id": "older"}, {}):
+            again = bundle.ingest(older, metadata=mapping, title="Older", **kwargs)  # type: ignore[call-arg]
+            self.assertEqual((again.status, again.source_id, again.capture_id), ("reused", "older", made.capture_id))
+            self.assertEqual(self.snapshot(), before)
 
     def test_candidate_visibility_and_safe_display(self):
         bundle = Bundle.init(self.vault)
@@ -311,6 +330,15 @@ class WritingTest(unittest.TestCase):
         self.assertTrue(stopped, "the interruption must reach index replacement")
         self.assertEqual(bundle.resolve(old_hit.citation).text, "Earlier dependable evidence")
         self.assertEqual(bundle.read(old.path).title, "Earlier")
+        pending, = (self.vault / "sources" / "manual").rglob("capture.md")
+        match = re.search(r'^capture_id:\s*["\']?([0-9a-f-]+)', pending.read_text(), re.MULTILINE)
+        self.assertIsNotNone(match)
+        assert match is not None
+        pending_id = match.group(1)
+        with self.assertRaises((ValueError, OSError)):
+            cast(Any, bundle).promote(pending_id)
+        record = json.loads((pending.parent.parent / "source.json").read_text())
+        self.assertNotEqual(record.get("preferred_capture_id"), pending_id)
         retry = bundle.ingest(original, reading_copy=reading, title="Manual",  # type: ignore[call-arg]
                               source_id="manual")
         self.assertIn(retry.status, ("created", "reused"))
@@ -322,6 +350,39 @@ class WritingTest(unittest.TestCase):
         self.assertEqual((self.vault / archive).read_bytes(), original.read_bytes())
         digest = hashlib.sha256(original.read_bytes()).hexdigest()
         self.assertEqual(len(list((self.vault / "_raw" / "sha256" / digest).glob("original.*"))), 1)
+
+        # Finalization (source record, then overview) is part of intake: a stop there keeps the guard.
+        notes = self.root / "notes.md"
+        notes.write_text("Final dependable notes", encoding="utf-8")
+        for sid, stage in (("record-stop", "source.json"), ("overview-stop", "index.md")):
+            folder = self.vault / "sources" / sid
+
+            def fail_finalization(src, dst, folder=folder, stage=stage):
+                # The record is created without os.replace; the overview only after the preference.
+                record = folder / "source.json"
+                if Path(dst) == folder / stage and (stage == "source.json" or record.exists()
+                                                    and "preferred_capture_id" in json.loads(record.read_text())):
+                    raise OSError("simulated full disk during finalization")
+                return real_replace(src, dst)
+
+            with patch("os.replace", side_effect=fail_finalization):
+                stopped_at = bundle.ingest(notes, title="Notes", source_id=sid)  # type: ignore[call-arg]
+            self.assertEqual(stopped_at.status, "incomplete")
+            pending_id = stopped_at.capture_id
+            with self.assertRaises(ValueError):
+                cast(Any, bundle).promote(pending_id)
+            if stage == "index.md":  # A preference to an unfinished capture is not current.
+                with self.assertRaises(ValueError):
+                    bundle.search("dependable", passages=True, source_id=sid)
+            retry = bundle.ingest(notes, title="Notes", source_id=sid)  # type: ignore[call-arg]
+            self.assertEqual((retry.status, retry.capture_id, retry.preferred), ("reused", pending_id, True))
+            overview = (folder / "index.md").read_text()
+            self.assertIn(f"Preferred capture: `{pending_id}`", overview)
+            self.assertNotIn("not found", overview)
+            hit, = bundle.search("dependable", passages=True, source_id=sid).hits
+            assert hit.citation is not None
+            self.assertEqual(bundle.resolve(hit.citation).text, "Final dependable notes")
+            cast(Any, bundle).promote(pending_id)
 
     def test_original_availability_and_explicit_verification(self):
         bundle = cast(Any, Bundle.init(self.vault))
@@ -423,6 +484,90 @@ class WritingTest(unittest.TestCase):
         cli = json.loads(self.cli("evidence", hit.citation, "--json"))
         self.assertFalse(cli["locations"])
         self.assertEqual(cli["text"], evidence.text)
+
+    def test_explicit_incomplete_preference_retains_gap_after_complete_intake(self):
+        bundle = cast(Any, Bundle.init(self.vault))
+        original = self.root / "manual.pdf"
+        original.write_bytes(synthetic_manual())
+        reading = self.root / "manual.md"
+        reading.write_text("1. Blue: 12 minutes", encoding="utf-8")
+        mapping = self.root / "mapping.json"
+        def write_mapping(include_seven):
+            pages = [{"pdf_page": p, "status": "text" if p == 3 else "blank", "method": "native"}
+                     for p in range(1, 9) if include_seven or p != 7]
+            mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "full",
+                "coverage": {"page_count": 8, "pages": pages},
+                "items": [{"kind": "text", "byte_range": [0, 19],
+                           "locations": [{"pdf_page": 3}]}]}), encoding="utf-8")
+        write_mapping(False)
+        incomplete = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                   title="Manual", source_id="manual")
+        self.assertEqual(incomplete.status, "created")
+        self.assertTrue(incomplete.warnings)
+        record = self.vault / "sources" / "manual" / "source.json"
+        self.assertNotIn("preferred_capture_id", json.loads(record.read_text()))
+        self.cli("promote", incomplete.capture_id, "--json")
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], incomplete.capture_id)
+
+        def assert_visible_coverage_warning():
+            inspection = self.cli("source", "manual")
+            self.assertRegex(inspection.lower(),
+                r"(?:\b(?:coverage|pages?)\b[^\n]*\b(?:incomplete|gaps?|missing|unaccounted|partial|failed|unknown|not captured)\b"
+                r"|\b(?:incomplete|gaps?|missing|unaccounted|partial|failed|unknown|not captured)\b[^\n]*\b(?:coverage|pages?)\b)")
+
+        assert_visible_coverage_warning()
+        write_mapping(True)
+        complete = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                 title="Manual", source_id="manual")
+        self.assertNotEqual(incomplete.capture_id, complete.capture_id)
+        self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], incomplete.capture_id)
+        assert_visible_coverage_warning()
+        hit, = bundle.search("Blue", passages=True, source_id="manual").hits
+        self.assertEqual(hit.capture_id, incomplete.capture_id)
+        companion = json.loads((self.vault / incomplete.path).with_name("capture.json").read_text())
+        pages = {p["pdf_page"]: p["status"] for p in companion["coverage"]["pages"]}
+        self.assertTrue(7 not in pages or pages[7] == "unknown")
+        cli = json.loads(self.cli("search", "Blue", "--passages", "--source-id", "manual", "--json"))
+        self.assertEqual(cli["hits"][0]["citation"], hit.citation)
+        self.assertEqual(bundle.resolve(hit.citation).text, "1. Blue: 12 minutes")
+
+        # Confirmed blank pages without contradictory text are accounted for: preferred at once.
+        consistent = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                   title="Manual", source_id="consistent")
+        self.assertTrue(consistent.preferred)
+        # Text mapped to a page reported blank is an inconsistent mapping: kept, never automatic.
+        data = json.loads(mapping.read_text())
+        data["items"][0]["locations"] = [{"pdf_page": 1}]
+        mapping.write_text(json.dumps(data), encoding="utf-8")
+        contradicted = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                     title="Manual", source_id="contradicted")
+        self.assertFalse(contradicted.preferred)
+        mismatch = [w for w in contradicted.warnings if "blank" in w]
+        self.assertTrue(mismatch)
+        self.assertNotIn("preferred_capture_id",
+                         json.loads((self.vault / "sources" / "contradicted" / "source.json").read_text()))
+        bundle.promote(contradicted.capture_id)
+        inspected, = bundle.source("contradicted").captures
+        self.assertTrue(set(mismatch) <= set(inspected.warnings))
+        hit, = bundle.search("Blue", passages=True, source_id="contradicted").hits
+        self.assertTrue(set(mismatch) <= set(hit.warnings))
+        self.assertIn(mismatch[0], self.cli("source", "contradicted"))
+
+        # A supplied mapping that locates nothing keeps its warning: kept, never automatic.
+        plain = self.root / "plain.txt"
+        plain.write_text("Blue twelve", encoding="utf-8")
+        mapping.write_text(json.dumps({"schema_version": 1, "items": []}), encoding="utf-8")
+        unlocated = bundle.ingest(plain, metadata=mapping, title="Plain", source_id="unlocated")
+        self.assertFalse(unlocated.preferred)
+        located = [w for w in unlocated.warnings if "location" in w]
+        self.assertTrue(located)
+        bundle.promote(unlocated.capture_id)
+        inspected, = bundle.source("unlocated").captures
+        self.assertTrue(set(located) <= set(inspected.warnings))
+        hit, = bundle.search("Blue", passages=True, source_id="unlocated").hits
+        self.assertTrue(set(located) <= set(hit.warnings))
+        # The same text original without a mapping is accounted for: preferred at once.
+        self.assertTrue(bundle.ingest(plain, title="Plain", source_id="unmapped").preferred)
 
     def test_retry_after_archive_and_capture_publication_interruptions(self):
         for stage in ("archive", "capture"):

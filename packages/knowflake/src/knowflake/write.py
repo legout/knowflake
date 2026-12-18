@@ -21,13 +21,17 @@ from .common import (
     ACTOR,
     ATX_HEADING_RE,
     FRONTMATTER_FIELD,
+    INTAKE_MARKER,
     LANGUAGE_RE,
     PAGE_FOLDERS,
     RESERVED,
     SHA256_RE,
     SOURCE_ID_RE,
+    TEXT_ORIGINALS,
+    UUID_RE,
     VALID_STATUS,
     WIKILINK_RE,
+    CaptureInfo,
     KnowflakeError,
     StructuredCapture,
     _capture_fields,
@@ -35,6 +39,8 @@ from .common import (
     assign_bundle_id,
     atomic_write_bytes,
     atomic_write_text,
+    capture_warnings,
+    coverage_gaps,
     create_bundle,
     dated_path,
     db_path,
@@ -43,6 +49,7 @@ from .common import (
     format_markdown_body,
     is_bundle,
     markdown_link,
+    mapping_warnings,
     markdown_outside_code,
     md_links,
     note_files,
@@ -58,15 +65,18 @@ from .common import (
     resolve_link,
     safe_dir,
     slugify,
+    source_info,
     source_link,
+    source_records,
     strip_flow_comment,
     structured_capture,
     vault_lock,
+    visible_source,
     write_lock,
     write_log,
     write_new_record,
 )
-from .index import IndexReport, cmd_index, rebuild_index
+from .index import IndexReport, cmd_index, rebuild_index, refresh_source_overview
 from .maintenance import (
     citation_problems,
     citation_set,
@@ -710,22 +720,9 @@ class IngestResult:
 
 
 INGEST_SCOPES = ("full", "excerpt", "unknown")
-TEXT_ORIGINALS = (".md", ".markdown", ".txt")  # Usable as their own reading copy.
 PAGE_STATUSES = ("text", "partial", "visual_only", "blank", "failed", "unknown")
 PAGE_METHODS = ("native", "ocr", "manual", "vision", "mixed", "unknown")
-ACCOUNTED = ("text", "visual_only", "blank")  # Spec 0001 D4: partial, failed and unknown are gaps.
 RETRY_HINT = "intake did not finish; repeat it with the same source ID to complete it"
-
-
-def _page_list(pages: Sequence[int]) -> str:
-    """1, 2, 4, 5, 6 -> '1-2, 4-6'."""
-    runs: list[list[int]] = []
-    for page in pages:
-        if runs and page == runs[-1][1] + 1:
-            runs[-1][1] = page
-        else:
-            runs.append([page, page])
-    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
 EMBED_OPEN = re.compile(r"!\[[^\]\n]*\]\(\s*")
@@ -977,25 +974,7 @@ def locate(passages: list[dict], mapping: dict) -> list[str]:
                     found.append(dict(location))
         if found:
             passage["locations"] = found
-    warnings = []
-    unlocated = sum("locations" not in p for p in passages)
-    if unlocated:
-        warnings.append(f"{unlocated} of {len(passages)} passage(s) have no supplied original location")
-    coverage = mapping.get("coverage", {})
-    status = {p["pdf_page"]: p["status"] for p in coverage.get("pages", [])}
-    count = coverage.get("page_count")
-    if count is not None:
-        gaps = [p for p in range(1, count + 1) if status.get(p) not in ACCOUNTED]
-        if gaps:
-            warnings.append(f"page(s) {_page_list(gaps)} of {count} not accounted for "
-                            "(missing, partial, failed or unknown)")
-    elif status:
-        warnings.append("page count unknown; coverage cannot be confirmed complete")
-    empty = sorted({loc["pdf_page"] for item in items for loc in item["locations"]
-                    if status.get(loc.get("pdf_page")) in ("blank", "failed")})
-    if empty:
-        warnings.append(f"text mapped to page(s) {_page_list(empty)} reported blank or failed")
-    return warnings
+    return coverage_gaps(mapping.get("coverage")) + mapping_warnings(passages, mapping.get("coverage"))
 
 
 def archive_bytes(vault: Path, original: Path, digest: str) -> Path:
@@ -1034,21 +1013,6 @@ def archive_bytes(vault: Path, original: Path, digest: str) -> Path:
     return target
 
 
-def visible_source(vault: Path, path: Path) -> bool:
-    """D10: the ordinary reading boundary (`Bundle._path`): the resolved path stays in `sources/`,
-    outside dot-directories, so hidden history and aliases into personal material are never read."""
-    try:
-        parts = path.resolve().relative_to(vault.resolve()).parts
-    except ValueError:
-        return False
-    return parts[:1] == ("sources",) and not any(part.startswith(".") for part in parts)
-
-
-def source_records(vault: Path) -> list[Path]:
-    return [r for r in sorted((vault / "sources").glob("*/source.json"))
-            if not r.parent.is_symlink() and visible_source(vault, r)]
-
-
 def record_addresses(data: dict) -> list[dict]:
     """B17 address objects; other entries are not addresses."""
     return [a for a in data.get("addresses") or [] if isinstance(a, dict) and isinstance(a.get("address"), str)]
@@ -1077,6 +1041,51 @@ def source_candidates(vault: Path, address: str, body_hash: str, digest: str) ->
                      or address and address in (f.get("source_address"), f.get("source_uri")))):
             found[sid] = parse_note(capture, vault)["title"]
     return dict(sorted(found.items()))
+
+
+def write_record(record: Path, data: dict) -> None:
+    atomic_write_bytes(record, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+
+
+def finish_intake(vault: Path, record: Path, folder: Path, stored: StructuredCapture) -> bool:
+    """Mark a searchable capture's intake finished. Without a preference, the first capture that is
+    full and accounted for becomes preferred (D4); an existing preference is never displaced.
+    Returns whether the capture is preferred. The intake marker goes last, so a stop while writing
+    the record or overview leaves the capture unfinished: not promotable, not current (D4, D5)."""
+    data = read_record(record.read_bytes(), "source")
+    if "preferred_capture_id" not in data and not capture_warnings(stored):
+        data["preferred_capture_id"] = stored.capture_id
+        write_record(record, data)
+    refresh_source_overview(vault, record.parent)
+    (folder / INTAKE_MARKER).unlink(missing_ok=True)
+    return data.get("preferred_capture_id") == stored.capture_id
+
+
+def _promote(vault: Path, capture_id: str) -> CaptureInfo:
+    """Persist an explicit preference for one finished capture of its own source (D4, B17)."""
+    if not isinstance(capture_id, str) or not UUID_RE.fullmatch(capture_id):
+        raise KnowflakeError("invalid_capture_id", "expected a capture UUID")
+    found = [c for c in (vault / "sources").glob(f"*/{capture_id}/capture.md")
+             if not c.parent.is_symlink() and visible_source(vault, c)]
+    if len(found) != 1:
+        raise KnowflakeError("unknown_capture", "the capture is not in this bundle")
+    capture = found[0]
+    if (capture.parent / INTAKE_MARKER).exists():
+        raise KnowflakeError("incomplete_capture",
+                             "intake of this capture did not finish; repeat the intake before promoting it")
+    stored = structured_capture(capture, capture.read_bytes())
+    record = capture.parent.parent / "source.json"
+    if stored is None or record not in source_records(vault):
+        raise KnowflakeError("unknown_capture", "only a structured capture of a source can be promoted")
+    data = read_record(record.read_bytes(), "source")
+    if stored.source_id != data.get("source_id") or stored.capture_id != capture_id:
+        raise KnowflakeError("source_path_conflict", "the capture belongs to another source")
+    if data.get("preferred_capture_id") != capture_id:
+        data["preferred_capture_id"] = capture_id
+        write_record(record, data)
+        write_log(vault, "Preference", f"source `{stored.source_id}` prefers capture `{capture_id}`")
+    rebuild_index(vault)
+    return next(c for c in source_info(vault, record).captures if c.capture_id == capture_id)
 
 
 def new_source_id(vault: Path, title: str) -> str:
@@ -1160,7 +1169,8 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
         warnings = locate(passages, mapping) + warnings
     elif reading_copy is not None:
         warnings = ["no page mapping supplied; original locations are unknown", *warnings]
-    coverage = mapping.get("coverage")
+    # A supplied mapping always stores coverage, so its location warnings are retained (D3, D4).
+    coverage = mapping.get("coverage", {}) if mapping else None
     extraction = mapping.get("extraction")
 
     def companion_for(capture_id: str) -> dict:
@@ -1197,7 +1207,12 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             kept = json.loads(capture.with_name("capture.json").read_bytes())
             intact = all(figure_status(capture.parent, p, verify=True) in ("available", "not_supplied")
                          for p in kept["passages"] if p.get("kind") == "figure")
-            if intact and {**kept, "capture_id": None} == expected:
+            kept = {**kept, "capture_id": None}
+            # A located capture from before D3/D4 omitted an absent coverage; text without metadata has no locations.
+            if ("coverage" not in kept and expected.get("coverage") == {}
+                    and any("locations" in p for p in kept["passages"])):
+                kept["coverage"] = {}
+            if intact and kept == expected:
                 return capture, stored
         return None
 
@@ -1208,7 +1223,7 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             return
         existing["addresses"] = [*({**a, "current": False} for a in known if a["address"] != address),
                                  {"address": address, "current": True}]
-        atomic_write_bytes(record, (json.dumps(existing, indent=2, ensure_ascii=False) + "\n").encode())
+        write_record(record, existing)
 
     with write_lock(vault):
         try:
@@ -1251,7 +1266,8 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                     if archive and original is not None:  # Restores a lost copy; never a second one.
                         archive_bytes(vault, original, str(digest))
                     rebuild_index(vault)  # An interrupted attempt may have left search incomplete.
-                    return IngestResult("reused", source_id, stored.capture_id, rel,
+                    preferred = finish_intake(vault, record, capture.parent, stored)
+                    return IngestResult("reused", source_id, stored.capture_id, rel, preferred,
                                         coverage=reported, warnings=warnings)
             assign_bundle_id(vault)  # A legacy bundle gets its ID on this first intake.
             # Archive first: an interruption then leaves at most a reusable original, no capture folder.
@@ -1260,6 +1276,7 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             capture_id = str(uuid.uuid4())
             folder = source_dir / capture_id
             safe_dir(vault, folder)
+            (folder / INTAKE_MARKER).touch(exist_ok=False)  # Removed only when intake finishes (D4, D5).
             # Own the source before any fallible asset copy, so a retry recognizes an interrupted attempt (D5).
             if not record.exists():
                 write_new_record(record, {"schema_version": 1, "source_id": source_id, "title": title,
@@ -1302,7 +1319,12 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             published = (capture_id, rel)
             write_log(vault, "Source capture", f"`{rel}` for source `{source_id}`")
             rebuild_index(vault)
-            return IngestResult("created", source_id, capture_id, rel, coverage=reported, warnings=warnings)
+            stored = structured_capture(capture, capture.read_bytes())
+            if stored is None:
+                raise KnowflakeError("damaged_capture", "the published capture cannot be read back")
+            preferred = finish_intake(vault, record, folder, stored)
+            return IngestResult("created", source_id, capture_id, rel, preferred,
+                                coverage=reported, warnings=warnings)
         except OSError:
             return IngestResult("incomplete", source_id or "", *published, coverage=reported, warnings=[RETRY_HINT])
 
