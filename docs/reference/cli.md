@@ -17,7 +17,7 @@ and constraints.
 | `eval` | Evaluate search ranking against a JSONL file of `q` and `gold` paths. |
 | `add`, `idea` | Create a dated note or draft idea. |
 | `capture` | Record a repeat-safe source snapshot. |
-| `ingest FILE\|- --title T --source-id ID` | Store an original file, or supplied text from stdin, as a structured capture, searchable at once. A PDF or other binary needs `--reading-copy TEXT`; `--metadata MAP` adds coverage and page locations; `--asset PATH` (repeatable) authorizes one local image relative to the reading copy; `--edition E` records the version; `--no-archive-original` keeps the digest, not the bytes. `--scope` defaults to the mapping, `full` for a text original, else `unknown`. `--json` emits the result. |
+| `ingest FILE\|- --title T [--source-id ID \| --new-source] [--address A]` | Store an original file, or supplied text from stdin, as a structured capture, searchable at once. Without `--source-id`, a single exact repeat is reused; matching sources (same original or text hash, or a known address) are listed as candidates with exit 3 and nothing written; no match creates a new source. Repeat with a candidate's `--source-id` or with `--new-source` (a generated ID on every call; not combinable with `--source-id`). `--address` records the source address; an existing `--source-id` with a new address confirms a move: the source record marks it current and keeps earlier addresses as former (`current: false`), older captures keep their address, and unchanged content is reused rather than captured again. A PDF or other binary needs `--reading-copy TEXT`; `--metadata MAP` adds coverage and page locations; `--asset PATH` (repeatable) authorizes one local image relative to the reading copy; `--edition E` records the version; `--no-archive-original` keeps the digest, not the bytes. `--scope` defaults to the mapping, `full` for a text original, else `unknown`. `--json` emits the result. |
 | `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original and any figure image now (`figure_status`). |
 | `context CITATION --scope section\|parent\|neighbors` | Print the passage's `citation`, unchanged `text`, `scope` and separate same-capture `context` as JSON. |
 | `page` | Create or revise one canonical page. |
@@ -37,7 +37,9 @@ stdout: a result, or `{"status": "error", "code": ..., "message": ...}` with
 exit 1. An empty hit list is a success (exit 0). An ingest with coverage
 `warnings` (for example an unmapped passage or a missing page) is a success;
 an interrupted write reports `incomplete` with exit 1 and is finished by
-repeating the same command.
+repeating the same command. An ingest that needs a source choice reports
+`needs_selection` with `candidates` (`source_id` and `title` only) and exit 3,
+without prompting or writing; not resubmitting cancels it.
 
 `lint --share` examines staged files, not Git history, secrets in prose or
 distribution rights. It is not permission to share. For safeguards on
