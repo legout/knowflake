@@ -456,11 +456,20 @@ class WritingTest(unittest.TestCase):
         self.assertNotIn("preferred_capture_id", json.loads(record.read_text()))
         self.cli("promote", incomplete.capture_id, "--json")
         self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], incomplete.capture_id)
+
+        def assert_visible_coverage_warning():
+            inspection = self.cli("source", "manual")
+            self.assertRegex(inspection.lower(),
+                r"(?:\b(?:coverage|pages?)\b[^\n]*\b(?:incomplete|gaps?|missing|unaccounted|partial|failed|unknown|not captured)\b"
+                r"|\b(?:incomplete|gaps?|missing|unaccounted|partial|failed|unknown|not captured)\b[^\n]*\b(?:coverage|pages?)\b)")
+
+        assert_visible_coverage_warning()
         write_mapping(True)
         complete = bundle.ingest(original, reading_copy=reading, metadata=mapping,
                                  title="Manual", source_id="manual")
         self.assertNotEqual(incomplete.capture_id, complete.capture_id)
         self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], incomplete.capture_id)
+        assert_visible_coverage_warning()
         hit, = bundle.search("Blue", passages=True, source_id="manual").hits
         self.assertEqual(hit.capture_id, incomplete.capture_id)
         companion = json.loads((self.vault / incomplete.path).with_name("capture.json").read_text())
