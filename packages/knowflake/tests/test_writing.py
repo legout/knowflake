@@ -553,6 +553,26 @@ class WritingTest(unittest.TestCase):
         self.assertTrue(set(mismatch) <= set(hit.warnings))
         self.assertIn(mismatch[0], self.cli("source", "contradicted"))
 
+        # The same contradiction through a supplied CSV row location (D3, D4, D9).
+        (self.root / "limits.csv").write_text("code,limit\n0012,12\n", encoding="utf-8")
+        data["items"] = [{"kind": "text", "byte_range": [0, 19], "locations": [{"pdf_page": 3}]},
+                         {"kind": "table", "path": "limits.csv", "locations": [{"pdf_page": 3}],
+                          "rows": [{"row": 1, "locations": [{"pdf_page": 1}]}]}]
+        mapping.write_text(json.dumps(data), encoding="utf-8")
+        row_contradicted = bundle.ingest(original, reading_copy=reading, metadata=mapping, assets=["limits.csv"],
+                                         title="Manual", source_id="row-contradicted")
+        self.assertFalse(row_contradicted.preferred)
+        mismatch = [w for w in row_contradicted.warnings if "blank" in w]
+        self.assertTrue(mismatch)
+        self.assertNotIn("preferred_capture_id",
+                         json.loads((self.vault / "sources" / "row-contradicted" / "source.json").read_text()))
+        bundle.promote(row_contradicted.capture_id)
+        inspected, = bundle.source("row-contradicted").captures
+        self.assertTrue(set(mismatch) <= set(inspected.warnings))
+        hit, = bundle.search("0012", passages=True, source_id="row-contradicted").hits
+        self.assertTrue(set(mismatch) <= set(hit.warnings))
+        self.assertTrue(set(mismatch) <= set(bundle.resolve(hit.citation).warnings))
+
         # A supplied mapping that locates nothing keeps its warning: kept, never automatic.
         plain = self.root / "plain.txt"
         plain.write_text("Blue twelve", encoding="utf-8")

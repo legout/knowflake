@@ -41,6 +41,127 @@ class ReadingTest(unittest.TestCase):
                     for p in (self.vault / "sources").rglob("*.md")
                     if p.name != "index.md" and body in p.read_text(encoding="utf-8"))
 
+    def test_inline_table_rows_are_distinct_evidence(self):
+        bundle = cast(Any, Bundle(self.vault))
+        text = ("## Blue limits\n\n| Code | Limit |\n| --- | --- |\n| 0012 | 12 |\n\n"
+                "## Green limits\n\n| Code | Limit |\n| --- | --- |\n| 0012 | 20 |")
+        capture = bundle.ingest(text=text, title="Inline limits", source_id="inline")
+        hits = bundle.search("0012", passages=True, source_id="inline").hits
+        self.assertEqual(len(hits), 2)
+        evidence = [bundle.resolve(hit.citation) for hit in hits]
+        self.assertEqual({e.text for e in evidence}, {"| 0012 | 12 |", "| 0012 | 20 |"})
+        self.assertEqual({e.capture_id for e in evidence}, {capture.capture_id})
+        self.assertEqual(len({e.citation for e in evidence}), 2)
+        self.assertEqual(len({e.table_passage_id for e in evidence}), 2)
+        self.assertEqual({e.row for e in evidence}, {1})
+        self.assertEqual({e.sections[-1] for e in evidence}, {"Blue limits", "Green limits"})
+        bundle.index()
+        cli = json.loads(self.sb("search", "0012", "--passages", "--source-id", "inline", "--json"))
+        self.assertEqual({h["citation"] for h in cli["hits"]}, {e.citation for e in evidence})
+        self.assertEqual(len(cli["hits"]), 2)
+        for item in evidence:
+            resolved = json.loads(self.sb("evidence", item.citation, "--json"))
+            self.assertEqual((resolved["text"], resolved["row"], resolved["table_passage_id"],
+                              resolved["capture_id"]),
+                             (item.text, 1, item.table_passage_id, capture.capture_id))
+
+    def test_supplied_csv_rows_and_integrity(self):
+        inputs = self.root / "csv-input"
+        inputs.mkdir()
+        original = inputs / "manual.txt"
+        original.write_text("Synthetic original", encoding="utf-8")
+        reading = inputs / "manual.md"
+        reading.write_text("# CSV limits\n\nSee the supplied table.", encoding="utf-8")
+        csv = inputs / "limits.csv"
+        data = b'code,limit\n0001,"first\ncontinued"\n0012,12\n'
+        csv.write_bytes(data)
+        mapping = inputs / "mapping.json"
+        mapping.write_text(json.dumps({"schema_version": 1, "items": [
+            {"kind": "table", "path": "limits.csv", "label": "Table limits",
+             "locations": [{"pdf_page": 38}],
+             "rows": [{"row": 2, "locations": [{"pdf_page": 38, "printed_label": "A-12"}]}]}
+        ]}), encoding="utf-8")
+        result = json.loads(self.sb("ingest", str(original), "--reading-copy", str(reading),
+                                    "--metadata", str(mapping), "--asset", "limits.csv",
+                                    "--title", "CSV limits", "--source-id", "csv", "--json"))
+        bundle = cast(Any, Bundle(self.vault))
+        hit, = bundle.search("0012", passages=True, source_id="csv").hits
+        evidence = bundle.resolve(hit.citation, verify=True)
+        self.assertEqual((evidence.text, evidence.row, evidence.capture_id, evidence.table_status),
+                         ("0012,12", 2, result["capture_id"], "available"))
+        self.assertIn({"pdf_page": 38, "printed_label": "A-12"}, evidence.locations)
+        table_citation = hit.citation.rsplit("/", 1)[0] + "/" + evidence.table_passage_id
+        table = bundle.resolve(table_citation, verify=True)
+        self.assertEqual(table.table_status, "available")
+        self.assertIn({"pdf_page": 38}, table.locations)
+        cli = json.loads(self.sb("evidence", hit.citation, "--verify", "--json"))
+        self.assertEqual((cli["text"], cli["row"], cli["table_passage_id"], cli["capture_id"],
+                          cli["table_status"]),
+                         ("0012,12", 2, evidence.table_passage_id, result["capture_id"], "available"))
+        self.assertIn({"pdf_page": 38, "printed_label": "A-12"}, cli["locations"])
+        retained, = [p for p in (self.vault / result["path"]).parent.rglob("*.csv") if p.read_bytes() == data]
+        shutil.rmtree(inputs)
+        bundle.index()
+        self.assertEqual([h.citation for h in bundle.search("0012", passages=True, source_id="csv").hits],
+                         [hit.citation])
+        for status in ("damaged", "missing"):
+            with self.subTest(status=status):
+                copy = self.root / status
+                shutil.copytree(self.vault, copy)
+                target = copy / retained.relative_to(self.vault)
+                if status == "damaged":
+                    target.write_bytes(data.replace(b"0012,12", b"0012,99"))
+                else:
+                    target.unlink()
+                damaged = cast(Any, Bundle(copy))
+                for citation in (hit.citation, table_citation):
+                    self.assertEqual(damaged.resolve(citation, verify=True).table_status, status)
+                    cli = json.loads(self.sb_for_vault(copy, "evidence", citation, "--verify", "--json"))
+                    self.assertEqual(cli["table_status"], status)
+
+    def sb_for_vault(self, vault, *args):
+        return subprocess.run(["knowflake", "--vault", str(vault), *args],
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_csv_without_reliable_rows_returns_table_and_limitation(self):
+        inputs = self.root / "ambiguous"
+        inputs.mkdir()
+        original = inputs / "manual.txt"
+        original.write_text("Synthetic original", encoding="utf-8")
+        reading = inputs / "manual.md"
+        reading.write_text("# Footnoted limits\n\nSee the supplied table.", encoding="utf-8")
+        (inputs / "limits.csv").write_text("code,limit\n0012,12*\n", encoding="utf-8")
+        mapping = inputs / "mapping.json"
+        mapping.write_text(json.dumps({"schema_version": 1, "items": [
+            {"kind": "table", "path": "limits.csv", "label": "Footnoted limits",
+             "locations": [{"pdf_page": 7}]}
+        ]}), encoding="utf-8")
+        bundle = cast(Any, Bundle(self.vault))
+        result = bundle.ingest(original, reading_copy=reading, metadata=mapping, assets=["limits.csv"],
+                               title="Ambiguous", source_id="ambiguous")
+        hits = bundle.search("0012", passages=True, source_id="ambiguous").hits
+        self.assertEqual(len(hits), 1)
+        evidence = bundle.resolve(hits[0].citation, verify=True)
+        self.assertEqual(evidence.capture_id, result.capture_id)
+        self.assertIsNone(evidence.row)
+        self.assertIn({"pdf_page": 7}, evidence.locations)
+        self.assertTrue(evidence.warnings)
+        self.assertEqual(evidence.table_status, "available")
+        cli = json.loads(self.sb("evidence", hits[0].citation, "--verify", "--json"))
+        self.assertIsNone(cli["row"])
+        self.assertTrue(cli["warnings"])
+        self.assertIn({"pdf_page": 7}, cli["locations"])
+        self.assertEqual(cli["capture_id"], result.capture_id)
+        # The row-association limitation is on the hit itself, also after a rebuild (D9, D12).
+        limitation = [w for w in evidence.warnings if re.search(r"\brows?\b", w)]
+        self.assertTrue(limitation)
+        self.assertTrue(set(limitation) <= set(hits[0].warnings))
+        bundle.index()
+        hit, = bundle.search("0012", passages=True, source_id="ambiguous").hits
+        self.assertTrue(set(limitation) <= set(hit.warnings))
+        cli_hit, = json.loads(self.sb("search", "0012", "--passages", "--source-id", "ambiguous", "--json"))["hits"]
+        self.assertTrue(set(limitation) <= set(cli_hit["warnings"]))
+
     def test_follow_evidence_to_the_cited_version(self):
         first = "## Grenze\n12 Minuten\n\n## Hinweis\nEins\n\n## Hinweis\nZwei"
         old = self.capture("v1", first)
@@ -448,6 +569,14 @@ class ReadingTest(unittest.TestCase):
                 cited = [f"knowflake://{identity}/{result.capture_id}/{p['passage_id']}"
                          for p in companion["passages"]]
                 self.assertEqual([bundle.resolve(c).text for c in cited], quotes)
+
+        # A fenced Markdown table example stays one coherent code passage, never table rows (D2, D9).
+        example = "```markdown\n| Code | Limit |\n| --- | --- |\n| 0012 | 12 |\n```"
+        reader = cast(Any, bundle)
+        reader.ingest(text="Example:\n\n" + example, title="Example", source_id="example")
+        hit, = reader.search("0012", passages=True, source_id="example").hits
+        evidence = reader.resolve(hit.citation)
+        self.assertEqual((evidence.text, evidence.row, evidence.table_passage_id), (example, None, None))
 
     def test_long_prose_prefers_sentence_then_word_boundaries(self):
         bundle = Bundle(self.vault)

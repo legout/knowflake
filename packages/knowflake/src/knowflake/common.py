@@ -446,14 +446,16 @@ def passage_entries(vault: Path, metas: list[dict],
             if stored is not None:
                 if not identity:
                     identity.append(bundle_id(vault))
-                for passage in stored.passages:
+                for passage, table in stored.targets():
                     pid = passage["passage_id"]
                     citation = f"knowflake://{identity[0]}/{stored.capture_id}/{pid}" if identity[0] else None
                     # A figure is found by its supplied label and caption, never by generated text (D3).
                     caption = (stored.text({"byte_range": passage["caption_range"]})
                                if "caption_range" in passage else "")
-                    row = (meta["path"], "", kind, meta["status"], " > ".join(stored.section_path(passage)),
-                           stored.text(passage), " ".join(filter(None, (passage.get("label", ""), caption))))
+                    row = (meta["path"], "", kind, meta["status"],
+                           " > ".join(stored.section_path(table or passage)),
+                           target_text(path.parent, stored, passage, table, searchable=True),
+                           " ".join(filter(None, (passage.get("label", ""), caption))))
                     entries.append((row, (citation, stored.source_id, stored.capture_id)))
                 continue
             source_id = _capture_fields(path).get("source_id", "")
@@ -530,7 +532,7 @@ def stored_passage(vault: Path, citation: str) -> tuple[Path, StructuredCapture,
     stored = structured_capture(found[0], found[0].read_bytes())
     if stored is None or stored.capture_id != capture_id:
         raise KnowflakeError("damaged_capture", "the cited capture is not a structured capture")
-    passage = next((p for p in stored.passages if p["passage_id"] == passage_id), None)
+    passage = next((p for p, _ in stored.targets() if p["passage_id"] == passage_id), None)
     if passage is None:
         raise KnowflakeError("unknown_passage", "the cited passage is not in this capture")
     return found[0], stored, passage
@@ -582,6 +584,13 @@ class StructuredCapture:
             if other["byte_range"][0] > start and not inside:
                 end = min(end, other["byte_range"][0])
         return self.body[start:end].decode("utf-8").rstrip()
+
+    def targets(self) -> list[tuple[dict, dict | None]]:
+        """Every citable target in ID order with its enclosing table: passages and their rows."""
+        return [(t, p if t is not p else None) for p in self.passages for t in (p, *p.get("rows", ()))]
+
+    def table_of(self, target: dict) -> dict | None:
+        return next((table for t, table in self.targets() if t is target), None)
 
     def section_path(self, passage: dict) -> list[str]:
         names, current = [], passage.get("section_id")
@@ -656,16 +665,91 @@ def structured_capture(path: Path, data: bytes) -> StructuredCapture | None:
             current = by_id[current].get("parent")
     ids = set()
     for passage in passages:
-        pid = passage.get("passage_id") if isinstance(passage, dict) else None
-        if (not isinstance(pid, str) or not re.fullmatch(r"p\d{6,}", pid) or pid in ids
-                or not _valid_range(passage, body)
-                or passage.get("section_id", None) is not None and passage["section_id"] not in by_id):
+        rows = passage.get("rows", []) if isinstance(passage, dict) else None
+        # A supplied CSV table and its rows live outside the reading body (D11, B19).
+        csv = isinstance(passage, dict) and passage.get("kind") == "table" and "byte_range" not in passage
+        if (not isinstance(rows, list) or rows and passage.get("kind") != "table"
+                or csv and not isinstance(passage.get("path"), str)):
             raise damaged("invalid passage")
-        ids.add(pid)
+        for target in (passage, *rows):
+            pid = target.get("passage_id") if isinstance(target, dict) else None
+            if (not isinstance(pid, str) or not re.fullmatch(r"p\d{6,}", pid) or pid in ids
+                    or not (csv or _valid_range(target, body))
+                    or target is not passage and (type(target.get("row")) is not int or target["row"] < 1)
+                    or target.get("section_id", None) is not None and target["section_id"] not in by_id):
+                raise damaged("invalid passage")
+            ids.add(pid)
     title = head.group(2).decode("utf-8", errors="replace")
     coverage = record.get("coverage")
     return StructuredCapture(capture_id, fields.get("source_id", ""), title, fields, body, by_id, passages,
                              coverage if isinstance(coverage, dict) else None)
+
+
+def csv_records(text: str) -> list[str] | None:
+    """Each CSV record's exact text without its line ending; a quoted field may span lines.
+    None for unbalanced quotes. Rows count logical records, not physical lines (B19)."""
+    records, start, quoted = [], 0, False
+    for i, char in enumerate(text):
+        if char == '"':
+            quoted = not quoted
+        elif char == "\n" and not quoted:
+            records.append(text[start:i].removesuffix("\r"))
+            start = i + 1
+    if quoted:
+        return None
+    if start < len(text):
+        records.append(text[start:])
+    return records
+
+
+def stored_table(folder: Path, table: dict) -> tuple[list[str] | None, str]:
+    """(records, table_status) of a stored CSV table: available, missing or damaged. The bytes are
+    always hashed, since row quotations come from them: changed bytes are never quoted (D7, D11)."""
+    path = table.get("path")
+    parts = path.split("/") if isinstance(path, str) else []
+    file = folder.joinpath(*parts)
+    if (not parts or any(p in ("", ".", "..") or p.startswith(".") or "\\" in p for p in parts)
+            or any(p.is_symlink() for p in (file, *file.parents) if p.is_relative_to(folder))
+            or not file.is_file()):
+        return None, "missing"
+    data = file.read_bytes()
+    try:
+        records = csv_records(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        records = None
+    if hashlib.sha256(data).hexdigest() != table.get("sha256") or not records:
+        return None, "damaged"
+    return records, "available"
+
+
+def target_text(folder: Path, stored: StructuredCapture, target: dict, table: dict | None,
+                *, searchable: bool = False) -> str:
+    """The exact text of a passage, table or row. A CSV row is its record; a table's searchable
+    text omits its row targets, which are indexed on their own (no duplicate evidence, D9).
+    Text of an unavailable CSV is empty, never a substitute."""
+    csv = (table or target).get("kind") == "table" and "byte_range" not in (table or target)
+    if not csv:
+        rows = target.get("rows")
+        if searchable and rows:
+            return stored.body[target["byte_range"][0]:rows[0]["byte_range"][0]].decode("utf-8").rstrip()
+        return stored.text(target)
+    records, _ = stored_table(folder, table or target)
+    if records is None:
+        return ""
+    if table is not None:
+        return records[target["row"]] if target["row"] < len(records) else ""
+    mapped = {r["row"] for r in target.get("rows", ())}
+    return "\n".join(r for i, r in enumerate(records) if not (searchable and i in mapped))
+
+
+def table_limits(folder: Path, table: dict) -> list[str]:
+    """The limitation of a CSV table whose rows are not all reliably mapped (D9)."""
+    records, _ = stored_table(folder, table)
+    if records is None or "byte_range" in table:
+        return []
+    count, mapped = len(records) - 1, len(table.get("rows", ()))
+    return [f"table {table.get('path')}: {count - mapped} of {count} row(s) not reliably mapped; "
+            "table-level evidence only, no row or cell associations"] if count > mapped else []
 
 
 ACCOUNTED = ("text", "visual_only", "blank")  # Spec 0001 D4: partial, failed and unknown are gaps.
@@ -702,7 +786,8 @@ def mapping_warnings(passages: Sequence[dict], coverage: dict | None) -> list[st
     if unlocated:
         warnings.append(f"{unlocated} of {len(passages)} passage(s) have no supplied original location")
     status = {p["pdf_page"]: p["status"] for p in (coverage or {}).get("pages", [])}
-    empty = sorted({loc.get("pdf_page") for p in passages for loc in p.get("locations", ())
+    targets = [t for p in passages for t in (p, *p.get("rows", ()))]  # Row locations count too (D9).
+    empty = sorted({loc.get("pdf_page") for p in targets for loc in p.get("locations", ())
                     if status.get(loc.get("pdf_page")) in ("blank", "failed")})
     if empty:
         warnings.append(f"text mapped to page(s) {page_list(empty)} reported blank or failed")

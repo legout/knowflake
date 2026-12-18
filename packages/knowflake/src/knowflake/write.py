@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import itertools
 import json
 import os
 import re
@@ -42,6 +41,7 @@ from .common import (
     capture_warnings,
     coverage_gaps,
     create_bundle,
+    csv_records,
     dated_path,
     db_path,
     deprecate,
@@ -68,6 +68,7 @@ from .common import (
     source_info,
     source_link,
     source_records,
+    stored_table,
     strip_flow_comment,
     structured_capture,
     vault_lock,
@@ -659,11 +660,19 @@ def segment(text: str) -> tuple[list[dict], list[dict]]:
                 add(begin, end - 1, prose=False)
         else:
             texts = [lines[i][2] for i in block]
-            table = any("|" in above and "|" in row and TABLE_DELIMITER_RE.match(row)
-                        for above, row in itertools.pairwise(texts))
-            prose = not (FENCE_RE.match(first) or first.lstrip().startswith("|") or table
+            fenced = FENCE_RE.match(first)  # A fenced example is coherent code, never table rows (D2, D9).
+            delimiter = None if fenced else next((k for k in range(1, len(texts)) if "|" in texts[k - 1]
+                                                  and "|" in texts[k] and TABLE_DELIMITER_RE.match(texts[k])), None)
+            prose = not (fenced or first.lstrip().startswith("|") or delimiter is not None
                          or first.startswith(("    ", "\t")))
             add(block[0], block[-1], prose)
+            if delimiter is not None:  # Each line after the delimiter is one data row (D9, B19).
+                table = passages[-1]
+                table["kind"] = "table"
+                rows = [{"passage_id": "", "row": number, "byte_range": list(span(i, i)[1::2])}
+                        for number, i in enumerate(block[delimiter + 1:], 1)]
+                if rows:
+                    table["rows"] = rows
 
     block: list[int] = []
     fence: tuple[str, int] | None = None
@@ -703,7 +712,17 @@ def segment(text: str) -> tuple[list[dict], list[dict]]:
         else:
             block.append(i)
     flush(block)
+    renumber(passages)
     return sections, passages
+
+
+def renumber(passages: list[dict]) -> None:
+    """Consecutive capture-local IDs in reading order; a table's rows follow the table (B19)."""
+    number = 0
+    for passage in passages:
+        for target in (passage, *passage.get("rows", ())):
+            number += 1
+            target["passage_id"] = f"p{number:06d}"
 
 
 @dataclass(frozen=True)
@@ -863,9 +882,31 @@ def read_mapping(data: bytes, body: bytes) -> dict:
     items = record.get("items", [])
     if not isinstance(items, list):
         raise bad("items must be a list")
+
+    def located(locations: object) -> bool:
+        return (isinstance(locations, list) and bool(locations)
+                and all(isinstance(loc, dict) and loc and not set(loc) - {"pdf_page", "printed_label"}
+                        and ("pdf_page" not in loc or page_number(loc["pdf_page"]))
+                        and ("printed_label" not in loc or isinstance(loc["printed_label"], str)
+                             and loc["printed_label"]) for loc in locations))
+
+    tables: set[str] = set()
     for item in items:
-        if not isinstance(item, dict) or item.get("kind") not in ("text", "figure"):
-            raise KnowflakeError("unsupported_item", "only text and figure items are supported; tables are not yet")
+        if not isinstance(item, dict) or item.get("kind") not in ("text", "figure", "table"):
+            raise KnowflakeError("unsupported_item", "only text, figure and table items are supported")
+        if item["kind"] == "table":  # A supplied CSV, located as a whole and by its reliably mapped rows (D9, B19).
+            item["path"] = asset_name(item.get("path"))
+            rows = item.get("rows", [])
+            valid_rows = isinstance(rows, list) and all(
+                isinstance(r, dict) and not set(r) - {"row", "locations"} and type(r.get("row")) is int
+                and r["row"] >= 1 and ("locations" not in r or located(r["locations"])) for r in rows)
+            if (set(item) - {"kind", "path", "label", "locations", "rows"} or item["path"] in tables
+                    or "label" in item and not (isinstance(item["label"], str) and item["label"])
+                    or not located(item.get("locations")) or not valid_rows
+                    or len({r["row"] for r in rows}) != len(rows)):
+                raise bad("has an invalid or repeated table, row or location")
+            tables.add(item["path"])
+            continue
         allowed = {"kind", "byte_range", "locations"}
         if item["kind"] == "figure":
             allowed |= {"path", "label", "caption_range", "crop"}
@@ -874,15 +915,34 @@ def read_mapping(data: bytes, body: bytes) -> dict:
                     or "caption_range" in item and not _valid_range({"byte_range": item["caption_range"]}, body)
                     or "crop" in item and not isinstance(item["crop"], dict)):
                 raise bad("has an invalid figure label, caption_range or crop")
-        locations = item.get("locations")
-        if (set(item) - allowed or not _valid_range(item, body)
-                or not isinstance(locations, list) or not locations
-                or not all(isinstance(loc, dict) and loc and not set(loc) - {"pdf_page", "printed_label"}
-                           and ("pdf_page" not in loc or page_number(loc["pdf_page"]))
-                           and ("printed_label" not in loc or isinstance(loc["printed_label"], str)
-                                and loc["printed_label"]) for loc in locations)):
+        if set(item) - allowed or not _valid_range(item, body) or not located(item.get("locations")):
             raise bad("has an invalid item, range or location")
     return record
+
+
+def csv_table(item: dict, file: Path, digest: str) -> tuple[dict, list[str]]:
+    """The table passage for a mapped CSV whose bytes match `digest`, with only its supplied rows
+    as row targets (B19); return any row-mapping limitation. No cell values go into the companion."""
+    data = file.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise KnowflakeError("asset_changed", "an asset changed during intake")
+    try:
+        records = csv_records(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        records = None
+    if not records:
+        raise KnowflakeError("invalid_table", "a mapped table must be UTF-8 CSV with a header and balanced quotes")
+    count = len(records) - 1
+    rows = sorted(item.get("rows", []), key=lambda r: r["row"])
+    if any(r["row"] > count for r in rows):
+        raise KnowflakeError("invalid_mapping", "a mapped row is not a data record of its table")
+    passage = {"passage_id": "", "kind": "table", "path": item["path"], "sha256": digest,
+               **({"label": item["label"]} if "label" in item else {}), "locations": item["locations"]}
+    if rows:
+        passage["rows"] = [{"passage_id": "", **r} for r in rows]
+    unmapped = count - len(rows)
+    return passage, [f"table {item['path']}: {unmapped} of {count} row(s) not reliably mapped; "
+                     "table-level evidence only"] if unmapped else []
 
 
 def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, Path]) -> list[str]:
@@ -930,8 +990,7 @@ def figures(passages: list[dict], mapping: dict, body: bytes, assets: dict[str, 
         raise KnowflakeError("unbound_asset", "each asset must be embedded in the reading copy")
     if nested:  # Keep reading order: a nested figure follows the passage holding it; IDs stay sequential.
         passages[:] = sorted(passages + nested, key=lambda p: (p["byte_range"][0], -p["byte_range"][1]))
-        for number, passage in enumerate(passages, 1):
-            passage["passage_id"] = f"p{number:06d}"
+        renumber(passages)
     warnings = [f"{skipped} image reference(s) not supplied as assets; not retained"] if skipped else []
     if unsupplied:
         warnings.append(f"{unsupplied} mapped figure(s) without a supplied image; location kept, image not retained")
@@ -963,8 +1022,8 @@ def asset_name_or_none(value: str) -> str | None:
 def locate(passages: list[dict], mapping: dict) -> list[str]:
     """Give each passage the supplied locations of the items it overlaps; return coverage warnings.
     Nothing is guessed: an unmapped passage keeps no location, a missing page stays a gap."""
-    items = mapping.get("items", [])
-    for passage in passages:
+    items = [i for i in mapping.get("items", []) if "byte_range" in i]  # A CSV table has its own locations.
+    for passage in [t for p in passages for t in (p, *p.get("rows", ()))]:
         start, end = passage["byte_range"]
         found: list[dict] = []
         for item in items:
@@ -1164,7 +1223,11 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
     if {"capture.md", "capture.json"} & set(supplied):
         raise KnowflakeError("unauthorized_asset", "an asset must not be named like the capture files")
     sections, passages = segment(text)
-    warnings = figures(passages, mapping, body, supplied)
+    tables = [i for i in mapping.get("items", []) if i["kind"] == "table"]
+    if any(t["path"] not in supplied for t in tables):
+        raise KnowflakeError("unauthorized_asset", "a mapped table must be supplied as an asset")
+    images = {k: v for k, v in supplied.items() if k not in {t["path"] for t in tables}}
+    warnings = figures(passages, mapping, body, images)
     if mapping:
         warnings = locate(passages, mapping) + warnings
     elif reading_copy is not None:
@@ -1206,7 +1269,9 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                 continue
             kept = json.loads(capture.with_name("capture.json").read_bytes())
             intact = all(figure_status(capture.parent, p, verify=True) in ("available", "not_supplied")
-                         for p in kept["passages"] if p.get("kind") == "figure")
+                         for p in kept["passages"] if p.get("kind") == "figure") and all(
+                stored_table(capture.parent, p)[1] == "available"
+                for p in kept["passages"] if p.get("kind") == "table" and "path" in p)
             kept = {**kept, "capture_id": None}
             # A located capture from before D3/D4 omitted an absent coverage; text without metadata has no locations.
             if ("coverage" not in kept and expected.get("coverage") == {}
@@ -1233,6 +1298,14 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             for passage in passages:
                 if passage["kind"] == "figure" and "path" in passage:
                     passage["sha256"] = digests[passage["path"]]
+            for item in tables:  # Mapped CSV tables follow the reading body's passages.
+                passage, limits = csv_table(item, supplied[item["path"]], digests[item["path"]])
+                passages.append(passage)
+                warnings += limits
+            if tables:  # Recheck locations with the CSV tables and rows, as the retained check does (D3).
+                body_only = mapping_warnings(passages[:-len(tables)], coverage)
+                warnings = [w for w in warnings if w not in body_only] + mapping_warnings(passages, coverage)
+            renumber(passages)
             confirmed = source_id is not None  # Only an explicit selection confirms a move (D6/B17).
             if source_id is None and not new_source:
                 repeats = sorted(r.parent.name for r in source_records(vault) if exact_repeat(r.parent) is not None)
