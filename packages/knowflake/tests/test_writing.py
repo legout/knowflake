@@ -95,6 +95,12 @@ class WritingTest(unittest.TestCase):
         record = json.loads((self.vault / "sources" / "manual" / "source.json").read_text(encoding="utf-8"))
         self.assertEqual(record["addresses"], [{"address": address, "current": False},
                                                {"address": "https://example.org/moved", "current": True}])
+        retry = bundle.ingest(text="Blue: 12", title="Manual", address=address)  # type: ignore[call-arg]
+        self.assertEqual((retry.status, retry.source_id, retry.capture_id), ("reused", "manual", first.capture_id))
+        self.assertEqual(bundle.read(first.path).metadata["source_address"], address)
+        record = json.loads((self.vault / "sources" / "manual" / "source.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["addresses"], [{"address": address, "current": False},
+                                               {"address": "https://example.org/moved", "current": True}])
         before = self.snapshot()
         record_only = bundle.ingest(text="Blue: 14", title="Manual",  # type: ignore[call-arg]
                                     address="https://example.org/moved")
