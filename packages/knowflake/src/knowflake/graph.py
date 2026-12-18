@@ -19,6 +19,7 @@ from .common import (
     _mask_fenced_code,
     heading_anchor,
     is_personal,
+    md_citation_links,
     md_link_targets,
     note_files,
     replaced_captures,
@@ -27,6 +28,7 @@ from .common import (
     strip_superseded_footer,
 )
 from .maintenance import (
+    bound_capture,
     citation_target,
     is_capture,
     resolve_citation,
@@ -134,7 +136,15 @@ def page_edges(vault: Path, path: Path, text: str) -> set[tuple[str, str, str, s
         generated = GENERATED.get(name, "body")
         if generated is None:
             continue
-        for _, link, fragment in md_link_targets(body):
+        for _, link, fragment, uri in md_citation_links(body):
+            if uri:
+                # A bound link rests on the capture its identity names, wherever its path points (D8);
+                # an unresolvable identity is no edge at all, never the file behind the path.
+                bound = bound_capture(vault, uri)
+                bound_node = node_name(vault, bound) if bound is not None else None
+                if bound_node and generated == "body":
+                    found.add((src, "cites", bound_node, uri))
+                continue
             target = node_target(vault, path, link)
             if not target:
                 continue
@@ -144,6 +154,12 @@ def page_edges(vault: Path, path: Path, text: str) -> set[tuple[str, str, str, s
                 kind = generated
             found.add((src, kind, target, fragment.replace(EMPTY_FRAGMENT, "") if kind == "cites" else ""))
     return found
+
+
+def bound_uris(text: str) -> list[str]:
+    """knowflake:// identities bound by link titles in a page's own text, as written (D8)."""
+    return sorted({uri for name, body in sections(text) if GENERATED.get(name, "body") == "body"
+                   for *_, uri in md_citation_links(body) if uri})
 
 
 def edges(vault: Path) -> list[tuple[str, str, str, str]]:
