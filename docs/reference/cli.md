@@ -21,7 +21,7 @@ and constraints.
 | `sources` | List each source with its title, number of captures and preferred capture. |
 | `source ID` | Inspect one source: addresses, preferred capture, and each capture with edition, capture time, scope, archive state, preference and retained coverage warnings. |
 | `promote CAPTURE_ID` | Make a finished capture the preferred one of its source and print it with its retained warnings. Saved citations keep their capture; an interrupted intake is rejected (`incomplete_capture`) until repeated. |
-| `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original and any figure image now (`figure_status`). |
+| `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original and any figure image now (`figure_status`); a table row adds `row` and `table_passage_id`, and a supplied CSV table or row adds `table_status`. |
 | `context CITATION --scope section\|parent\|neighbors` | Print the passage's `citation`, unchanged `text`, `scope` and separate same-capture `context` as JSON. |
 | `cite CITATION --from-page PAGE` | Print the Markdown link to a `knowflake://` passage relative to `PAGE`; with `--json` the link is `markdown`. |
 | `page` | Create or revise one canonical page. |

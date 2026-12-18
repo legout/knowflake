@@ -167,4 +167,27 @@ a new capture; the earlier one is never rewritten. `context` (`knowflake
 context CITATION --scope ... --json`) returns section, parent or neighboring
 text separately from the unchanged quotation.
 
+## Cite table rows
+
+A Markdown table in the reading copy is one `table` passage; each data line
+after its delimiter row is its own row target, so two rows holding `0012` in
+different tables resolve separately with `row`, `table_passage_id`, section,
+capture and the exact row line. A large table can be supplied as CSV: name it
+in the mapping and authorize it with `assets` (`--asset limits.csv`), relative
+to the reading copy.
+
+```json
+{"schema_version": 1, "items": [
+  {"kind": "table", "path": "limits.csv", "label": "Limits", "locations": [{"pdf_page": 38}],
+   "rows": [{"row": 1, "locations": [{"pdf_page": 38, "printed_label": "A-12"}]}]}]}
+```
+
+`row` counts logical CSV records from 1 after the header, so a quoted field
+spanning lines stays one record; the quotation is the record without its line
+break, and literal values such as `0012` are kept. Only listed rows become row
+targets. Unlisted rows remain searchable through the table, whose evidence
+carries its location and a limitation in `warnings` instead of a guessed row.
+`table_status` is `available`, `missing` or `damaged` for the CSV table and its
+rows; changed bytes are never quoted.
+
 To plan linked drafts, continue with [Create linked drafts](linked-drafts.md).

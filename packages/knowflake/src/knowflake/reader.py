@@ -33,9 +33,12 @@ from .common import (
     source_records,
     split_note,
     stored_passage,
+    stored_table,
     strip_capture_tail,
     strip_superseded_footer,
     structured_capture,
+    table_limits,
+    target_text,
     verified_text,
     write_lock,
 )
@@ -96,7 +99,10 @@ class PassageEvidence(Evidence):
     `locations` holds only supplied pdf_page/printed_label pairs. `original_status` is
     not_archived, available, missing or damaged; `verified_now` says the bound material,
     including a retained original, was hashed by this call. `preferred` is false for a historical
-    capture; `warnings` are the capture's retained scope and coverage limits."""
+    capture; `warnings` are the capture's retained scope and coverage limits, plus a table's
+    row-mapping limitation. A row names its enclosing `table_passage_id` and its 1-based logical
+    data `row` after the header; a table names itself and has no row. `table_status` is available,
+    missing or damaged for a supplied CSV table and its rows; an unavailable CSV quotes nothing."""
     citation: str = ""
     source_id: str = ""
     capture_id: str = ""
@@ -110,6 +116,9 @@ class PassageEvidence(Evidence):
     figure_status: str = ""
     preferred: bool = False
     warnings: tuple[str, ...] = ()
+    table_passage_id: str | None = None
+    row: int | None = None
+    table_status: str = ""
 
 
 @dataclass(frozen=True)
@@ -418,16 +427,18 @@ class Bundle:
         """Context around a knowflake:// passage from the same capture, kept apart from the quotation."""
         if scope not in CONTEXT_SCOPES:
             raise KnowflakeError("invalid_scope", "scope must be section, parent or neighbors")
-        _, stored, passage = self._stored_passage(citation)
+        path, stored, passage = self._stored_passage(citation)
+        targets = stored.targets()
+        index = [t for t, _ in targets].index(passage)
+        quote = target_text(path.parent, stored, *targets[index])
         if scope == "neighbors":
-            index = stored.passages.index(passage)
-            before = stored.text(stored.passages[index - 1]) if index else None
-            after = stored.text(stored.passages[index + 1]) if index + 1 < len(stored.passages) else None
-            return PassageContext(citation, stored.text(passage), scope, {"before": before, "after": after})
-        section = passage.get("section_id")
+            before = target_text(path.parent, stored, *targets[index - 1]) if index else None
+            after = target_text(path.parent, stored, *targets[index + 1]) if index + 1 < len(targets) else None
+            return PassageContext(citation, quote, scope, {"before": before, "after": after})
+        section = (targets[index][1] or passage).get("section_id")
         if scope == "parent" and section is not None:
             section = stored.sections[section].get("parent")
-        return PassageContext(citation, stored.text(passage), scope,
+        return PassageContext(citation, quote, scope,
                               None if section is None else stored.section_text(section))
 
     def _stored_passage(self, citation: str) -> tuple[Path, StructuredCapture, dict]:
@@ -439,7 +450,7 @@ class Bundle:
         path, stored, passage = self._stored_passage(citation)
         page = self._path(from_page, personal=False)
         label = " ".join(filter(None, (stored.title, stored.fields.get("source_version", ""))))
-        location = next(iter(passage.get("locations", ())), {})
+        location = next(iter(passage.get("locations") or (stored.table_of(passage) or {}).get("locations", ())), {})
         if "printed_label" in location:
             label += f", printed p. {location['printed_label']}"
         elif "pdf_page" in location:
@@ -451,12 +462,22 @@ class Bundle:
         capture_id, passage_id = stored.capture_id, passage["passage_id"]
         figure = (write.figure_status(path.parent, passage, verify=verify)
                   if passage.get("kind") == "figure" else "")
-        names = tuple(stored.section_path(passage))
-        start, end = passage["byte_range"]
+        table = stored.table_of(passage)
+        enclosing = table or (passage if passage.get("kind") == "table" else None)
+        csv = enclosing is not None and "byte_range" not in enclosing
+        names = tuple(stored.section_path(enclosing or passage))
+        start, end = passage.get("byte_range", (0, 0))
+        # A CSV row without its own supplied location keeps its table's location; none is guessed.
+        locations = passage.get("locations") or (table or {}).get("locations", ()) if csv else \
+            passage.get("locations", ())
+        limits = table_limits(path.parent, enclosing) if enclosing is not None and table is None else []
         return PassageEvidence(path.relative_to(self._root).as_posix(), None, names[-1] if names else None,
-                               stored.text(passage), citation, stored.source_id, capture_id, passage_id,
-                               (start, end), names, stored.fields.get("capture_scope", ""),
-                               tuple(passage.get("locations", ())),
+                               target_text(path.parent, stored, passage, table), citation, stored.source_id,
+                               capture_id, passage_id, (start, end), names,
+                               stored.fields.get("capture_scope", ""), tuple(locations),
                                original_status(self._root, stored.fields, verify), verify, figure,
                                source_preferences(self._root).get(stored.source_id) == capture_id,
-                               tuple(capture_warnings(stored)))
+                               tuple(capture_warnings(stored) + limits),
+                               enclosing["passage_id"] if enclosing is not None else None,
+                               passage.get("row"),
+                               stored_table(path.parent, enclosing)[1] if csv and enclosing else "")
