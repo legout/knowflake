@@ -782,10 +782,25 @@ def source_info(vault: Path, record: Path) -> SourceInfo:
 INTAKE_MARKER = ".intake-incomplete"  # In a capture folder until its intake finished (D4, D5).
 
 
+def check_preference(vault: Path, record: Path, source_id: str, preferred: str) -> None:
+    """A preference whose capture is missing, unusable, another source's or unfinished is an error,
+    never a fallback to another capture (B17)."""
+    capture = record.parent / preferred / "capture.md"
+    try:
+        stored = (structured_capture(capture, capture.read_bytes())
+                  if UUID_RE.fullmatch(preferred) and not capture.parent.is_symlink()
+                  and visible_source(vault, capture) and capture.is_file() else None)
+    except (KnowflakeError, OSError):
+        stored = None
+    if (stored is None or stored.capture_id != preferred or stored.source_id != source_id
+            or (capture.parent / INTAKE_MARKER).exists()):
+        raise KnowflakeError("broken_preference", f"the preferred capture of source {source_id!r} is "
+                             "missing, unusable or unfinished; promote an available capture")
+
+
 def source_preferences(vault: Path, current: bool = False) -> dict[str, str]:
     """source_id -> preferred capture UUID of every visible source. An unsupported record is reported.
-    `current`: the preferences are used for current lookup, so a preference whose capture is missing,
-    unusable, another source's or unfinished is an error, never a fallback to another capture (B17)."""
+    `current`: the preferences are used for current lookup, so a broken one is an error (B17)."""
     found = {}
     for record in source_records(vault):
         data = read_record(record.read_bytes(), "source")
@@ -794,17 +809,7 @@ def source_preferences(vault: Path, current: bool = False) -> dict[str, str]:
             continue
         sid = str(data.get("source_id"))
         if current:
-            capture = record.parent / preferred / "capture.md"
-            try:
-                stored = (structured_capture(capture, capture.read_bytes())
-                          if UUID_RE.fullmatch(preferred) and not capture.parent.is_symlink()
-                          and visible_source(vault, capture) and capture.is_file() else None)
-            except (KnowflakeError, OSError):
-                stored = None
-            if (stored is None or stored.capture_id != preferred or stored.source_id != sid
-                    or (capture.parent / INTAKE_MARKER).exists()):
-                raise KnowflakeError("broken_preference", f"the preferred capture of source {sid!r} is "
-                                     "missing, unusable or unfinished; promote an available capture")
+            check_preference(vault, record, sid, preferred)
         found[sid] = preferred
     return found
 

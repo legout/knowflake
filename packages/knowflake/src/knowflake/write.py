@@ -1169,7 +1169,8 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
         warnings = locate(passages, mapping) + warnings
     elif reading_copy is not None:
         warnings = ["no page mapping supplied; original locations are unknown", *warnings]
-    coverage = mapping.get("coverage")
+    # A supplied mapping always stores coverage, so its location warnings are retained (D3, D4).
+    coverage = mapping.get("coverage", {}) if mapping else None
     extraction = mapping.get("extraction")
 
     def companion_for(capture_id: str) -> dict:

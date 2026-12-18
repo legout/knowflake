@@ -19,6 +19,7 @@ from .common import (
     body_sections,
     bundle_id,
     capture_warnings,
+    check_preference,
     frontmatter_values,
     heading_anchor,
     is_bundle,
@@ -297,7 +298,13 @@ class Bundle:
 
     def sources(self) -> list[SourceInfo]:
         """Every visible source with its captures, edition labels, coverage, archive state and preference."""
-        return [source_info(self._root, record) for record in source_records(self._root)]
+        return [self._inspect(record, source_info(self._root, record)) for record in source_records(self._root)]
+
+    def _inspect(self, record: Path, info: SourceInfo) -> SourceInfo:
+        # Inspection reports a broken preference (B17); rebuild and saved citations do not need it.
+        if info.preferred_capture_id is not None:
+            check_preference(self._root, record, info.source_id, info.preferred_capture_id)
+        return info
 
     def source(self, source_id: str) -> SourceInfo:
         record = self._root / "sources" / source_id / "source.json"
@@ -306,7 +313,7 @@ class Bundle:
         info = source_info(self._root, record)
         if info.source_id != source_id:
             raise KnowflakeError("source_path_conflict", "the source directory belongs to another source")
-        return info
+        return self._inspect(record, info)
 
     def promote(self, capture_id: str) -> CaptureInfo:
         """Make a finished capture the preferred one of its source. Saved citations keep their

@@ -240,6 +240,16 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual(json.loads(failed.stdout)["code"], "broken_preference")
         self.assertEqual(reopened.resolve(saved).text, "1. Blue: 12 minutes")
         self.assertEqual(len(reopened.search("Blue", passages=True, source_id="manual", history=True).hits), 2)
+        # Public inspection reports the broken preference too, on Python and the CLI.
+        for inspect in (lambda: reopened.source("manual"), reopened.sources):
+            with self.assertRaises(KnowflakeError) as broken:
+                inspect()
+            self.assertEqual(broken.exception.code, "broken_preference")
+        for args in (("source", "manual"), ("sources",)):
+            failed = subprocess.run(["knowflake", "--vault", str(self.vault), *args, "--json"],
+                                    capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 1)
+            self.assertEqual(json.loads(failed.stdout)["code"], "broken_preference")
 
     def test_source_inspection_and_promotion_on_python_and_cli(self):
         bundle = cast(Any, Bundle(self.vault))

@@ -534,6 +534,22 @@ class WritingTest(unittest.TestCase):
         self.assertTrue(set(mismatch) <= set(hit.warnings))
         self.assertIn(mismatch[0], self.cli("source", "contradicted"))
 
+        # A supplied mapping that locates nothing keeps its warning: kept, never automatic.
+        plain = self.root / "plain.txt"
+        plain.write_text("Blue twelve", encoding="utf-8")
+        mapping.write_text(json.dumps({"schema_version": 1, "items": []}), encoding="utf-8")
+        unlocated = bundle.ingest(plain, metadata=mapping, title="Plain", source_id="unlocated")
+        self.assertFalse(unlocated.preferred)
+        located = [w for w in unlocated.warnings if "location" in w]
+        self.assertTrue(located)
+        bundle.promote(unlocated.capture_id)
+        inspected, = bundle.source("unlocated").captures
+        self.assertTrue(set(located) <= set(inspected.warnings))
+        hit, = bundle.search("Blue", passages=True, source_id="unlocated").hits
+        self.assertTrue(set(located) <= set(hit.warnings))
+        # The same text original without a mapping is accounted for: preferred at once.
+        self.assertTrue(bundle.ingest(plain, title="Plain", source_id="unmapped").preferred)
+
     def test_retry_after_archive_and_capture_publication_interruptions(self):
         for stage in ("archive", "capture"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temp:

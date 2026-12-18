@@ -104,10 +104,10 @@ Ordinary passage search then uses the preferred capture; `history=True`
 one. Citations saved earlier still resolve to their own capture. A promoted
 excerpt or capture with page gaps keeps its warnings in `source`, search hits
 and `resolve`, as does a capture whose mapping places text on a page reported
-blank or failed; such a capture is never preferred automatically. An intake
+blank or failed or leaves passages without an original location; such a capture is never preferred automatically. An intake
 stopped before it finished, including while recording the preference, cannot
 be promoted or become current until you repeat it. If the preferred capture is
-missing or unusable, current search reports `broken_preference` rather than an
+missing or unusable, current search, `source` and `sources` report `broken_preference` rather than an
 empty result or another edition; `history=True`, `capture_id=` and saved
 citations still work, and `promote` fixes the preference. `knowflake --vault knowledge source manual` shows the captures,
 editions, coverage, archive state and preference, and the generated

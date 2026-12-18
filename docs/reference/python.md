@@ -75,7 +75,8 @@ citation: `resolve` returns the cited capture with `preferred` false when it
 is historical. Current passage search raises `KnowflakeError` with
 `broken_preference` when a source's preferred capture is missing, unusable,
 belongs to another source or did not finish intake; it never substitutes
-another capture. `history=True`, `capture_id=` and `resolve` are unaffected.
+another capture. `source()` and `sources()` raise the same error. `history=True`,
+`capture_id=`, `index()` and `resolve` are unaffected.
 `index()` regenerates each source's overview in
 `sources/<source-id>/index.md`, linking every capture with its edition and
 preference, from `source.json` and the captures.
