@@ -786,7 +786,8 @@ def mapping_warnings(passages: Sequence[dict], coverage: dict | None) -> list[st
     if unlocated:
         warnings.append(f"{unlocated} of {len(passages)} passage(s) have no supplied original location")
     status = {p["pdf_page"]: p["status"] for p in (coverage or {}).get("pages", [])}
-    empty = sorted({loc.get("pdf_page") for p in passages for loc in p.get("locations", ())
+    targets = [t for p in passages for t in (p, *p.get("rows", ()))]  # Row locations count too (D9).
+    empty = sorted({loc.get("pdf_page") for p in targets for loc in p.get("locations", ())
                     if status.get(loc.get("pdf_page")) in ("blank", "failed")})
     if empty:
         warnings.append(f"text mapped to page(s) {page_list(empty)} reported blank or failed")

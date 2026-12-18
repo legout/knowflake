@@ -152,6 +152,15 @@ class ReadingTest(unittest.TestCase):
         self.assertTrue(cli["warnings"])
         self.assertIn({"pdf_page": 7}, cli["locations"])
         self.assertEqual(cli["capture_id"], result.capture_id)
+        # The row-association limitation is on the hit itself, also after a rebuild (D9, D12).
+        limitation = [w for w in evidence.warnings if re.search(r"\brows?\b", w)]
+        self.assertTrue(limitation)
+        self.assertTrue(set(limitation) <= set(hits[0].warnings))
+        bundle.index()
+        hit, = bundle.search("0012", passages=True, source_id="ambiguous").hits
+        self.assertTrue(set(limitation) <= set(hit.warnings))
+        cli_hit, = json.loads(self.sb("search", "0012", "--passages", "--source-id", "ambiguous", "--json"))["hits"]
+        self.assertTrue(set(limitation) <= set(cli_hit["warnings"]))
 
     def test_follow_evidence_to_the_cited_version(self):
         first = "## Grenze\n12 Minuten\n\n## Hinweis\nEins\n\n## Hinweis\nZwei"
@@ -560,6 +569,14 @@ class ReadingTest(unittest.TestCase):
                 cited = [f"knowflake://{identity}/{result.capture_id}/{p['passage_id']}"
                          for p in companion["passages"]]
                 self.assertEqual([bundle.resolve(c).text for c in cited], quotes)
+
+        # A fenced Markdown table example stays one coherent code passage, never table rows (D2, D9).
+        example = "```markdown\n| Code | Limit |\n| --- | --- |\n| 0012 | 12 |\n```"
+        reader = cast(Any, bundle)
+        reader.ingest(text="Example:\n\n" + example, title="Example", source_id="example")
+        hit, = reader.search("0012", passages=True, source_id="example").hits
+        evidence = reader.resolve(hit.citation)
+        self.assertEqual((evidence.text, evidence.row, evidence.table_passage_id), (example, None, None))
 
     def test_long_prose_prefers_sentence_then_word_boundaries(self):
         bundle = Bundle(self.vault)

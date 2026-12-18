@@ -660,9 +660,10 @@ def segment(text: str) -> tuple[list[dict], list[dict]]:
                 add(begin, end - 1, prose=False)
         else:
             texts = [lines[i][2] for i in block]
-            delimiter = next((k for k in range(1, len(texts)) if "|" in texts[k - 1] and "|" in texts[k]
-                              and TABLE_DELIMITER_RE.match(texts[k])), None)
-            prose = not (FENCE_RE.match(first) or first.lstrip().startswith("|") or delimiter is not None
+            fenced = FENCE_RE.match(first)  # A fenced example is coherent code, never table rows (D2, D9).
+            delimiter = None if fenced else next((k for k in range(1, len(texts)) if "|" in texts[k - 1]
+                                                  and "|" in texts[k] and TABLE_DELIMITER_RE.match(texts[k])), None)
+            prose = not (fenced or first.lstrip().startswith("|") or delimiter is not None
                          or first.startswith(("    ", "\t")))
             add(block[0], block[-1], prose)
             if delimiter is not None:  # Each line after the delimiter is one data row (D9, B19).
@@ -1301,6 +1302,9 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                 passage, limits = csv_table(item, supplied[item["path"]], digests[item["path"]])
                 passages.append(passage)
                 warnings += limits
+            if tables:  # Recheck locations with the CSV tables and rows, as the retained check does (D3).
+                body_only = mapping_warnings(passages[:-len(tables)], coverage)
+                warnings = [w for w in warnings if w not in body_only] + mapping_warnings(passages, coverage)
             renumber(passages)
             confirmed = source_id is not None  # Only an explicit selection confirms a move (D6/B17).
             if source_id is None and not new_source:

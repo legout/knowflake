@@ -47,6 +47,7 @@ from .common import (
     source_preferences,
     source_records,
     structured_capture,
+    table_limits,
 )
 
 PASSAGE_INSERT = ("INSERT INTO passages(rowid, path, anchor, kind, status, heading, body, aliases) "
@@ -408,13 +409,17 @@ class OutdatedIndexError(ValueError):
     """The index needs an explicitly authorized rebuild."""
 
 
-def capture_limits(vault: Path, rel: str) -> tuple[str, ...]:
+def capture_limits(vault: Path, rel: str, passage_id: str | None = None) -> tuple[str, ...]:
+    """Capture warnings, plus the row-association limitation of a CSV table hit (D9, D12)."""
     path = vault / rel
     try:
         stored = structured_capture(path, path.read_bytes())
     except (KnowflakeError, OSError) as exc:
         return (f"unusable capture: {exc}",)
-    return tuple(capture_warnings(stored)) if stored else ()
+    if not stored:
+        return ()
+    table = next((p for p in stored.passages if p["passage_id"] == passage_id and p.get("kind") == "table"), None)
+    return tuple(capture_warnings(stored) + (table_limits(path.parent, table) if table else []))
 
 
 def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
@@ -464,16 +469,17 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
                 "SELECT path, status, stale_after, verified FROM notes")}
             gone = {path for _, path, *_ in rows if not (vault / path).is_file()}
             visible = [row for row in rows if row[1] not in gone][:limit]
-            limits: dict[str, tuple[str, ...]] = {}
+            limits: dict[tuple[str, str], tuple[str, ...]] = {}
 
             def identity(rowid: int, path: str) -> dict:
                 citation, sid, cid = targets.get(rowid, (None, "", None))
                 if cid is None:
                     return {"citation": citation, "source_id": sid, "capture_id": cid}
-                if path not in limits:
-                    limits[path] = capture_limits(vault, path)
+                key = (path, (citation or "").rsplit("/", 1)[-1])
+                if key not in limits:
+                    limits[key] = capture_limits(vault, *key)
                 return {"citation": citation, "source_id": sid, "capture_id": cid,
-                        "preferred": preferences.get(sid) == cid, "warnings": limits[path]}
+                        "preferred": preferences.get(sid) == cid, "warnings": limits[key]}
 
             hits = [hit(path, kind, snippet, *states.get(path, ("", "", "")),
                         heading=heading, anchor=anchor or None, partial=partial, **identity(rowid, path))
