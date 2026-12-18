@@ -52,7 +52,9 @@ hit carries `preferred` and `warnings`; a search miss scoped with
 `--source-id` or `--capture-id` lists the searched captures' known coverage
 limits in `warnings`, so a miss is not taken as absence from the source. The
 plain `search` miss keeps exit 1 and prints those limits as
-`searched capture limit:` lines; `--json` exits 0 with an empty `hits` list.
+`searched capture limit:` lines; `--json` exits 0 with an empty `hits` list. A broken preference (missing,
+unusable or unfinished preferred capture) is an error, not a miss: `--json`
+exits 1 with code `broken_preference`.
 
 `lint --share` examines staged files, not Git history, secrets in prose or
 distribution rights. It is not permission to share. For safeguards on

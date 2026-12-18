@@ -447,7 +447,7 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
         if passages:
             has_targets = bool(con.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'passage_targets'").fetchone())
-            preferences = source_preferences(vault)
+            preferences = source_preferences(vault, current=capture_id is None and not history)
             if (source_id is not None or capture_id is not None or preferences) and not has_targets:
                 raise OutdatedIndexError("index.db has an older layout without source identities")
             targets = {row[0]: row[1:] for row in con.execute(
@@ -457,7 +457,7 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
                 more = ((CAPTURE_FILTER, capture_id),)
             elif not history:
                 older = sorted({cid for _, sid, cid in targets.values()
-                                if sid in preferences and cid != preferences[sid]})
+                                if cid is not None and sid in preferences and cid != preferences[sid]})
                 more = ((HISTORY_FILTER, json.dumps(older)),) if older else ()
             rows, unavailable = passage_hits(con, query, show_all, personal, raw, source_id, more)
             states = {p: (status, stale, verified) for p, status, stale, verified in con.execute(

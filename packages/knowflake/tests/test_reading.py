@@ -166,6 +166,9 @@ class ReadingTest(unittest.TestCase):
 
     def test_edition_preference_history_and_source_navigation_survive_rebuild(self):
         bundle = cast(Any, Bundle(self.vault))
+        # A supported legacy capture under the same source ID stays searchable beside the editions.
+        bundle.capture("Manual notes", "Red: legacy note", source="https://example.org/manual",
+                       source_id="manual")
         original = self.root / "manual.txt"
         original.write_text("1. Blue: 12 minutes", encoding="utf-8")
         a = bundle.ingest(original, title="Manual", source_id="manual", edition="A")
@@ -178,6 +181,9 @@ class ReadingTest(unittest.TestCase):
         current, = bundle.search("Blue", passages=True, source_id="manual").hits
         self.assertEqual(bundle.resolve(current.citation).text, "1. Blue: 12 minutes")
         self.assertEqual(json.loads(record.read_text())["preferred_capture_id"], a.capture_id)
+        legacy, = bundle.search("Red", passages=True, source_id="manual").hits
+        self.assertIsNone(legacy.capture_id)
+        self.assertEqual(bundle.search("unrelated-token", passages=True).hits, [])
 
         bundle.promote(b.capture_id)
         original.write_text("1. Blue: 12 minutes", encoding="utf-8")
@@ -219,6 +225,21 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual(reopened.resolve(current.citation).text, "1. Blue: 15 minutes")
         cli = json.loads(self.sb("search", "Blue", "--passages", "--source-id", "manual", "--history", "--json"))
         self.assertEqual({h["citation"] for h in cli["hits"]}, before)
+
+        # A preference whose capture is gone is an error, never a miss or a fallback to A or C.
+        import shutil
+        shutil.rmtree((self.vault / b.path).parent)
+        reopened.index()
+        for scope in ({"source_id": "manual"}, {}):
+            with self.assertRaises(KnowflakeError) as broken:
+                reopened.search("Blue", passages=True, **scope)
+            self.assertEqual(broken.exception.code, "broken_preference")
+        failed = subprocess.run(["knowflake", "--vault", str(self.vault), "search", "Blue", "--passages",
+                                 "--source-id", "manual", "--json"], capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(json.loads(failed.stdout)["code"], "broken_preference")
+        self.assertEqual(reopened.resolve(saved).text, "1. Blue: 12 minutes")
+        self.assertEqual(len(reopened.search("Blue", passages=True, source_id="manual", history=True).hits), 2)
 
     def test_source_inspection_and_promotion_on_python_and_cli(self):
         bundle = cast(Any, Bundle(self.vault))

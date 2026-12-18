@@ -658,6 +658,20 @@ def coverage_gaps(coverage: dict | None) -> list[str]:
     return ["page count unknown; coverage cannot be confirmed complete"] if status else []
 
 
+def mapping_warnings(passages: Sequence[dict], coverage: dict | None) -> list[str]:
+    """Inconsistent or incomplete passage locations of a supplied mapping (D3)."""
+    warnings = []
+    unlocated = sum("locations" not in p for p in passages)
+    if unlocated:
+        warnings.append(f"{unlocated} of {len(passages)} passage(s) have no supplied original location")
+    status = {p["pdf_page"]: p["status"] for p in (coverage or {}).get("pages", [])}
+    empty = sorted({loc.get("pdf_page") for p in passages for loc in p.get("locations", ())
+                    if status.get(loc.get("pdf_page")) in ("blank", "failed")})
+    if empty:
+        warnings.append(f"text mapped to page(s) {page_list(empty)} reported blank or failed")
+    return warnings
+
+
 def capture_warnings(stored: StructuredCapture) -> list[str]:
     """Scope and coverage limits a capture keeps in every current result, preferred or not (D4).
     No warning means the capture is accounted for and may become preferred automatically."""
@@ -665,6 +679,8 @@ def capture_warnings(stored: StructuredCapture) -> list[str]:
     warnings = {"excerpt": ["excerpt: coverage of the source is partial"],
                 "full": []}.get(scope, [f"scope {scope}: coverage cannot be confirmed complete"])
     warnings += coverage_gaps(stored.coverage)
+    if stored.coverage is not None or any("locations" in p for p in stored.passages):  # A mapping was supplied.
+        warnings += mapping_warnings(stored.passages, stored.coverage)
     paginated = Path(stored.fields.get("original_name", "x.txt")).suffix.lower() not in TEXT_ORIGINALS
     if scope == "full" and paginated and not (stored.coverage or {}).get("page_count"):
         warnings.append("no page coverage supplied for a paginated original; coverage cannot be confirmed complete")
@@ -763,13 +779,33 @@ def source_info(vault: Path, record: Path) -> SourceInfo:
                       tuple(captures))
 
 
-def source_preferences(vault: Path) -> dict[str, str]:
-    """source_id -> preferred capture UUID of every visible source. An unsupported record is reported."""
+INTAKE_MARKER = ".intake-incomplete"  # In a capture folder until its intake finished (D4, D5).
+
+
+def source_preferences(vault: Path, current: bool = False) -> dict[str, str]:
+    """source_id -> preferred capture UUID of every visible source. An unsupported record is reported.
+    `current`: the preferences are used for current lookup, so a preference whose capture is missing,
+    unusable, another source's or unfinished is an error, never a fallback to another capture (B17)."""
     found = {}
     for record in source_records(vault):
         data = read_record(record.read_bytes(), "source")
-        if isinstance(data.get("preferred_capture_id"), str):
-            found[str(data.get("source_id"))] = data["preferred_capture_id"]
+        preferred = data.get("preferred_capture_id")
+        if not isinstance(preferred, str):
+            continue
+        sid = str(data.get("source_id"))
+        if current:
+            capture = record.parent / preferred / "capture.md"
+            try:
+                stored = (structured_capture(capture, capture.read_bytes())
+                          if UUID_RE.fullmatch(preferred) and not capture.parent.is_symlink()
+                          and visible_source(vault, capture) and capture.is_file() else None)
+            except (KnowflakeError, OSError):
+                stored = None
+            if (stored is None or stored.capture_id != preferred or stored.source_id != sid
+                    or (capture.parent / INTAKE_MARKER).exists()):
+                raise KnowflakeError("broken_preference", f"the preferred capture of source {sid!r} is "
+                                     "missing, unusable or unfinished; promote an available capture")
+        found[sid] = preferred
     return found
 
 def _mask_fenced_code(text: str) -> tuple[list[str], bool]:

@@ -65,12 +65,18 @@ for the full keyword arguments.
 
 The first capture whose scope is `full` and whose expected content is
 accounted for becomes preferred automatically if the source has none. An
-excerpt, a capture of unknown scope or one with coverage gaps becomes
+excerpt, a capture of unknown scope, one with coverage gaps or one whose
+mapping is inconsistent (passages without locations, or text mapped to a page
+reported blank or failed) becomes
 preferred only through `promote`, and keeps its warnings afterwards. A later
 edition, corrected reading copy or complete intake never changes an existing
 preference. Promotion changes ordinary current lookup, never a saved
 citation: `resolve` returns the cited capture with `preferred` false when it
-is historical. `index()` regenerates each source's overview in
+is historical. Current passage search raises `KnowflakeError` with
+`broken_preference` when a source's preferred capture is missing, unusable,
+belongs to another source or did not finish intake; it never substitutes
+another capture. `history=True`, `capture_id=` and `resolve` are unaffected.
+`index()` regenerates each source's overview in
 `sources/<source-id>/index.md`, linking every capture with its edition and
 preference, from `source.json` and the captures.
 

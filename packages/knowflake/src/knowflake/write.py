@@ -21,6 +21,7 @@ from .common import (
     ACTOR,
     ATX_HEADING_RE,
     FRONTMATTER_FIELD,
+    INTAKE_MARKER,
     LANGUAGE_RE,
     PAGE_FOLDERS,
     RESERVED,
@@ -48,11 +49,11 @@ from .common import (
     format_markdown_body,
     is_bundle,
     markdown_link,
+    mapping_warnings,
     markdown_outside_code,
     md_links,
     note_files,
     now_utc,
-    page_list,
     parse_instant,
     parse_note,
     portable_address,
@@ -973,18 +974,7 @@ def locate(passages: list[dict], mapping: dict) -> list[str]:
                     found.append(dict(location))
         if found:
             passage["locations"] = found
-    warnings = []
-    unlocated = sum("locations" not in p for p in passages)
-    if unlocated:
-        warnings.append(f"{unlocated} of {len(passages)} passage(s) have no supplied original location")
-    coverage = mapping.get("coverage", {})
-    status = {p["pdf_page"]: p["status"] for p in coverage.get("pages", [])}
-    warnings += coverage_gaps(coverage)
-    empty = sorted({loc["pdf_page"] for item in items for loc in item["locations"]
-                    if status.get(loc.get("pdf_page")) in ("blank", "failed")})
-    if empty:
-        warnings.append(f"text mapped to page(s) {page_list(empty)} reported blank or failed")
-    return warnings
+    return coverage_gaps(mapping.get("coverage")) + mapping_warnings(passages, mapping.get("coverage"))
 
 
 def archive_bytes(vault: Path, original: Path, digest: str) -> Path:
@@ -1053,9 +1043,6 @@ def source_candidates(vault: Path, address: str, body_hash: str, digest: str) ->
     return dict(sorted(found.items()))
 
 
-INTAKE_MARKER = ".intake-incomplete"
-
-
 def write_record(record: Path, data: dict) -> None:
     atomic_write_bytes(record, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
 
@@ -1063,13 +1050,14 @@ def write_record(record: Path, data: dict) -> None:
 def finish_intake(vault: Path, record: Path, folder: Path, stored: StructuredCapture) -> bool:
     """Mark a searchable capture's intake finished. Without a preference, the first capture that is
     full and accounted for becomes preferred (D4); an existing preference is never displaced.
-    Returns whether the capture is preferred."""
-    (folder / INTAKE_MARKER).unlink(missing_ok=True)
+    Returns whether the capture is preferred. The intake marker goes last, so a stop while writing
+    the record or overview leaves the capture unfinished: not promotable, not current (D4, D5)."""
     data = read_record(record.read_bytes(), "source")
     if "preferred_capture_id" not in data and not capture_warnings(stored):
         data["preferred_capture_id"] = stored.capture_id
         write_record(record, data)
-        refresh_source_overview(vault, record.parent)
+    refresh_source_overview(vault, record.parent)
+    (folder / INTAKE_MARKER).unlink(missing_ok=True)
     return data.get("preferred_capture_id") == stored.capture_id
 
 

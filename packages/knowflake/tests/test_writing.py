@@ -332,6 +332,39 @@ class WritingTest(unittest.TestCase):
         digest = hashlib.sha256(original.read_bytes()).hexdigest()
         self.assertEqual(len(list((self.vault / "_raw" / "sha256" / digest).glob("original.*"))), 1)
 
+        # Finalization (source record, then overview) is part of intake: a stop there keeps the guard.
+        notes = self.root / "notes.md"
+        notes.write_text("Final dependable notes", encoding="utf-8")
+        for sid, stage in (("record-stop", "source.json"), ("overview-stop", "index.md")):
+            folder = self.vault / "sources" / sid
+
+            def fail_finalization(src, dst, folder=folder, stage=stage):
+                # The record is created without os.replace; the overview only after the preference.
+                record = folder / "source.json"
+                if Path(dst) == folder / stage and (stage == "source.json" or record.exists()
+                                                    and "preferred_capture_id" in json.loads(record.read_text())):
+                    raise OSError("simulated full disk during finalization")
+                return real_replace(src, dst)
+
+            with patch("os.replace", side_effect=fail_finalization):
+                stopped_at = bundle.ingest(notes, title="Notes", source_id=sid)  # type: ignore[call-arg]
+            self.assertEqual(stopped_at.status, "incomplete")
+            pending_id = stopped_at.capture_id
+            with self.assertRaises(ValueError):
+                cast(Any, bundle).promote(pending_id)
+            if stage == "index.md":  # A preference to an unfinished capture is not current.
+                with self.assertRaises(ValueError):
+                    bundle.search("dependable", passages=True, source_id=sid)
+            retry = bundle.ingest(notes, title="Notes", source_id=sid)  # type: ignore[call-arg]
+            self.assertEqual((retry.status, retry.capture_id, retry.preferred), ("reused", pending_id, True))
+            overview = (folder / "index.md").read_text()
+            self.assertIn(f"Preferred capture: `{pending_id}`", overview)
+            self.assertNotIn("not found", overview)
+            hit, = bundle.search("dependable", passages=True, source_id=sid).hits
+            assert hit.citation is not None
+            self.assertEqual(bundle.resolve(hit.citation).text, "Final dependable notes")
+            cast(Any, bundle).promote(pending_id)
+
     def test_original_availability_and_explicit_verification(self):
         bundle = cast(Any, Bundle.init(self.vault))
         original = self.root / "manual.pdf"
@@ -478,6 +511,28 @@ class WritingTest(unittest.TestCase):
         cli = json.loads(self.cli("search", "Blue", "--passages", "--source-id", "manual", "--json"))
         self.assertEqual(cli["hits"][0]["citation"], hit.citation)
         self.assertEqual(bundle.resolve(hit.citation).text, "1. Blue: 12 minutes")
+
+        # Confirmed blank pages without contradictory text are accounted for: preferred at once.
+        consistent = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                   title="Manual", source_id="consistent")
+        self.assertTrue(consistent.preferred)
+        # Text mapped to a page reported blank is an inconsistent mapping: kept, never automatic.
+        data = json.loads(mapping.read_text())
+        data["items"][0]["locations"] = [{"pdf_page": 1}]
+        mapping.write_text(json.dumps(data), encoding="utf-8")
+        contradicted = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                     title="Manual", source_id="contradicted")
+        self.assertFalse(contradicted.preferred)
+        mismatch = [w for w in contradicted.warnings if "blank" in w]
+        self.assertTrue(mismatch)
+        self.assertNotIn("preferred_capture_id",
+                         json.loads((self.vault / "sources" / "contradicted" / "source.json").read_text()))
+        bundle.promote(contradicted.capture_id)
+        inspected, = bundle.source("contradicted").captures
+        self.assertTrue(set(mismatch) <= set(inspected.warnings))
+        hit, = bundle.search("Blue", passages=True, source_id="contradicted").hits
+        self.assertTrue(set(mismatch) <= set(hit.warnings))
+        self.assertIn(mismatch[0], self.cli("source", "contradicted"))
 
     def test_retry_after_archive_and_capture_publication_interruptions(self):
         for stage in ("archive", "capture"):
