@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -83,6 +85,136 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual(duplicate.heading, "Hinweis")
         self.assertIn("Zwei", duplicate.snippet)
         self.assertIsNone(duplicate.anchor)
+
+    def citation_fixture(self):
+        bundle = Bundle(self.vault)
+        a = bundle.ingest(text="## Limits\n\nBlue: 12 minutes", title="Manual", source_id="manual", edition="A")
+        b = bundle.ingest(text="## Limits\n\nBlue: 15 minutes", title="Manual", source_id="manual", edition="B")
+        hit, = bundle.search("Blue", passages=True, capture_id=a.capture_id).hits
+        assert hit.citation is not None
+        page = bundle.page("reference", "Recommendation", "Original wording.", related=[a.path]).path
+        destination = os.path.relpath(self.vault / a.path, (self.vault / page).parent)
+        link = f'[Manual A]({destination} "{hit.citation}")'
+        return bundle, a, b, hit.citation, page, destination, link
+
+    def set_page_link(self, page, link):
+        path = self.vault / page
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace("Original wording.", f"Original wording. {link}"), encoding="utf-8")
+
+    def test_generated_citation_survives_page_read_and_promotion(self):
+        bundle, a, b, citation, page, _, _ = self.citation_fixture()
+        link = cast(Any, bundle).cite(citation, from_page=page)
+        match = re.fullmatch(r'\[[^\]]+\]\(([^\s]+) "([^"]+)"\)', link)
+        self.assertIsNotNone(match, link)
+        assert match is not None
+        destination, title = match.groups()
+        self.assertEqual(title, citation)
+        self.assertFalse(Path(destination.split("#", 1)[0]).is_absolute())
+        self.assertEqual(((self.vault / page).parent / destination.split("#", 1)[0]).resolve(),
+                         (self.vault / a.path).resolve())
+        plain = self.sb("cite", citation, "--from-page", page).strip()
+        self.assertEqual(plain, link)
+        result = json.loads(self.sb("cite", citation, "--from-page", page, "--json"))
+        def values(value):
+            if isinstance(value, dict):
+                return [item for child in value.values() for item in values(child)]
+            if isinstance(value, list):
+                return [item for child in value for item in values(child)]
+            return [value]
+        self.assertIn(link, values(result))
+        self.set_page_link(page, link)
+        bundle.promote(b.capture_id)
+        document = bundle.read(page)
+        self.assertIn("Original wording.", document.body)
+        self.assertIn(citation, document.citations)
+        evidence = cast(Any, bundle.resolve(citation))
+        self.assertEqual((evidence.path, evidence.text, evidence.preferred),
+                         (a.path, "Blue: 12 minutes", False))
+        self.assertEqual(json.loads(self.sb("evidence", citation, "--json"))["text"], "Blue: 12 minutes")
+        self.assertIn(page, bundle.impact(a.path))
+        self.assertNotIn(page, bundle.impact(b.path))
+
+    def test_bound_link_is_not_replaced_by_path_or_preference(self):
+        bundle, a, b, citation, page, destination, link = self.citation_fixture()
+        self.set_page_link(page, link)
+        bundle.promote(b.capture_id)
+        page_file = self.vault / page
+        original = page_file.read_text(encoding="utf-8")
+        other = os.path.relpath(self.vault / b.path, page_file.parent)
+        page_file.write_text(original.replace(link, link.replace(destination, other)), encoding="utf-8")
+        self.assertIn(citation, bundle.read(page).citations)
+        self.assertEqual(bundle.resolve(citation).text, "Blue: 12 minutes")
+        self.assertNotIn(page, bundle.impact(b.path))
+
+    def test_unknown_bound_uri_cannot_fall_back_to_file(self):
+        bundle, _, b, citation, page, _, link = self.citation_fixture()
+        self.set_page_link(page, link)
+        bundle.promote(b.capture_id)
+        page_file = self.vault / page
+        original = page_file.read_text(encoding="utf-8")
+        unknown = citation.rsplit("/", 1)[0] + "/p999999"
+        page_file.write_text(original.replace(citation, unknown), encoding="utf-8")
+        self.assertIn(unknown, bundle.read(page).citations)
+        with self.assertRaises(ValueError):
+            bundle.resolve(unknown)
+        result = subprocess.run(["knowflake", "--vault", str(self.vault), "evidence", unknown, "--json"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Blue: 15 minutes", result.stdout + result.stderr)
+        self.assertNotIn(page, bundle.impact(b.path))
+
+    def test_foreign_bundle_uri_does_not_expose_or_substitute_evidence(self):
+        bundle, _, _, _, page, destination, _ = self.citation_fixture()
+        foreign = Bundle.init(self.root / "foreign")
+        foreign.ingest(text="Private foreign marker", title="Foreign", source_id="foreign")
+        hit, = foreign.search("foreign", passages=True, source_id="foreign").hits
+        assert hit.citation is not None
+        self.set_page_link(page, f'[Manual]({destination} "{hit.citation}")')
+        self.assertIn(hit.citation, bundle.read(page).citations)
+        with self.assertRaises(ValueError):
+            bundle.resolve(hit.citation)
+        result = subprocess.run(["knowflake", "--vault", str(self.vault), "evidence", hit.citation, "--json"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Private foreign marker", result.stdout + result.stderr)
+        self.assertNotIn("Blue: 12 minutes", result.stdout + result.stderr)
+
+    def test_stale_bound_link_resolves_moved_capture(self):
+        bundle, a, _, citation, page, _, link = self.citation_fixture()
+        self.set_page_link(page, link)
+        old = self.vault / a.path
+        moved = old.parent.parent / "relocated" / old.parent.name
+        moved.parent.mkdir()
+        shutil.move(str(old.parent), moved)
+        new_path = (moved / old.name).relative_to(self.vault).as_posix()
+        self.assertIn(citation, bundle.read(page).citations)
+        evidence = bundle.resolve(citation)
+        self.assertEqual((evidence.path, evidence.text), (new_path, "Blue: 12 minutes"))
+        self.assertIn(page, bundle.impact(new_path))
+
+    def test_stripping_title_removes_evidence_on_managed_revision(self):
+        bundle, a, b, citation, page, destination, link = self.citation_fixture()
+        self.set_page_link(page, link)
+        current = bundle.read(page)
+        stripped = current.body.replace(link, f"[Manual A]({destination})")
+        replacement_hit, = bundle.search("Blue", passages=True, capture_id=b.capture_id).hits
+        assert replacement_hit.citation is not None
+        replaced = current.body.replace(citation, replacement_hit.citation)
+        for changed in (stripped, replaced):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                bundle.page("reference", current.title, changed, related=current.related,
+                            expect_sha256=current.sha256, reason="Edit wording")
+        file = self.vault / page
+        file.write_text(file.read_text(encoding="utf-8").replace(link, f"[Manual A]({destination})"),
+                        encoding="utf-8")
+        stripped_page = bundle.read(page)
+        self.assertNotIn(citation, stripped_page.citations)
+        self.assertEqual(bundle.resolve(a.path + "#limits").text, "Blue: 12 minutes")
+        self.assertEqual(bundle.resolve(a.path).text, "## Limits\n\nBlue: 12 minutes")
+        file.write_text(file.read_text(encoding="utf-8").replace(
+            f"[Manual A]({destination})", f'[Manual A]({destination} "An ordinary title")'), encoding="utf-8")
+        self.assertNotIn(citation, bundle.read(page).citations)
 
     def test_structured_passages_keep_occurrence_identity_across_rebuild(self):
         text = ("# System\n\n## Limits\n\n1. Blue: 12 minutes\n\n1. Identical item\n\n"
