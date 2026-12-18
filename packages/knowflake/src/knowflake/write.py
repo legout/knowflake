@@ -1218,6 +1218,7 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
             for passage in passages:
                 if passage["kind"] == "figure" and "path" in passage:
                     passage["sha256"] = digests[passage["path"]]
+            confirmed = source_id is not None  # Only an explicit selection confirms a move (D6/B17).
             if source_id is None and not new_source:
                 repeats = sorted(r.parent.name for r in source_records(vault) if exact_repeat(r.parent) is not None)
                 if len(repeats) == 1:
@@ -1243,7 +1244,8 @@ def _ingest(vault: Path, path: Path | None = None, *, text: str | None = None, r
                 repeat = exact_repeat(source_dir, moved=True)
                 if repeat is not None:
                     capture, stored = repeat
-                    record_move(record, existing)  # A location change alone keeps the capture (D5).
+                    if confirmed:  # A location change alone keeps the capture (D5).
+                        record_move(record, existing)
                     rel = capture.relative_to(vault).as_posix()
                     published = (stored.capture_id, rel)
                     if archive and original is not None:  # Restores a lost copy; never a second one.
