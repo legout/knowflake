@@ -23,10 +23,12 @@ from .common import (
     PASSAGE_COLUMNS,
     TARGETS_DDL,
     TRIGRAM_DDL,
+    KnowflakeError,
     _mask_fenced_code,
     actor_kinds,
     atomic_write_text,
     bundle_id,
+    capture_warnings,
     connect,
     db_path,
     fts_layout,
@@ -41,6 +43,10 @@ from .common import (
     passage_layout,
     replaced_captures,
     require_complete,
+    source_info,
+    source_preferences,
+    source_records,
+    structured_capture,
 )
 
 PASSAGE_INSERT = ("INSERT INTO passages(rowid, path, anchor, kind, status, heading, body, aliases) "
@@ -107,11 +113,45 @@ def fts_query(query: str, raw: bool) -> str:
     terms = [term for term in query.split() if re.search(r"\w", term)]
     return " OR ".join('"' + term.replace('"', '""') + '"' for term in terms) or '""'
 
+def source_overview(vault: Path, index: Path) -> list[str]:
+    """B8: navigation to every capture of a source in its directory index; not a search hit or citation."""
+    record = index.parent / "source.json"
+    if record not in source_records(vault):
+        return []
+    try:
+        info = source_info(vault, record)
+    except KnowflakeError as exc:
+        return ["## Source", "", f"_The source record cannot be read ({exc.code})._", ""]
+    preferred = next((c for c in info.captures if c.preferred), None)
+    lines = ["## Source", "", f"- Title: {info.title}", f"- Source ID: `{info.source_id}`"]
+    lines += [f"- Address: <{a['address']}>{'' if a.get('current') else ' (former)'}"
+              for a in info.addresses if isinstance(a.get("address"), str)]
+    lines.append(f"- Preferred capture: `{info.preferred_capture_id}`" + ("" if preferred else " (not found)")
+                 if info.preferred_capture_id else "- Preferred capture: none; every capture is searchable")
+    lines += ["", "## Captures", ""]
+    for c in info.captures:
+        label = " · ".join(filter(None, (c.edition and f"edition {c.edition}", c.captured_at, c.scope,
+                                         "preferred" if c.preferred else "not preferred")))
+        lines.append(f"- {markdown_link(index, vault / c.path, c.title or c.capture_id)} — {label}")
+        lines += [f"  - Warning: {w}" for w in c.warnings]
+    if not info.captures:
+        lines.append("_No captures yet._")
+    return [*lines, ""]
+
+
+def refresh_source_overview(vault: Path, source_dir: Path) -> None:
+    """Rewrite one source's generated overview after its record changed, without a full rebuild."""
+    index = source_dir / "index.md"
+    text = render_index(vault, source_dir, index_catalog(vault))
+    if not index.exists() or index.read_text(encoding="utf-8", errors="replace") != text:
+        atomic_write_text(index, text)
+
+
 def index_block(vault: Path, directory: Path, catalog: dict[Path, list[dict]]) -> str:
     index = directory / "index.md"
     notes = catalog[directory]
     children = [path for path in catalog if path.parent == directory]
-    lines = [INDEX_START, "## Documents", ""]
+    lines = [INDEX_START, *source_overview(vault, index), "## Documents", ""]
     special = [f"- {markdown_link(index, vault / 'schema.md', 'Wiki schema')}"] if directory == vault else []
     if notes or special:
         lines.extend(special)
@@ -274,25 +314,32 @@ def fallback_terms(query: str) -> list[str]:
 
 PERSONAL_FILTER = " AND (? OR p.path NOT LIKE 'personal/%')"
 SOURCE_FILTER = " AND p.rowid IN (SELECT rowid FROM passage_targets WHERE source_id = ?)"
+CAPTURE_FILTER = " AND p.rowid IN (SELECT rowid FROM passage_targets WHERE capture_id = ?)"
+# Captures of a source with a preference other than that preference; a JSON array of capture IDs.
+HISTORY_FILTER = (" AND p.rowid NOT IN (SELECT rowid FROM passage_targets"
+                  " WHERE capture_id IN (SELECT value FROM json_each(?)))")
 
 
 def passage_hits(con: sqlite3.Connection, query: str, show_all: bool, personal: bool,
-                 raw: bool, source_id: str | None = None) -> tuple[list[tuple], bool]:
+                 raw: bool, source_id: str | None = None,
+                 more: tuple[tuple[str, object], ...] = ()) -> tuple[list[tuple], bool]:
     """(rows, fallback_unavailable), unlimited. Rows: (rowid, path, anchor, kind, heading, snippet, partial).
 
     Terms match independently, as in page search. Regular matches come first, ranked as FTS5
     ranks them; an identifier counts for a passage only where it occurs literally in its
     heading, text or aliases, and those passages precede ones matched only by a plain word. Every plain word without a regular match under the same filters
     is then looked up as a partial word in the trigram table; those passages follow.
-    Duplicates are removed by rowid. `source_id` scopes every one of these steps.
+    Duplicates are removed by rowid. `source_id` and the `more` (SQL, value) filters scope every one
+    of these steps.
     """
-    filters: tuple = (show_all, personal)
+    if source_id is not None:
+        more = ((SOURCE_FILTER, source_id), *more)
+    filters: tuple = (show_all, personal, *(value for _, value in more))
+    extra = "".join(sql for sql, _ in more)
 
     def scoped(sql: str) -> str:
-        return sql.replace(PERSONAL_FILTER, PERSONAL_FILTER + SOURCE_FILTER) if source_id is not None else sql
+        return sql.replace(PERSONAL_FILTER, PERSONAL_FILTER + extra)
 
-    if source_id is not None:
-        filters += (source_id,)
     rows = [(*row, False) for row in con.execute(scoped(PASSAGE_SEARCH), (fts_query(query, raw), *filters))]
     codes = [] if raw else exact_terms(query)
     if codes:
@@ -342,28 +389,47 @@ class SearchHit:
     citation: str | None = None
     source_id: str = ""
     capture_id: str | None = None
+    preferred: bool = False
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass
 class SearchResult:
+    """`warnings`: on a passage miss scoped to a source or capture, the known coverage limits of
+    the searched captures; a miss is not evidence that the source lacks the information (D3)."""
     hits: list[SearchHit]
     fallback_unavailable: bool = False
     missing: tuple[str, ...] = ()
     hidden: int = 0
+    warnings: tuple[str, ...] = ()
 
 
 class OutdatedIndexError(ValueError):
     """The index needs an explicitly authorized rebuild."""
 
 
+def capture_limits(vault: Path, rel: str) -> tuple[str, ...]:
+    path = vault / rel
+    try:
+        stored = structured_capture(path, path.read_bytes())
+    except (KnowflakeError, OSError) as exc:
+        return (f"unusable capture: {exc}",)
+    return tuple(capture_warnings(stored)) if stored else ()
+
+
 def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
-                  raw: bool, personal: bool, passages: bool, source_id: str | None = None) -> SearchResult:
+                  raw: bool, personal: bool, passages: bool, source_id: str | None = None,
+                  capture_id: str | None = None, history: bool = False) -> SearchResult:
+    """Passage search uses each source's preferred capture only, unless `history` includes all
+    captures or `capture_id` targets one regardless of preference (D4, D12)."""
     require_complete(vault)
     bundle_id(vault)  # An unsupported bundle record is reported, never searched around.
     if limit < 1:
         raise ValueError("--limit must be at least 1")
     if source_id is not None and not passages:
         raise ValueError("--source-id needs --passages")
+    if (capture_id is not None or history) and not passages:
+        raise ValueError("--capture-id and --history need --passages")
     db = db_path(vault)
     indexed = db.stat().st_mtime_ns
     now = dt.datetime.now(dt.timezone.utc)
@@ -381,21 +447,49 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
         if passages:
             has_targets = bool(con.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'passage_targets'").fetchone())
-            if source_id is not None and not has_targets:
+            preferences = source_preferences(vault)
+            if (source_id is not None or capture_id is not None or preferences) and not has_targets:
                 raise OutdatedIndexError("index.db has an older layout without source identities")
-            rows, unavailable = passage_hits(con, query, show_all, personal, raw, source_id)
             targets = {row[0]: row[1:] for row in con.execute(
                 "SELECT rowid, citation, source_id, capture_id FROM passage_targets")} if has_targets else {}
+            more: tuple[tuple[str, object], ...] = ()
+            if capture_id is not None:
+                more = ((CAPTURE_FILTER, capture_id),)
+            elif not history:
+                older = sorted({cid for _, sid, cid in targets.values()
+                                if sid in preferences and cid != preferences[sid]})
+                more = ((HISTORY_FILTER, json.dumps(older)),) if older else ()
+            rows, unavailable = passage_hits(con, query, show_all, personal, raw, source_id, more)
             states = {p: (status, stale, verified) for p, status, stale, verified in con.execute(
                 "SELECT path, status, stale_after, verified FROM notes")}
             gone = {path for _, path, *_ in rows if not (vault / path).is_file()}
             visible = [row for row in rows if row[1] not in gone][:limit]
+            limits: dict[str, tuple[str, ...]] = {}
+
+            def identity(rowid: int, path: str) -> dict:
+                citation, sid, cid = targets.get(rowid, (None, "", None))
+                if cid is None:
+                    return {"citation": citation, "source_id": sid, "capture_id": cid}
+                if path not in limits:
+                    limits[path] = capture_limits(vault, path)
+                return {"citation": citation, "source_id": sid, "capture_id": cid,
+                        "preferred": preferences.get(sid) == cid, "warnings": limits[path]}
+
             hits = [hit(path, kind, snippet, *states.get(path, ("", "", "")),
-                        heading=heading, anchor=anchor or None, partial=partial,
-                        **dict(zip(("citation", "source_id", "capture_id"),
-                                   targets.get(rowid, (None, "", None)), strict=True)))
+                        heading=heading, anchor=anchor or None, partial=partial, **identity(rowid, path))
                     for rowid, path, anchor, kind, heading, snippet, partial in visible]
-            return SearchResult(hits, unavailable, tuple(sorted(gone)))
+            warnings: tuple[str, ...] = ()
+            if not hits and (source_id is not None or capture_id is not None):
+                current = preferences.get(source_id or "")
+                searched = {(cid, sid) for _, sid, cid in targets.values() if cid is not None
+                            and (capture_id is None and sid == source_id
+                                 and (history or current is None or cid == current) or cid == capture_id)}
+                paths = sorted({row[0] for row in con.execute(
+                    "SELECT DISTINCT p.path FROM passage_targets t JOIN passages p ON p.rowid = t.rowid"
+                    " WHERE t.capture_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(cid for cid, _ in searched)),))})
+                warnings = tuple(dict.fromkeys(w for path in paths for w in capture_limits(vault, path)))
+            return SearchResult(hits, unavailable, tuple(sorted(gone)), warnings=warnings)
 
         match = fts_query(query, raw)
         hits = [hit(path, note_kind({"path": path, "type": ntype}), snippet, status, stale, verified,
@@ -413,9 +507,10 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
 
 def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
                raw: bool = False, personal: bool = False, passages: bool = False,
-               source_id: str | None = None) -> int:
+               source_id: str | None = None, capture_id: str | None = None, history: bool = False) -> int:
     try:
-        result = search_bundle(vault, query, limit, show_all, raw, personal, passages, source_id)
+        result = search_bundle(vault, query, limit, show_all, raw, personal, passages, source_id,
+                               capture_id, history)
     except FileNotFoundError:
         print(f"[knowflake] No search index yet; an authorized `index` run creates it. Meanwhile: {grep_hint(vault, query)}")
         return 1
@@ -436,12 +531,15 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
         status = item.status if item.status != "stable" else ""
         if passages:
             marks = [item.kind, item.verification, status, "STALE" if item.stale else "",
-                     "newer than index" if item.newer_than_index else "", "partial word" if item.partial else ""]
+                     "newer than index" if item.newer_than_index else "", "partial word" if item.partial else "",
+                     "not preferred" if item.capture_id and not item.preferred else ""]
             where = (f"{vault / item.path}  {item.citation}" if item.citation
                      else f"{vault / item.path}#{item.anchor}" if item.anchor
                      else f"{vault / item.path}  (no unique anchor; not citable)")
             print(f"{where}\n    {item.heading or '(text before the first heading)'}  "
                   f"[{' '.join(m for m in marks if m)}]\n    …{item.snippet}…")
+            for warning in item.warnings:
+                print(f"    warning: {warning}")
         else:
             meta = " ".join(x for x in (item.note_type, item.verification, status, item.tags) if x)
             stale = " [STALE]" if item.stale else ""
@@ -450,6 +548,8 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
         return 0
     if passages:
         print(f"[knowflake] No passages match {query!r}.")
+        for warning in result.warnings:
+            print(f"[knowflake] searched capture limit: {warning}")
     else:
         extra = f" ({result.hidden} deprecated entries hidden; use --all to show them)" if result.hidden else ""
         print(f"[knowflake] No matches for {query!r}.{extra}")

@@ -524,6 +524,7 @@ class StructuredCapture:
     body: bytes
     sections: dict[int, dict]
     passages: list[dict]
+    coverage: dict | None = None
 
     def text(self, item: dict) -> str:
         start, end = item["byte_range"]
@@ -625,7 +626,151 @@ def structured_capture(path: Path, data: bytes) -> StructuredCapture | None:
             raise damaged("invalid passage")
         ids.add(pid)
     title = head.group(2).decode("utf-8", errors="replace")
-    return StructuredCapture(capture_id, fields.get("source_id", ""), title, fields, body, by_id, passages)
+    coverage = record.get("coverage")
+    return StructuredCapture(capture_id, fields.get("source_id", ""), title, fields, body, by_id, passages,
+                             coverage if isinstance(coverage, dict) else None)
+
+
+ACCOUNTED = ("text", "visual_only", "blank")  # Spec 0001 D4: partial, failed and unknown are gaps.
+TEXT_ORIGINALS = (".md", ".markdown", ".txt")  # Usable as their own reading copy; not paginated.
+
+
+def page_list(pages: Sequence[int]) -> str:
+    """1, 2, 4, 5, 6 -> '1-2, 4-6'."""
+    runs: list[list[int]] = []
+    for page in pages:
+        if runs and page == runs[-1][1] + 1:
+            runs[-1][1] = page
+        else:
+            runs.append([page, page])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def coverage_gaps(coverage: dict | None) -> list[str]:
+    """Known page gaps of a stored or supplied coverage report (D3)."""
+    coverage = coverage or {}
+    status = {p["pdf_page"]: p["status"] for p in coverage.get("pages", [])}
+    count = coverage.get("page_count")
+    if count is not None:
+        gaps = [p for p in range(1, count + 1) if status.get(p) not in ACCOUNTED]
+        return [f"page(s) {page_list(gaps)} of {count} not accounted for "
+                "(missing, partial, failed or unknown)"] if gaps else []
+    return ["page count unknown; coverage cannot be confirmed complete"] if status else []
+
+
+def capture_warnings(stored: StructuredCapture) -> list[str]:
+    """Scope and coverage limits a capture keeps in every current result, preferred or not (D4).
+    No warning means the capture is accounted for and may become preferred automatically."""
+    scope = stored.fields.get("capture_scope", "unknown")
+    warnings = {"excerpt": ["excerpt: coverage of the source is partial"],
+                "full": []}.get(scope, [f"scope {scope}: coverage cannot be confirmed complete"])
+    warnings += coverage_gaps(stored.coverage)
+    paginated = Path(stored.fields.get("original_name", "x.txt")).suffix.lower() not in TEXT_ORIGINALS
+    if scope == "full" and paginated and not (stored.coverage or {}).get("page_count"):
+        warnings.append("no page coverage supplied for a paginated original; coverage cannot be confirmed complete")
+    return warnings
+
+
+def original_status(vault: Path, fields: dict[str, str], verify: bool = False) -> str:
+    kept = fields.get("preserved_original")
+    if not kept:
+        return "not_archived"
+    path = vault / kept
+    if (Path(kept).is_absolute() or ".." in Path(kept).parts or path.is_symlink()
+            or not path.is_file()):
+        return "missing"
+    if verify and file_sha256(path) != fields.get("original_sha256"):
+        return "damaged"
+    return "available"
+
+
+def visible_source(vault: Path, path: Path) -> bool:
+    """D10: the ordinary reading boundary (`Bundle._path`): the resolved path stays in `sources/`,
+    outside dot-directories, so hidden history and aliases into personal material are never read."""
+    try:
+        parts = path.resolve().relative_to(vault.resolve()).parts
+    except ValueError:
+        return False
+    return parts[:1] == ("sources",) and not any(part.startswith(".") for part in parts)
+
+
+def source_records(vault: Path) -> list[Path]:
+    return [r for r in sorted((vault / "sources").glob("*/source.json"))
+            if not r.parent.is_symlink() and visible_source(vault, r)]
+
+
+@dataclass(frozen=True)
+class CaptureInfo:
+    """One stored capture of a source. Captures sharing `original_sha256` are transcriptions of the
+    same original revision; `edition` is the supplied label. `warnings` are the scope and coverage
+    limits it keeps whether or not it is preferred; `original_status` is the archive state."""
+    capture_id: str
+    source_id: str
+    path: str
+    title: str = ""
+    edition: str = ""
+    captured_at: str = ""
+    scope: str = ""
+    coverage: dict | None = None
+    original_sha256: str = ""
+    original_status: str = "not_archived"
+    preferred: bool = False
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SourceInfo:
+    """A logical source from its record, with its captures oldest first. `preferred_capture_id` is
+    None when no capture is preferred; then every capture is searchable and none is current."""
+    source_id: str
+    title: str
+    path: str
+    addresses: tuple[dict, ...] = ()
+    preferred_capture_id: str | None = None
+    captures: tuple[CaptureInfo, ...] = ()
+
+
+CAPTURED_AT_RE = re.compile(r"\bat:\s*([^,}\s]+)")
+
+
+def source_info(vault: Path, record: Path) -> SourceInfo:
+    """Read one visible source record and its visible captures."""
+    data = read_record(record.read_bytes(), "source")
+    source_id = str(data.get("source_id"))
+    preferred = data.get("preferred_capture_id") if isinstance(data.get("preferred_capture_id"), str) else None
+    captures = []
+    for capture in sorted(record.parent.glob("*/capture.md")):
+        if capture.parent.is_symlink() or not visible_source(vault, capture):
+            continue
+        rel = capture.relative_to(vault).as_posix()
+        try:
+            stored = structured_capture(capture, capture.read_bytes())
+        except (KnowflakeError, OSError) as exc:
+            captures.append(CaptureInfo(capture.parent.name, source_id, rel, warnings=(f"unusable capture: {exc}",)))
+            continue
+        if stored is None or stored.source_id != source_id:
+            continue
+        f = stored.fields
+        at = CAPTURED_AT_RE.search(f.get("generated", ""))
+        captures.append(CaptureInfo(
+            stored.capture_id, source_id, rel, stored.title, f.get("source_version", ""),
+            at.group(1) if at else "", f.get("capture_scope", ""), stored.coverage,
+            f.get("original_sha256", ""), original_status(vault, f), stored.capture_id == preferred,
+            tuple(capture_warnings(stored))))
+    captures.sort(key=lambda c: (c.captured_at, c.capture_id))
+    return SourceInfo(source_id, str(data.get("title", "")), record.relative_to(vault).as_posix(),
+                      tuple(a for a in data.get("addresses") or [] if isinstance(a, dict)), preferred,
+                      tuple(captures))
+
+
+def source_preferences(vault: Path) -> dict[str, str]:
+    """source_id -> preferred capture UUID of every visible source. An unsupported record is reported."""
+    found = {}
+    for record in source_records(vault):
+        data = read_record(record.read_bytes(), "source")
+        if isinstance(data.get("preferred_capture_id"), str):
+            found[str(data.get("source_id"))] = data["preferred_capture_id"]
+    return found
 
 def _mask_fenced_code(text: str) -> tuple[list[str], bool]:
     fence: tuple[str, int] | None = None

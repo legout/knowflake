@@ -86,6 +86,27 @@ after `verify=True` (`evidence CITATION --verify`), `damaged`. If an ingest
 returns `incomplete`, repeat it with the same source ID: earlier evidence
 stays resolvable and the retry completes one capture and one archived copy.
 
+## Choose the current edition
+
+```python
+a = bundle.ingest("manual-a.txt", title="Manual", source_id="manual", edition="A")
+b = bundle.ingest("manual-b.txt", title="Manual", source_id="manual", edition="B")
+print(bundle.source("manual").preferred_capture_id == a.capture_id)  # True: arrival changes nothing
+bundle.promote(b.capture_id)  # knowflake --vault knowledge promote CAPTURE_ID
+current = bundle.search("Blue", passages=True, source_id="manual").hits
+older = bundle.search("Blue", passages=True, source_id="manual", history=True).hits
+```
+
+The first full, accounted-for capture becomes preferred; later editions and
+corrected reading copies are kept as history until you promote one.
+Ordinary passage search then uses the preferred capture; `history=True`
+(`--history`) adds older captures and `capture_id=` (`--capture-id`) targets
+one. Citations saved earlier still resolve to their own capture. A promoted
+excerpt or capture with page gaps keeps its warnings in `source`, search hits
+and `resolve`. `knowflake --vault knowledge source manual` shows the captures,
+editions, coverage, archive state and preference, and the generated
+`sources/manual/index.md` links every capture.
+
 ## Keep figures and read context
 
 ```python

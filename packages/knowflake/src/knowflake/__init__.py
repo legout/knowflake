@@ -1,6 +1,6 @@
 """Knowflake: read and maintain a source-grounded Markdown bundle."""
 
-from .common import IncompleteBundleError, KnowflakeError
+from .common import CaptureInfo, IncompleteBundleError, KnowflakeError, SourceInfo
 from .doctor import Diagnosis, Diagnostic
 from .graph import Contradiction, Edge
 from .index import Evaluation, IndexReport, OutdatedIndexError, SearchHit, SearchResult
@@ -12,10 +12,10 @@ from .repair import RepairChain, RepairReport, RepairTwin
 from .write import IngestResult, WriteResult
 
 __all__ = [
-    "Bundle", "Contradiction", "Diagnosis", "Diagnostic", "Document", "Duplicate",
+    "Bundle", "CaptureInfo", "Contradiction", "Diagnosis", "Diagnostic", "Document", "Duplicate",
     "Edge", "Evaluation", "Evidence", "Finding", "IndexReport", "LintReport", "Orphans", "PassageEvidence",
     "IncompleteBundleError", "IngestResult", "KnowflakeError", "OutdatedIndexError",
     "PageBlocker", "PagePreview", "PageResult",
     "RepairChain", "RepairReport", "RepairTwin",
-    "SearchHit", "SearchResult", "ShareIssue", "ShareReport", "WriteResult", "check_share",
+    "SearchHit", "SearchResult", "ShareIssue", "ShareReport", "SourceInfo", "WriteResult", "check_share",
 ]

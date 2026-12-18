@@ -19,7 +19,8 @@ working directory. Opening a bundle never creates it or rebuilds an index.
 | `read(path, *, personal=False)` | Return a `Document`, including body, hash, metadata, citations and sections. |
 | `resolve(citation, *, personal=False, verify=False)` | Return `Evidence` for a bundle-relative path or anchored citation, or `PassageEvidence` for a `knowflake://` passage citation, with supplied `locations` (`pdf_page`, `printed_label`) and `original_status` (`not_archived`, `available`, `missing`, `damaged`). `verify=True` hashes the archived original now and sets `verified_now`; without it a changed archive is not detected. A figure passage also has `figure_status` (`available`, `missing`, `not_supplied` for a mapped figure whose image was not supplied, or after `verify=True` `damaged`). |
 | `context(citation, *, scope="section")` | Return a `PassageContext` from the same capture: `citation`, `text` (the unchanged quotation), `scope` and `context`: the section's or parent section's text for `section`/`parent`, or `{"before", "after"}` neighboring passages for `neighbors`; `None` where absent. |
-| `search(query, *, limit=5, show_all=False, raw=False, personal=False, passages=False, source_id=None)` | Return a `SearchResult`; a miss has an empty `hits` list. `source_id` requires `passages=True`. |
+| `search(query, *, limit=5, show_all=False, raw=False, personal=False, passages=False, source_id=None, capture_id=None, history=False)` | Return a `SearchResult`; a miss has an empty `hits` list. `source_id`, `capture_id` and `history` require `passages=True`. Passage search covers each source's preferred capture only, and every capture of a source without a preference; `history=True` includes all captures, `capture_id` targets one capture regardless of preference. Neither overrides `personal` or `show_all`. A structured passage hit has `preferred` and `warnings` (the capture's scope and coverage limits); a miss scoped to a source or capture has the searched captures' limits in `SearchResult.warnings`. |
+| `sources()`, `source(source_id)` | Return `SourceInfo` for every visible source, or one (`KnowflakeError` `unknown_source` otherwise). |
 | `eval(cases)` | Evaluate ordinary page ranking for dictionaries containing `q` and `gold`. |
 | `neighbors(path)`, `path(start, goal)` | Inspect directed edges or find the shortest path, traversing links in either direction. |
 | `impact(path)`, `contradictions(path=None)` | Inspect dependent files and declared conflicts. |
@@ -39,6 +40,7 @@ opt-in for reads and search.
 | `add(title, body, ...)`, `idea(text, ...)` | Write a dated note or draft insight. |
 | `capture(title, body, *, source, ...)` | Write or reuse a source capture. |
 | `ingest(path=None, *, text=None, reading_copy=None, metadata=None, title, source_id=None, address=None, new_source=False, scope=None, archive_original=True, assets=(), edition=None)` | Store supplied text, or an original file with its reading copy and optional JSON page mapping, as a structured capture searchable at once. A permitted original is archived once under `_raw/sha256/<digest>/`; `archive_original=False` keeps only its digest. `assets` explicitly authorizes individual local images by path relative to the reading copy; each must be embedded in the reading copy, as its own block or inline within a paragraph, and is copied with the capture. Absolute paths, traversal, symlinks and URLs are rejected; Markdown references and mappings never authorize a read. `edition` records the publisher's version. A PDF or other binary without `reading_copy` raises `KnowflakeError` with code `reading_copy_required`. Returns an `IngestResult`: `created` or `reused` (even with coverage `warnings`), or `incomplete` when the write was interrupted; repeat the same call to finish it. Without `source_id`, a single exact repeat is reused, sources sharing the original or text hash or a known `address` return `needs_selection` with `candidates` (`source_id`, `title`) and nothing written, and no match creates a new source. Resubmit with a candidate's `source_id`, or `new_source=True` for a generated ID (`ValueError` with `source_id`). An existing `source_id` with a new `address` confirms a move: `source.json` marks it `current` and keeps earlier addresses with `current: false`; older captures keep their address, and unchanged content is reused rather than captured again. Candidate matching reads only visible `sources/` material. |
+| `promote(capture_id)` | Persist the explicit preference of a finished capture for its own source and return its `CaptureInfo`, including retained `warnings`. Raises `KnowflakeError` with `incomplete_capture` for an interrupted intake and `unknown_capture` for a capture not in the bundle. |
 | `page(kind, title, body, ...)` | Create a page; revisions require `expect_sha256` and `reason`. |
 | `verify(path, *, by)` | Record an actual review. |
 | `page_paths(pages)`, `preview_pages(pages)` | Plan or preview a linked draft batch without writes. |
@@ -50,6 +52,27 @@ report; an existing capture may have no index report. See the [writing guide](..
 for revision and evidence requirements. Consult the method signatures in
 [reader.py](https://github.com/legout/knowflake/blob/main/packages/knowflake/src/knowflake/reader.py)
 for the full keyword arguments.
+
+## Sources and editions
+
+`SourceInfo` has `source_id`, `title`, `path` (the `source.json`),
+`addresses`, `preferred_capture_id` (`None` without a preference) and
+`captures`, oldest first. Each `CaptureInfo` has `capture_id`, `source_id`,
+`path`, `title`, `edition`, `captured_at`, `scope`, `coverage`,
+`original_sha256` (captures sharing it transcribe the same original revision),
+`original_status`, `preferred` and `warnings`. An ingest result is
+`preferred` when it is the source's current capture.
+
+The first capture whose scope is `full` and whose expected content is
+accounted for becomes preferred automatically if the source has none. An
+excerpt, a capture of unknown scope or one with coverage gaps becomes
+preferred only through `promote`, and keeps its warnings afterwards. A later
+edition, corrected reading copy or complete intake never changes an existing
+preference. Promotion changes ordinary current lookup, never a saved
+citation: `resolve` returns the cited capture with `preferred` false when it
+is historical. `index()` regenerates each source's overview in
+`sources/<source-id>/index.md`, linking every capture with its edition and
+preference, from `source.json` and the captures.
 
 ## Sharing
 
