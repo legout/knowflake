@@ -15,6 +15,7 @@ from .common import (
     damaged_repairs,
     db_path,
     markdown_outside_code,
+    md_citation_links,
     md_link_targets,
     note_files,
     note_kind,
@@ -24,7 +25,13 @@ from .common import (
     resolve_link,
 )
 from .index import index_catalog, index_rows
-from .maintenance import ANY_LINK_RE, fts_drift, index_drift, local_reference
+from .maintenance import (
+    ANY_LINK_RE,
+    bound_capture,
+    fts_drift,
+    index_drift,
+    local_reference,
+)
 from .page_jobs import page_action
 from .write import evidence_set
 
@@ -183,7 +190,10 @@ def doctor_findings(vault: Path) -> Diagnosis:
         usages[log].update(local_sources(entry.sub("", text)))
     linked = set()
     for page, body in pages:
-        targets = [(resolve_link(vault, page, target), fragment) for _, target, fragment in md_link_targets(body)]
+        # A bound knowflake:// title is passage evidence for the capture it names (D8).
+        # An unresolvable identity contributes nothing: no substituted file, no anchor (D7).
+        targets = [(bound_capture(vault, uri), uri) if uri else (resolve_link(vault, page, target), fragment)
+                   for _, target, fragment, uri in md_citation_links(body)]
         links = [(p, anchor) for p, anchor in targets if p in sources]
         linked.update(sources[p] for p, _ in links)
         if links and not any(anchor for _, anchor in links):

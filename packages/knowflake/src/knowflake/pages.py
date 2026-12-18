@@ -8,7 +8,8 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from .common import (
-    EMPTY_FRAGMENT, EXTERNAL_SCHEME_RE, PAGE_FOLDERS, format_markdown_body, markdown_targets, resolve_link,
+    EMPTY_FRAGMENT, EXTERNAL_SCHEME_RE, PAGE_FOLDERS, KnowflakeError, format_markdown_body, resolve_link,
+    stored_passage, titled_targets,
 )
 from .graph import node_name, relations
 from .maintenance import ANY_LINK_RE, forbidden_name, is_capture, local_reference, unique_section
@@ -168,14 +169,15 @@ def inspect_pages(vault: Path, pages: list[dict]) -> tuple[PagePreview, dict[str
             result.blockers.append(PageBlocker(i, "relations", f"invalid relation {n + 1}"))
         if src is None:
             continue
-        declared = {(path, fragment) for _, _, path, fragment in entries}
-        for n, (_, raw, fragment) in enumerate(markdown_targets(body, ANY_LINK_RE), 1):
+        declared = {(path, fragment, uri) for _, _, path, fragment, uri in entries}
+        for n, (_, raw, fragment, title) in enumerate(titled_targets(body, ANY_LINK_RE), 1):
             if local_reference(raw):
                 result.blockers.append(PageBlocker(i, "body", f"link {n}: local file reference"))
                 continue
             if EXTERNAL_SCHEME_RE.match(raw):
                 continue
-            relation = (raw, fragment) in declared
+            uri = title if title.startswith("knowflake://") else ""
+            relation = (raw, fragment, uri) in declared
             key = "relations" if relation else "body"
             try:
                 path = resolve_link(vault, src, raw)
@@ -184,6 +186,17 @@ def inspect_pages(vault: Path, pages: list[dict]) -> tuple[PagePreview, dict[str
                     raise ValueError
             except (OSError, ValueError, RuntimeError):
                 result.blockers.append(PageBlocker(i, key, f"link {n}: invalid or unavailable target"))
+                continue
+            if uri:
+                # Validated and bound like a single-page write: by identity, never by the path (D8).
+                try:
+                    bound = stored_passage(vault, uri)[0].resolve()
+                    target(bound)
+                except (KnowflakeError, OSError, ValueError):
+                    result.blockers.append(PageBlocker(i, key, f"link {n}: unresolvable citation identity"))
+                    continue
+                if path.resolve() != bound and capture:
+                    result.blockers.append(PageBlocker(i, key, f"link {n}: path names another capture"))
                 continue
             if fragment:
                 anchor = "" if fragment == EMPTY_FRAGMENT else unquote(fragment)

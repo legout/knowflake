@@ -10,7 +10,6 @@ from urllib.parse import unquote
 
 from . import graph, write
 from .common import (
-    CITATION_RE,
     CaptureInfo,
     KnowflakeError,
     SourceInfo,
@@ -24,6 +23,7 @@ from .common import (
     heading_anchor,
     is_bundle,
     is_personal,
+    markdown_link,
     note_kind,
     original_status,
     replaced_captures,
@@ -32,6 +32,7 @@ from .common import (
     source_preferences,
     source_records,
     split_note,
+    stored_passage,
     strip_capture_tail,
     strip_superseded_footer,
     structured_capture,
@@ -166,11 +167,13 @@ def _document(root: Path, path: Path) -> Document:
         related = sorted(resolve_link(root, path, link).resolve().relative_to(root).as_posix()
                          for link in links)
         for _, edge, target, fragment in sorted(graph.page_edges(root, path, text)):
-            reference = target + ("#" + fragment if fragment else "")
-            if edge == "cites":
+            reference = fragment if fragment.startswith("knowflake://") else target + ("#" + fragment if fragment else "")
+            if edge == "cites" and not fragment.startswith("knowflake://"):
                 citations.append(reference)
             elif edge in graph.RELATION_TYPES:
                 relations.append((edge, reference))
+        # A bound identity is listed as written, resolvable or not; it never becomes its file path (D8).
+        citations.extend(graph.bound_uris(text))
     return Document(relative, kind, title, body, hashlib.sha256(data).hexdigest(),
                     fields, aliases, related, sorted(sources), citations, relations, anchors, sections, twin)
 
@@ -428,23 +431,20 @@ class Bundle:
                               None if section is None else stored.section_text(section))
 
     def _stored_passage(self, citation: str) -> tuple[Path, StructuredCapture, dict]:
-        match = CITATION_RE.fullmatch(citation)
-        if not match:
-            raise KnowflakeError("invalid_citation", "expected knowflake://<bundle>/<capture>/<passage>")
-        bundle, capture_id, passage_id = match.groups()
-        if bundle != bundle_id(self._root):
-            raise KnowflakeError("unknown_bundle", "the citation names another or an unidentified bundle")
-        found = [p for p in (self._root / "sources").glob(f"*/{capture_id}/capture.md")
-                 if not p.is_symlink() and p.resolve().is_relative_to(self._root)]
-        if len(found) != 1:
-            raise KnowflakeError("unknown_capture", "the cited capture is not in this bundle")
-        stored = structured_capture(found[0], found[0].read_bytes())
-        if stored is None or stored.capture_id != capture_id:
-            raise KnowflakeError("damaged_capture", "the cited capture is not a structured capture")
-        passage = next((p for p in stored.passages if p["passage_id"] == passage_id), None)
-        if passage is None:
-            raise KnowflakeError("unknown_passage", "the cited passage is not in this capture")
-        return found[0], stored, passage
+        return stored_passage(self._root, citation)
+
+    def cite(self, citation: str, *, from_page: str) -> str:
+        """The Markdown link to a knowflake:// passage relative to `from_page`: its destination opens
+        the reading copy; the quoted title keeps the exact identity (spec 0001 D8)."""
+        path, stored, passage = self._stored_passage(citation)
+        page = self._path(from_page, personal=False)
+        label = " ".join(filter(None, (stored.title, stored.fields.get("source_version", ""))))
+        location = next(iter(passage.get("locations", ())), {})
+        if "printed_label" in location:
+            label += f", printed p. {location['printed_label']}"
+        elif "pdf_page" in location:
+            label += f", p. {location['pdf_page']}"
+        return markdown_link(page, path, label)[:-1] + f' "{citation}")'
 
     def _resolve_passage(self, citation: str, verify: bool = False) -> Evidence:
         path, stored, passage = self._stored_passage(citation)

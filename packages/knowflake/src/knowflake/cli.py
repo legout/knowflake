@@ -253,6 +253,15 @@ def cmd_evidence(vault: Path, path: str, verify: bool = False) -> int:
     return 0
 
 
+def cmd_cite(vault: Path, args: argparse.Namespace) -> int:
+    link = Bundle(vault).cite(args.citation, from_page=args.from_page)
+    if args.json:
+        emit({"status": "ok", "citation": args.citation, "from_page": args.from_page, "markdown": link})
+    else:
+        print(link)
+    return 0
+
+
 def cmd_context(vault: Path, args: argparse.Namespace) -> int:
     emit({"status": "ok", **asdict(Bundle(vault).context(args.citation, scope=args.scope))})
     return 0
@@ -378,6 +387,11 @@ def main() -> int:
     ap_context.add_argument("citation", help="knowflake:// passage citation")
     ap_context.add_argument("--scope", choices=("section", "parent", "neighbors"), default="section")
     ap_context.add_argument("--json", action="store_true", help="JSON errors on stdout (results are always JSON)")
+    ap_cite = sub.add_parser("cite", help="Markdown link to a passage citation relative to a page; the link "
+                                          "title keeps the knowflake:// identity")
+    ap_cite.add_argument("citation", help="knowflake:// passage citation")
+    ap_cite.add_argument("--from-page", required=True, help="bundle-relative page that will contain the link")
+    ap_cite.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
     pages = sub.add_parser("pages", help="plan, create or explicitly resume linked drafts")
     pages.add_argument("action", choices=("paths", "preview", "apply", "resume"))
     pages.add_argument("file", help="JSON file, '-' for stdin, or the job ID for resume")
@@ -497,6 +511,7 @@ def main() -> int:
         "pages": lambda: cmd_pages(vault, args.action, args.file, args.expect_preview),
         "evidence": lambda: cmd_evidence(vault, args.path, args.verify),
         "context": lambda: cmd_context(vault, args),
+        "cite": lambda: cmd_cite(vault, args),
         "capture": lambda: cmd_capture(vault, args),
         "idea": lambda: cmd_idea(vault, args.text, args),
         "verify": lambda: cmd_verify(vault, args.path, args.by),

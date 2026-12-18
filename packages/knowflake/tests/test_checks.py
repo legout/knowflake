@@ -59,6 +59,30 @@ class BundleChecks(unittest.TestCase):
         self.assertEqual(output.getvalue(), "")
         self.assertFalse((self.root / "index.db").exists())
 
+        # A knowflake:// link title binds Relations, Sources and contradiction evidence to the
+        # passage it names, never to the file behind its path (spec 0001 D8, D10).
+        a = bundle.ingest(text="## Limit\n\n12", title="Edition", source_id="edition", edition="A")
+        b = bundle.ingest(text="## Limit\n\n15", title="Edition", source_id="edition", edition="B")
+        uri = bundle.search("12", passages=True, capture_id=a.capture_id).hits[0].citation
+        assert uri is not None
+        unknown = uri.rsplit("/", 1)[0] + "/p999999"
+        self.put(rule, f'# Limit\n\n[Limit](../sources/rule.md#limit) [A](../{a.path} "{uri}")\n\n'
+                 "## Relations\n\n- contradicts: [Other](other.md)")
+        self.put(guide, "# Check\n\n## Relations\n\n- depends_on: [Limit](../references/limit.md)\n"
+                 f'- depends_on: [B](../{b.path} "{uri}")\n- derived_from: [B](../{b.path} "{unknown}")')
+        sourced = "references/sourced.md"
+        self.put(sourced, f'# Sourced\n\nText.\n\n## Sources\n\n- [B](../{b.path} "{uri}")\n'
+                 f'- [B](../{b.path} "{unknown}")')
+        self.assertEqual(bundle.impact(a.path)[guide], [(a.path, "depends_on", guide)])
+        self.assertEqual(bundle.impact(a.path)[sourced], [(a.path, "cites", sourced)])
+        self.assertFalse({guide, sourced} & set(bundle.impact(b.path)))
+        self.assertIn(("depends_on", uri), bundle.read(guide).relations)
+        self.assertEqual(bundle.read(sourced).citations, sorted([uri, unknown]))
+        conflict, = bundle.contradictions(rule)
+        self.assertEqual(conflict.evidence[rule], sorted([source + "#limit", uri]))
+        for evidence in conflict.evidence[rule]:
+            bundle.resolve(evidence)
+
     def test_share_uses_staged_bytes_without_worktree_marker(self):
         def git(*args):
             subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)

@@ -23,6 +23,7 @@ and constraints.
 | `promote CAPTURE_ID` | Make a finished capture the preferred one of its source and print it with its retained warnings. Saved citations keep their capture; an interrupted intake is rejected (`incomplete_capture`) until repeated. |
 | `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original and any figure image now (`figure_status`). |
 | `context CITATION --scope section\|parent\|neighbors` | Print the passage's `citation`, unchanged `text`, `scope` and separate same-capture `context` as JSON. |
+| `cite CITATION --from-page PAGE` | Print the Markdown link to a `knowflake://` passage relative to `PAGE`; with `--json` the link is `markdown`. |
 | `page` | Create or revise one canonical page. |
 | `pages` | Plan, preview, apply or resume a linked draft batch. |
 | `verify` | Record a real review with `--by human:<id>` or `agent:<id>`. |
@@ -35,7 +36,7 @@ and constraints.
 | `retract` | Preview removal of a value read from stdin or a hidden prompt; `--apply` writes changes. |
 | `selftest` | Run round-trip checks in temporary bundles; do not pass `--vault`. |
 
-With `--json`, `ingest`, `search`, `sources`, `source`, `promote`, `evidence` and `context` print one JSON object on
+With `--json`, `ingest`, `search`, `sources`, `source`, `promote`, `evidence`, `context` and `cite` print one JSON object on
 stdout: a result, or `{"status": "error", "code": ..., "message": ...}` with
 exit 1. An empty hit list is a success (exit 0). An ingest with coverage
 `warnings` (for example an unmapped passage or a missing page) is a success;

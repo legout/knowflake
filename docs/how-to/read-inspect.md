@@ -64,6 +64,32 @@ exact supplied text; the section path is context, not part of the quotation.
 Supplied text records no original file, digest or address. The same citation
 works with `knowflake --vault knowledge evidence CITATION --json`.
 
+## Cite a passage from a maintained page
+
+```python
+link = bundle.cite(hit.citation, from_page="references/limits.md")
+# [Limits manual](../sources/limits/<capture>/capture.md "knowflake://<bundle>/<capture>/<passage>")
+```
+
+`knowflake --vault knowledge cite CITATION --from-page references/limits.md`
+prints the same link. Put it in the page body: the relative destination opens
+the reading copy in an ordinary Markdown reader, and the quoted title binds the
+link to that passage. Reading the page, `impact`, `lint` and resolution follow
+the title, not the path, so promoting a later edition does not change what the
+page cites. The same holds for a titled link in `## Sources` (a `cites` edge) or
+in `## Relations` (its typed edge), for `pages preview`/`apply`, `doctor`, and
+the evidence `contradictions` reports, which lists the bare URI.
+
+- If the capture moved inside the bundle, the identity still resolves and
+  `lint` reports a `stale citation path` hint.
+- If the path names another capture, `lint` reports a `conflicting citation
+  path`; the identity still resolves to the cited capture, never the other one.
+- An unknown passage, capture or another bundle's URI is an invalid evidence
+  anchor; nothing falls back to the file, a heading or the preferred capture.
+- A link without that title, or with any other title, is an ordinary link. A
+  page revision that drops or replaces a bound URI removes that evidence and is
+  refused unless you pass `--drop-evidence`.
+
 ## Keep an original with its page mapping
 
 ```python

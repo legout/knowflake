@@ -19,6 +19,7 @@ from .common import (
     EMPTY_FRAGMENT,
     EXTERNAL_SCHEME_RE,
     FTS_COLUMNS,
+    KnowflakeError,
     LINK_RE,
     PAGE_FOLDERS,
     PASSAGE_COLUMNS,
@@ -29,11 +30,12 @@ from .common import (
     _frontmatter_fields,
     heading_anchor,
     source_sections,
+    stored_passage,
     db_path,
     fts_layout,
     is_personal,
     markdown_outside_code,
-    md_link_targets,
+    md_citation_links,
     md_links,
     note_files,
     parse_instant,
@@ -98,20 +100,56 @@ def resolve_citation(vault: Path, src: Path, path: str, fragment: str) -> tuple[
                        capture.relative_to(vault).as_posix(), capture=True)
     return target
 
-def citation_problems(vault: Path, src: Path, text: str) -> list[str]:
-    """One message per evidence anchor in text that is missing or ambiguous."""
+def bound_capture(vault: Path, uri: str) -> Path | None:
+    """The capture file a knowflake:// link title names, or None: never the link's own path (D8)."""
+    try:
+        return stored_passage(vault, uri)[0].resolve()
+    except (KnowflakeError, OSError):
+        return None
+
+def evidence_findings(vault: Path, src: Path, text: str) -> list[tuple[str, str]]:
+    """(kind, message) per evidence problem: `citation` for a missing or ambiguous anchor or an
+    unresolvable bound identity, `citation_conflict` when a bound link's path names another capture,
+    `stale_citation` when it no longer names the bound capture (spec 0001 D8)."""
     problems = []
-    for label, path, fragment in md_link_targets(text):
+    for label, path, fragment, uri in md_citation_links(text):
+        where = f"[{label}]({path}{'#' + fragment.replace(EMPTY_FRAGMENT, '') if fragment else ''})"
+        if not uri:
+            try:
+                resolve_citation(vault, src, path, fragment)
+            except ValueError as exc:
+                problems.append(("citation", f"{where}: {exc}"))
+            continue
         try:
-            resolve_citation(vault, src, path, fragment)
-        except ValueError as exc:
-            problems.append(f"[{label}]({path}#{fragment.replace(EMPTY_FRAGMENT, '')}): {exc}")
+            capture = stored_passage(vault, uri)[0].resolve()
+        except (KnowflakeError, OSError) as exc:
+            problems.append(("citation", f"{where} \"{uri}\": {exc}; nothing substitutes for it"))
+            continue
+        linked = resolve_link(vault, src, path).resolve()
+        if linked == capture:
+            continue
+        now = capture.relative_to(vault).as_posix()
+        if linked.is_relative_to(vault) and linked.is_file() and is_capture(vault, linked):
+            problems.append(("citation_conflict", f"{where} \"{uri}\": the path names another capture; "
+                             f"the identity resolves to {now}"))
+        else:
+            problems.append(("stale_citation", f"{where} \"{uri}\": the path is stale; "
+                             f"the identity resolves to {now}"))
     return problems
 
+def citation_problems(vault: Path, src: Path, text: str) -> list[str]:
+    """One message per evidence anchor in text that is missing or ambiguous, or bound link that is
+    unresolvable or conflicting. A stale path is flagged by lint, not refused: its identity resolves."""
+    return [message for kind, message in evidence_findings(vault, src, text) if kind != "stale_citation"]
+
 def citation_set(vault: Path, src: Path, text: str) -> set[str]:
-    """Evidence anchors in text as `capture-path#anchor`, bundle-relative, valid or not."""
+    """Evidence anchors in text as `capture-path#anchor`, bundle-relative, valid or not, and bound
+    knowflake:// identities as written: losing or replacing one removes that evidence (D8)."""
     found = set()
-    for _, path, fragment in md_link_targets(text):
+    for _, path, fragment, uri in md_citation_links(text):
+        if uri:
+            found.add(uri)
+            continue
         target = citation_target(vault, src, path, fragment)
         if target is not None:
             found.add(f"{target[0].relative_to(vault).as_posix()}#{target[1]}")
@@ -127,9 +165,10 @@ def inbound_targets(vault: Path) -> tuple[set[str], set[str]]:
     cited: set[str] = set()
     for p, text in iter_concepts(vault):
         capture = is_capture(vault, p)
-        for _, target in md_links(text):
-            resolved = resolve_link(vault, p, target).resolve()
-            if not resolved.is_relative_to(vault):
+        for _, target, _, uri in md_citation_links(text):
+            bound = bound_capture(vault, uri) if uri else None
+            resolved = bound or resolve_link(vault, p, target).resolve()
+            if not resolved.is_relative_to(vault) or uri and bound is None:
                 continue
             real = os.path.realpath(resolved)
             linked.add(real)
@@ -302,7 +341,8 @@ def lint_findings(vault: Path) -> LintReport:
             continue  # Captures and owner text keep their own markup.
         blockers.extend(Finding("wikilink", rel, value)
                         for value in WIKILINK_RE.findall(markdown_outside_code(text)))
-        blockers.extend(Finding("citation", rel, problem) for problem in citation_problems(vault, p, text))
+        for kind, problem in evidence_findings(vault, p, text):
+            (hints if kind == "stale_citation" else blockers).append(Finding(kind, rel, problem))
         blockers.extend(Finding("relation", rel, problem) for problem in relation_problems(vault, p, text))
         check_links(p, text)
     catalog = index_catalog(vault)
@@ -338,6 +378,7 @@ def lint_counts(report: LintReport) -> Counter[str]:
 
 def print_lint_summary(counts: Counter[str]) -> None:
     print(f"[knowflake] lint: {counts['broken']} broken links, {counts['citation']} invalid evidence anchor(s), "
+          f"{counts['citation_conflict']} conflicting citation path(s), {counts['stale_citation']} stale citation path(s), "
           f"{counts['relation']} invalid relation(s), {counts['wikilink']} unsupported wikilinks, "
           f"{counts['index']} index drift, FTS {'drift' if counts['fts'] else 'current'}, "
           f"{counts['untyped']} without type, {counts['status'] + counts['stale_after']} invalid metadata, "
@@ -353,6 +394,8 @@ def print_lint(report: LintReport) -> None:
         "stale_after": "invalid stale_after: {} -> {!r}; use an ISO date or date-time",
         "broken": "broken: {} -> {}",
         "citation": "invalid evidence anchor: {} -> {}",
+        "citation_conflict": "conflicting citation path: {} -> {}",
+        "stale_citation": "stale citation path: {} -> {}",
         "relation": "invalid relation: {} -> {}",
         "wikilink": "unsupported wikilink: {} -> [[{}]]; use [text](path.md)",
         "untyped": "without type: {}",

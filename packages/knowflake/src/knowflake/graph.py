@@ -19,7 +19,7 @@ from .common import (
     _mask_fenced_code,
     heading_anchor,
     is_personal,
-    md_link_targets,
+    md_citation_links,
     note_files,
     replaced_captures,
     resolve_link,
@@ -27,6 +27,7 @@ from .common import (
     strip_superseded_footer,
 )
 from .maintenance import (
+    bound_capture,
     citation_target,
     is_capture,
     resolve_citation,
@@ -56,8 +57,9 @@ def sections(text: str) -> list[tuple[str, str]]:
     return [(name, "\n".join(lines)) for name, lines in out]
 
 
-def relations(text: str) -> tuple[list[tuple[str, str, str, str]], list[str]]:
-    """((type, label, path, fragment) entries, malformed lines) of the `## Relations` section."""
+def relations(text: str) -> tuple[list[tuple[str, str, str, str, str]], list[str]]:
+    """((type, label, path, fragment, bound URI or '') entries, malformed lines) of the
+    `## Relations` section."""
     entries, malformed = [], []
     for name, body in sections(text):
         if name != "relations":
@@ -66,12 +68,11 @@ def relations(text: str) -> tuple[list[tuple[str, str, str, str]], list[str]]:
             if not line.strip():
                 continue
             match = RELATION_LINE.match(line.strip())
-            links = md_link_targets(match.group("link")) if match else []
+            links = md_citation_links(match.group("link")) if match else []
             if not match or match.group("type") not in RELATION_TYPES or len(links) != 1:
                 malformed.append(line.strip())
                 continue
-            label, path, fragment = links[0]
-            entries.append((match.group("type"), label, path, fragment))
+            entries.append((match.group("type"), *links[0]))
     return entries, malformed
 
 
@@ -80,7 +81,9 @@ def relation_problems(vault: Path, src: Path, text: str) -> list[str]:
     entries, malformed = relations(text)
     problems = [f"`{line}`: use `- <type>: [Title](path.md)` with a type of {', '.join(RELATION_TYPES)}"
                 for line in malformed]
-    for kind, label, path, fragment in entries:
+    for kind, label, path, fragment, uri in entries:
+        if uri:
+            continue  # Its identity, not its path, is the target: checked as evidence (D8).
         target = node_target(vault, src, path)  # The same eligibility the graph uses.
         if target is None:
             problems.append(f"{kind}: [{label}]({path}) must point to a note, page or capture in the "
@@ -124,7 +127,14 @@ def page_edges(vault: Path, path: Path, text: str) -> set[tuple[str, str, str, s
     """Outgoing links of one page, without reading unrelated pages."""
     src = rel(vault, path)
     found: set[tuple[str, str, str, str]] = set()
-    for kind, _, link, fragment in relations(text)[0]:
+    for kind, _, link, fragment, uri in relations(text)[0]:
+        if uri:
+            # Bound to the capture its identity names; an unresolvable one is no edge (D8).
+            bound = bound_capture(vault, uri)
+            target = node_name(vault, bound) if bound is not None else None
+            if target:
+                found.add((src, kind, target, uri))
+            continue
         target = node_target(vault, path, link)
         if target:  # An anchor never adds a second, `cites` edge.
             found.add((src, kind, target, fragment.replace(EMPTY_FRAGMENT, "")))
@@ -134,7 +144,16 @@ def page_edges(vault: Path, path: Path, text: str) -> set[tuple[str, str, str, s
         generated = GENERATED.get(name, "body")
         if generated is None:
             continue
-        for _, link, fragment in md_link_targets(body):
+        for _, link, fragment, uri in md_citation_links(body):
+            if uri:
+                # A bound link rests on the capture its identity names, wherever its path points (D8);
+                # an unresolvable identity is no edge at all, never the file behind the path.
+                bound = bound_capture(vault, uri)
+                bound_node = node_name(vault, bound) if bound is not None else None
+                kind = "cites" if generated == "body" else generated
+                if bound_node:
+                    found.add((src, kind, bound_node, uri if kind == "cites" else ""))
+                continue
             target = node_target(vault, path, link)
             if not target:
                 continue
@@ -144,6 +163,14 @@ def page_edges(vault: Path, path: Path, text: str) -> set[tuple[str, str, str, s
                 kind = generated
             found.add((src, kind, target, fragment.replace(EMPTY_FRAGMENT, "") if kind == "cites" else ""))
     return found
+
+
+def bound_uris(text: str) -> list[str]:
+    """knowflake:// identities bound by evidence links (body or `## Sources`) in a page's own text,
+    as written (D8). Typed relations keep theirs in `Document.relations`."""
+    return sorted({uri for name, body in sections(text)
+                   if name != "relations" and GENERATED.get(name, "body") in ("body", "cites")
+                   for *_, uri in md_citation_links(body) if uri})
 
 
 def edges(vault: Path) -> list[tuple[str, str, str, str]]:
@@ -262,7 +289,8 @@ def contradictions(vault: Path, node: str | None = None) -> list[Contradiction]:
     evidence: dict[str, set[str]] = {}
     for src, kind, dst, anchor in all_edges:
         if kind in DEPENDENCY and anchor:
-            evidence.setdefault(src, set()).add(f"{dst}#{anchor}")
+            # A bound identity is reported bare so it resolves; a legacy anchor as path#heading.
+            evidence.setdefault(src, set()).add(anchor if anchor.startswith("knowflake://") else f"{dst}#{anchor}")
     return [
         Contradiction(src, dst, anchor, {side: sorted(evidence.get(side, set())) for side in (src, dst)})
         for src, kind, dst, anchor in all_edges

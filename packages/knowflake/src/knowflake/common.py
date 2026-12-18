@@ -68,7 +68,7 @@ ACTOR = "knowflake/1.0"
 
 LINK_RE = re.compile(
     r"(?<!!)\[(?P<label>(?:\\.|[^\\\]])+)\]\(\s*"
-    r"(?P<destination><[^>]+>|[^\s)]+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+    r"(?P<destination><[^>]+>|[^\s)]+)(?:\s+(?P<title>\"[^\"]*\"|'[^']*'))?\s*\)"
 )
 
 WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
@@ -278,13 +278,27 @@ def bundle_path(vault: Path, raw: str) -> Path:
 
 def markdown_targets(text: str, pattern: re.Pattern[str]):
     """Destinations outside code, including URLs so callers can reject local file URIs."""
+    for label, path, fragment, _ in titled_targets(text, pattern):
+        yield label, path, fragment
+
+
+def titled_targets(text: str, pattern: re.Pattern[str]):
     for line in markdown_outside_code(text).splitlines():
         for match in pattern.finditer(line):
             target = match.group("destination").strip("<>")
             path, hashed, fragment = target.partition("#")
             if path:
                 # An explicit but empty `#` stays visible, so it is not read as a page-level link.
-                yield match.group("label"), path, fragment if fragment or not hashed else EMPTY_FRAGMENT
+                yield (match.group("label"), path, fragment if fragment or not hashed else EMPTY_FRAGMENT,
+                       (match.group("title") or "")[1:-1])
+
+
+def md_citation_links(text: str) -> list[tuple[str, str, str, str]]:
+    """(label, file path, fragment, bound URI) like md_link_targets. Spec 0001 D8: a link title starting
+    with knowflake:// binds the link to that identity; any other title is ordinary and gives ''."""
+    return [(label, path, fragment, title if title.startswith("knowflake://") else "")
+            for label, path, fragment, title in titled_targets(text, LINK_RE)
+            if not EXTERNAL_SCHEME_RE.match(path)]
 
 
 def md_link_targets(text: str) -> list[tuple[str, str, str]]:
@@ -497,6 +511,29 @@ def bundle_id(vault: Path) -> str | None:
     if not isinstance(identity, str) or not UUID_RE.fullmatch(identity):
         raise KnowflakeError("unsupported_bundle", "bundle record has no valid bundle_id")
     return identity
+
+
+def stored_passage(vault: Path, citation: str) -> tuple[Path, StructuredCapture, dict]:
+    """The capture file, capture and passage a knowflake:// citation names, found by identity alone:
+    never by a link path, a heading or the preferred capture (D7, D8)."""
+    match = CITATION_RE.fullmatch(citation)
+    if not match:
+        raise KnowflakeError("invalid_citation", "expected knowflake://<bundle>/<capture>/<passage>")
+    bundle, capture_id, passage_id = match.groups()
+    if bundle != bundle_id(vault):
+        raise KnowflakeError("unknown_bundle", "the citation names another or an unidentified bundle")
+    # Anywhere under sources/: a capture moved inside the bundle keeps its identity (D8).
+    found = [p for p in (vault / "sources").glob(f"**/{capture_id}/capture.md")
+             if not p.is_symlink() and visible_source(vault, p)]
+    if len(found) != 1:
+        raise KnowflakeError("unknown_capture", "the cited capture is not in this bundle")
+    stored = structured_capture(found[0], found[0].read_bytes())
+    if stored is None or stored.capture_id != capture_id:
+        raise KnowflakeError("damaged_capture", "the cited capture is not a structured capture")
+    passage = next((p for p in stored.passages if p["passage_id"] == passage_id), None)
+    if passage is None:
+        raise KnowflakeError("unknown_passage", "the cited passage is not in this capture")
+    return found[0], stored, passage
 
 
 def write_new_record(path: Path, record: dict) -> None:
