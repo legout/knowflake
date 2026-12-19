@@ -131,13 +131,18 @@ def _inspect_page(document, index):
             failed = True
         try:
             images = paths = 0
+            truncated = False
             for obj in page.get_objects(max_depth=_FORM_DEPTH):
                 images += obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE
                 paths += obj.type == pdfium_c.FPDF_PAGEOBJ_PATH
                 visual = visual or bool(images or paths)
+                # a non-empty form at the depth bound hides its contents: totals stay unknown, siblings still count
                 if obj.type == pdfium_c.FPDF_PAGEOBJ_FORM and obj.level >= _FORM_DEPTH - 1 and pdfium_c.FPDFFormObj_CountObjects(obj) != 0:
-                    raise pypdfium2.PdfiumError("Form XObjects nested beyond the traversal depth.")
-            slot["images"], slot["paths"] = images, paths
+                    truncated = True
+            if truncated:
+                failed = True
+            else:
+                slot["images"], slot["paths"] = images, paths
         except Exception:
             failed = True
         try:
