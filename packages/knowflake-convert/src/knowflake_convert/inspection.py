@@ -1,6 +1,5 @@
 """Offline inspection of one local PDF: page observations without guessed content."""
 
-import contextlib
 import hashlib
 import os
 import stat
@@ -17,6 +16,7 @@ REMEDIES = {
 }
 
 _OBSERVATIONS = ("native_chars", "images", "paths", "widgets", "rotation", "page_label")
+_FORM_DEPTH = 15  # nesting levels of Form XObjects traversed; deeper content makes the counts unknown
 
 
 class InspectionError(Exception):
@@ -43,7 +43,7 @@ def _read_snapshot(path):
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(os.fspath(path), flags)
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a path the OS cannot represent, e.g. with NUL
         raise InspectionError("input_unavailable") from None
     try:
         before = os.fstat(fd)
@@ -64,15 +64,20 @@ def _read_snapshot(path):
 
 
 def _inspect_bytes(data):
-    try:
-        document = pypdfium2.PdfDocument(data)
-    except pypdfium2.PdfiumError as error:
-        code = getattr(error, "err_code", None)
+    # Open the raw handle ourselves: the binding rejects zero pages with a stale, history-dependent error code.
+    raw = pdfium_c.FPDF_LoadMemDocument64(data, len(data), None)
+    if not raw:
+        code = pdfium_c.FPDF_GetLastError()
         if code == pdfium_c.FPDF_ERR_PASSWORD:
-            raise InspectionError("password_required") from None
+            raise InspectionError("password_required")
         if code in (pdfium_c.FPDF_ERR_FORMAT, pdfium_c.FPDF_ERR_FILE):
-            raise InspectionError("invalid_pdf") from None
-        raise InspectionError("inspection_failed") from None
+            raise InspectionError("invalid_pdf")
+        raise InspectionError("inspection_failed")
+    try:
+        document = pypdfium2.PdfDocument(raw)
+    except BaseException:
+        pdfium_c.FPDF_CloseDocument(raw)
+        raise
     try:
         page_count = len(document)
         if page_count <= 0:
@@ -83,10 +88,10 @@ def _inspect_bytes(data):
         document.close()
 
     issues = []
-    if any(page["status"] != "inspected" for page in pages):
-        issues.append("page_incomplete")
     if not outline_complete:
         issues.append("outline_incomplete")
+    if any(page["status"] != "inspected" for page in pages):
+        issues.append("page_incomplete")
     return {
         "schema_version": 1,
         "kind": "pdf_inspection",
@@ -116,6 +121,7 @@ def _inspect_page(document, index):
     try:
         failed = False
         blank_text = None
+        visual = widget_seen = False  # positive evidence survives a later failure of the same count
 
         try:
             text = page.get_textpage().get_text_range()
@@ -125,37 +131,52 @@ def _inspect_page(document, index):
             failed = True
         try:
             images = paths = 0
-            for obj in page.get_objects():
+            for obj in page.get_objects(max_depth=_FORM_DEPTH):
                 images += obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE
                 paths += obj.type == pdfium_c.FPDF_PAGEOBJ_PATH
+                visual = visual or bool(images or paths)
+                if obj.type == pdfium_c.FPDF_PAGEOBJ_FORM and obj.level >= _FORM_DEPTH - 1 and pdfium_c.FPDFFormObj_CountObjects(obj) != 0:
+                    raise pypdfium2.PdfiumError("Form XObjects nested beyond the traversal depth.")
             slot["images"], slot["paths"] = images, paths
         except Exception:
             failed = True
         try:
             slot["widgets"] = _count_widgets(page)
+        except _WidgetCountError as error:
+            failed = True
+            widget_seen = error.seen
         except Exception:
             failed = True
         try:
             slot["rotation"] = page.get_rotation()
         except Exception:
             failed = True
-        with contextlib.suppress(Exception):  # an unreadable optional label stays null, not a failure
+        try:  # an absent label decodes to "" and stays null; an undecodable one is a failed observation
             slot["page_label"] = document.get_page_label(index) or None
+        except Exception:
+            failed = True
     finally:
         page.close()
 
     review = set()
     if blank_text:
         review.add("no_native_text")
-    if any(slot[key] for key in ("images", "paths", "widgets")):
+    widget_seen = widget_seen or bool(slot["widgets"])
+    if visual or widget_seen:
         review.add("visual_content")
-    if slot["widgets"]:
+    if widget_seen:
         review.add("form_fields")
     if failed:
         review.add("unknown_observation")
     slot["status"] = "partial" if failed else "inspected"
     slot["review"] = sorted(review)
     return slot
+
+
+class _WidgetCountError(Exception):
+    def __init__(self, seen):
+        super().__init__("Failed to load annotation.")
+        self.seen = seen
 
 
 def _count_widgets(page):
@@ -166,7 +187,7 @@ def _count_widgets(page):
     for i in range(count):
         annot = pdfium_c.FPDFPage_GetAnnot(page, i)
         if not annot:
-            raise pypdfium2.PdfiumError("Failed to load annotation.")
+            raise _WidgetCountError(seen=widgets > 0)
         try:
             widgets += pdfium_c.FPDFAnnot_GetSubtype(annot) == pdfium_c.FPDF_ANNOT_WIDGET
         finally:
