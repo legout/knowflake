@@ -1,0 +1,33 @@
+[project]
+name = "knowflake-convert"
+version = "0.1.0"
+description = "Inspect local PDFs offline before converting them for Knowflake"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+readme = "README.md"
+authors = [{ name = "legout" }]
+keywords = ["pdf", "inspection", "conversion", "knowledge-base"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Text Processing",
+]
+dependencies = ["pypdfium2>=5.15,<6"]
+
+[project.urls]
+Homepage = "https://github.com/legout/knowflake"
+Issues = "https://github.com/legout/knowflake/issues"
+
+[project.scripts]
+knowflake-convert = "knowflake_convert.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.pyright]
+extraPaths = ["src"]
