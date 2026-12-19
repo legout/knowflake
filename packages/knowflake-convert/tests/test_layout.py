@@ -17,7 +17,7 @@ def stream(data, extra=b''):
 
 
 def layout_pdf(content, *, crop=None, rotation=0, form_depth=0, widget=False, form_matrix=b'',
-               form_content='/Im1 Do', widget_rect=b'/Rect [20 20 100 40] ', inherit_media=False):
+               form_content='/Im1 Do', widget_rect=b'/Rect [20 20 100 40] ', inherit_media=False, inherit_crop=False):
     """One 200-point page with optional nested form matrices."""
     objects = [None, None, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
                b'<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\xff\x00\x00\nendstream']
@@ -40,8 +40,8 @@ def layout_pdf(content, *, crop=None, rotation=0, form_depth=0, widget=False, fo
         annots = b' /Annots [%d 0 R]' % field
     crop_box = b' /CropBox [%s]' % ' '.join(map(str, crop)).encode() if crop else b''
     media = b'/MediaBox [0 0 200 200] '
-    page = add(b'<< /Type /Page /Parent 2 0 R ' + (b'' if inherit_media else media) + b'/Rotate %d /Resources << ' % rotation + resources + b' >> /Contents %d 0 R' % data + crop_box + annots + b' >>')
-    objects[1] = b'<< /Type /Pages ' + (media if inherit_media else b'') + b'/Count 1 /Kids [%d 0 R] >>' % page
+    page = add(b'<< /Type /Page /Parent 2 0 R ' + (b'' if inherit_media else media) + b'/Rotate %d /Resources << ' % rotation + resources + b' >> /Contents %d 0 R' % data + (b'' if inherit_crop else crop_box) + annots + b' >>')
+    objects[1] = b'<< /Type /Pages ' + (media if inherit_media else b'') + (crop_box if inherit_crop else b'') + b' /Count 1 /Kids [%d 0 R] >>' % page
     objects[0] = b'<< /Type /Catalog /Pages 2 0 R' + (b' /AcroForm << /Fields [%d 0 R] >>' % field if field else b'') + b' >>'
     result = bytearray(b'%PDF-1.7\n%\xe2\xe3\xcf\xd3\n')
     offsets = [0]
@@ -167,6 +167,14 @@ class LayoutTests(unittest.TestCase):
         self.assert_box(scaled['box'], [30, 30, 150, 120])
         self.assertEqual(scaled['evidence'], {'horizontal': 4, 'vertical': 2})
 
+        # At 1x with a fractional right edge, exact endpoint joins must survive: [10,10,63.7,40].
+        fractional = form_grid.replace('50 ', '63.7 ')
+        page = self.analyze(layout_pdf('/Fm Do', form_depth=1, form_content=fractional))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        exact, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
+        self.assert_box(exact['box'], [10, 10, 63.7, 40])
+        self.assertEqual(exact['evidence'], {'horizontal': 4, 'vertical': 2})
+
     def test_disconnected_rules_and_empty_page_are_not_tables(self):
         # Each isolated group has two horizontals and two verticals, not four.
         content = ('0 w 10 20 m 70 20 l S 10 40 m 70 40 l S 10 20 m 10 40 l S 70 20 m 70 40 l S '
@@ -206,10 +214,12 @@ class LayoutTests(unittest.TestCase):
 
         complete = self.path.read_bytes()
         missing_rect = layout_pdf(content, widget=True, widget_rect=b'')  # PDFium reports a default empty Rect
+        null_rect = layout_pdf(content, widget=True, widget_rect=b'/Rect null ')  # null equals an absent entry
         for name, failure, issue, retained_kind, data in (
             ('FPDFPageObj_GetBounds', fail_path_bounds, 'rules_incomplete', 'widget', complete),
             ('FPDFAnnot_GetRect', lambda *args: 0, 'widgets_incomplete', 'table_candidate', complete),
             ('FPDFAnnot_GetRect', original_rect, 'widgets_incomplete', 'table_candidate', missing_rect),
+            ('FPDFAnnot_GetRect', original_rect, 'widgets_incomplete', 'table_candidate', null_rect),
         ):
             self.path.write_bytes(data)
             with self.subTest(issue=issue, data=len(data)), mock.patch.object(raw, name, failure):
@@ -263,7 +273,10 @@ class LayoutTests(unittest.TestCase):
         # media box with Letter; explicit degenerate boxes are not safe geometry.
         image = 'q 100 0 0 100 20 20 cm /Im1 Do Q'
         empty_media = layout_pdf(image).replace(b'/MediaBox [0 0 200 200]', b'/MediaBox [0 0 200   0]')
-        for data in (layout_pdf(image, crop=[20, 0, 20, 200]), empty_media):
+        # Inherited from /Pages, PDFium's local getters miss them, so the same substitution must not pass.
+        inherited_empty_media = layout_pdf(image, inherit_media=True).replace(b'/MediaBox [0 0 200 200]', b'/MediaBox [0 0 200   0]')
+        inherited_empty_crop = layout_pdf(image, crop=[20, 0, 20, 200], inherit_media=True, inherit_crop=True)
+        for data in (layout_pdf(image, crop=[20, 0, 20, 200]), empty_media, inherited_empty_media, inherited_empty_crop):
             with self.subTest(data=data[-80:]):
                 report = self.analyze(data)
                 page = report['pages'][0]
@@ -277,6 +290,11 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(page['status'], 'analyzed')
         self.assert_box(page['page_box'], [0, 0, 200, 200])
         self.assertAlmostEqual(page['coverage']['image'], .25, delta=.0001)
+        # A valid inherited crop with a nonzero origin is still the effective geometry.
+        page = self.analyze(layout_pdf(image, crop=[20, 20, 120, 120], inherit_media=True, inherit_crop=True))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        self.assert_box(page['page_box'], [20, 20, 120, 120])
+        self.assertAlmostEqual(page['coverage']['image'], 1, delta=.0001)
 
     def test_failed_text_measurement_keeps_image_and_unknown_coverage(self):
         self.path.write_bytes(layout_pdf('q 100 0 0 100 20 20 cm /Im1 Do Q BT /F1 20 Tf 20 30 Td (H) Tj ET'))
