@@ -119,9 +119,8 @@ def _f32(value):
 
 
 def _transform(points, matrix):
-    """PDFium's float32 point transform, so endpoints match those PDFium computes for the same source."""
     a, b, c, d, e, f = matrix
-    return [(_f32(_f32(_f32(a * x) + _f32(c * y)) + e), _f32(_f32(_f32(b * x) + _f32(d * y)) + f)) for x, y in points]
+    return [(a * x + c * y + e, b * x + d * y + f) for x, y in points]
 
 
 def _enclose(points):
@@ -226,7 +225,8 @@ def _tables(rules, page_box):
         if h[0] != "h":
             continue
         for j, v in enumerate(rules):
-            if v[0] == "v" and v[2] <= h[1] <= v[3] and h[2] <= v[1] <= h[3]:  # endpoints count
+            # endpoints count; PDFium holds coordinates as float32, so contacts compare at that input precision only
+            if v[0] == "v" and _f32(v[2]) <= _f32(h[1]) <= _f32(v[3]) and _f32(h[2]) <= _f32(v[1]) <= _f32(h[3]):
                 parent[root(i)] = root(j)
     groups = {}
     for i in range(len(rules)):
