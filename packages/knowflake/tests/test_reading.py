@@ -129,25 +129,31 @@ class ReadingTest(unittest.TestCase):
         original = inputs / "manual.txt"
         original.write_text("Synthetic original", encoding="utf-8")
         reading = inputs / "manual.md"
-        reading.write_text("# Footnoted limits\n\nSee the supplied table.", encoding="utf-8")
-        (inputs / "limits.csv").write_text("code,limit\n0012,12*\n", encoding="utf-8")
+        reading.write_text("# Footnoted limits\n\nToken0012 ordinary text.", encoding="utf-8")
+        (inputs / "limits.csv").write_text("code,limit\nToken0012,12*\n", encoding="utf-8")
+        (inputs / "reliable.csv").write_text("code,limit\nToken0012,12\n", encoding="utf-8")
         mapping = inputs / "mapping.json"
-        mapping.write_text(json.dumps({"schema_version": 1, "items": [
+        mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "excerpt", "items": [
             {"kind": "table", "path": "limits.csv", "label": "Footnoted limits",
-             "locations": [{"pdf_page": 7}]}
+             "locations": [{"pdf_page": 7}]},
+            {"kind": "table", "path": "reliable.csv", "label": "Reliable limits",
+             "locations": [{"pdf_page": 7}], "rows": [{"row": 1, "locations": [{"pdf_page": 7}]}]}
         ]}), encoding="utf-8")
         bundle = cast(Any, Bundle(self.vault))
-        result = bundle.ingest(original, reading_copy=reading, metadata=mapping, assets=["limits.csv"],
-                               title="Ambiguous", source_id="ambiguous")
-        hits = bundle.search("0012", passages=True, source_id="ambiguous").hits
-        self.assertEqual(len(hits), 1)
-        evidence = bundle.resolve(hits[0].citation, verify=True)
+        result = bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                               assets=["limits.csv", "reliable.csv"], title="Ambiguous", source_id="ambiguous")
+        bundle.promote(result.capture_id)
+        hits = bundle.search("Token0012", passages=True, source_id="ambiguous").hits
+        self.assertEqual(len(hits), 3)
+        by_text = {bundle.resolve(hit.citation).text: hit for hit in hits}
+        uncertain = by_text["code,limit\nToken0012,12*"]
+        evidence = bundle.resolve(uncertain.citation, verify=True)
         self.assertEqual(evidence.capture_id, result.capture_id)
         self.assertIsNone(evidence.row)
         self.assertIn({"pdf_page": 7}, evidence.locations)
         self.assertTrue(evidence.warnings)
         self.assertEqual(evidence.table_status, "available")
-        cli = json.loads(self.sb("evidence", hits[0].citation, "--verify", "--json"))
+        cli = json.loads(self.sb("evidence", uncertain.citation, "--verify", "--json"))
         self.assertIsNone(cli["row"])
         self.assertTrue(cli["warnings"])
         self.assertIn({"pdf_page": 7}, cli["locations"])
@@ -155,11 +161,24 @@ class ReadingTest(unittest.TestCase):
         # The row-association limitation is on the hit itself, also after a rebuild (D9, D12).
         limitation = [w for w in evidence.warnings if re.search(r"\brows?\b", w)]
         self.assertTrue(limitation)
-        self.assertTrue(set(limitation) <= set(hits[0].warnings))
+        common = "excerpt: coverage of the source is partial"
+        for hit in hits:
+            self.assertIn(common, hit.warnings)
+            if hit.citation == uncertain.citation:
+                self.assertTrue(set(limitation) <= set(hit.warnings))
+            else:
+                self.assertTrue(set(limitation).isdisjoint(hit.warnings))
+        for scope in ({"source_id": "ambiguous"}, {"capture_id": result.capture_id}):
+            miss = bundle.search("no-such-token", passages=True, **scope)
+            self.assertEqual(miss.hits, [])
+            self.assertIn(common, miss.warnings)
+            self.assertTrue(set(limitation).isdisjoint(miss.warnings))
         bundle.index()
-        hit, = bundle.search("0012", passages=True, source_id="ambiguous").hits
+        hits = bundle.search("Token0012", passages=True, source_id="ambiguous").hits
+        hit, = [hit for hit in hits if hit.citation == uncertain.citation]
         self.assertTrue(set(limitation) <= set(hit.warnings))
-        cli_hit, = json.loads(self.sb("search", "0012", "--passages", "--source-id", "ambiguous", "--json"))["hits"]
+        cli_hits = json.loads(self.sb("search", "Token0012", "--passages", "--source-id", "ambiguous", "--json"))["hits"]
+        cli_hit, = [hit for hit in cli_hits if hit["citation"] == uncertain.citation]
         self.assertTrue(set(limitation) <= set(cli_hit["warnings"]))
 
     def test_follow_evidence_to_the_cited_version(self):
@@ -500,6 +519,11 @@ class ReadingTest(unittest.TestCase):
         # A preference whose capture is gone is an error, never a miss or a fallback to A or C.
         import shutil
         shutil.rmtree((self.vault / b.path).parent)
+        # The same open bundle must detect damage on the next search, even a miss.
+        for query in ("Blue", "unrelated-token"):
+            with self.assertRaises(KnowflakeError) as broken:
+                reopened.search(query, passages=True, source_id="manual")
+            self.assertEqual(broken.exception.code, "broken_preference")
         reopened.index()
         for scope in ({"source_id": "manual"}, {}):
             with self.assertRaises(KnowflakeError) as broken:
