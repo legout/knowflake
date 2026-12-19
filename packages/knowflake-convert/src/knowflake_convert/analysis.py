@@ -3,6 +3,7 @@
 Plan 0004 step 1: physical page layout only. Heading candidates, the package export and the CLI arrive in step 2.
 """
 
+import ctypes
 import math
 
 import pypdfium2
@@ -84,12 +85,23 @@ def _analyze_page(document, index):
 def _page_box(page):
     """Effective crop ∩ media box in unrotated canvas units, or None when unsafe."""
     try:
+        # PDFium silently swaps an empty crop for the media box and an empty media box for Letter.
+        # shortcut: only boxes in the page dictionary are seen (PDFium's getters skip inherited ones); an
+        # inherited degenerate box still falls back. Upgrade if such files appear.
+        for explicit in (page.get_mediabox(fallback_ok=False), page.get_cropbox(fallback_ok=False)):
+            if explicit is not None and not _positive(explicit):
+                return None
         left, bottom, right, top = page.get_bbox()
     except Exception:
         return None
-    if not all(math.isfinite(v) for v in (left, bottom, right, top)) or right <= left or top <= bottom:
+    if not _positive((left, bottom, right, top)) or right <= left or top <= bottom:
         return None
     return (left, bottom, right, top)
+
+
+def _positive(box):
+    """Finite with nonzero width and height in either corner order."""
+    return all(math.isfinite(v) for v in box) and box[0] != box[2] and box[1] != box[3]
 
 
 def _clip(box, page_box):
@@ -140,6 +152,8 @@ def _objects(page, page_box, images, issues):
             elif kind == pdfium_c.FPDF_PAGEOBJ_PATH:
                 try:
                     left, bottom, right, top = obj.get_bounds()
+                    if _hairline(obj):  # undo PDFium's 0.5 container-space padding so scaling cannot thicken it
+                        left, bottom, right, top = left + .5, bottom + .5, right - .5, top - .5
                     box = _enclose(_to_page([(left, bottom), (right, bottom), (left, top), (right, top)], obj))
                 except Exception:
                     issues.add("rules_incomplete")
@@ -150,6 +164,13 @@ def _objects(page, page_box, images, issues):
     except Exception:
         issues.update(("image_incomplete", "rules_incomplete"))
     return rules
+
+
+def _hairline(obj):
+    fill, stroke, width = ctypes.c_int(), ctypes.c_int(), ctypes.c_float()
+    if not (pdfium_c.FPDFPath_GetDrawMode(obj, fill, stroke) and pdfium_c.FPDFPageObj_GetStrokeWidth(obj, width)):
+        raise pypdfium2.PdfiumError("Failed to read path stroke.")
+    return bool(stroke.value) and width.value == 0
 
 
 def _rule(box, page_box):
@@ -221,7 +242,8 @@ def _widgets(page, page_box, widgets, issues):
             if pdfium_c.FPDFAnnot_GetSubtype(annot) != pdfium_c.FPDF_ANNOT_WIDGET:
                 continue
             rect = pdfium_c.FS_RECTF()
-            if not pdfium_c.FPDFAnnot_GetRect(annot, rect):
+            # PDFium reports success with an empty rectangle when /Rect is missing
+            if not pdfium_c.FPDFAnnot_HasKey(annot, b"Rect") or not pdfium_c.FPDFAnnot_GetRect(annot, rect):
                 issues.add("widgets_incomplete")
                 continue
             box = (min(rect.left, rect.right), min(rect.bottom, rect.top), max(rect.left, rect.right), max(rect.bottom, rect.top))
@@ -243,7 +265,7 @@ def _coverage(images, texts, page_box, images_known, texts_known):
         width = x1 - x0
         image += width * sum(hi - lo for lo, hi in a)
         text += width * sum(hi - lo for lo, hi in t)
-        overlap += width * sum(max(0.0, min(ah, th) - max(al, tl)) for al, ah in a for tl, th in t)
+        overlap += width * _intersection(a, t)
     area = (page_box[2] - page_box[0]) * (page_box[3] - page_box[1])
     image, text, overlap = (min(1.0, value / area) for value in (image, text, overlap))
     return {
@@ -251,6 +273,18 @@ def _coverage(images, texts, page_box, images_known, texts_known):
         "text": text if texts_known else None,
         "overlap": overlap if images_known and texts_known else None,
     }
+
+
+def _intersection(a, b):
+    """Total length shared by two sorted lists of disjoint intervals, in one linear walk."""
+    total, i, j = 0.0, 0, 0
+    while i < len(a) and j < len(b):
+        total += max(0.0, min(a[i][1], b[j][1]) - max(a[i][0], b[j][0]))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
 
 
 def _merge(intervals):
