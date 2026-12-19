@@ -18,6 +18,7 @@ REMEDIES = {
 }
 
 _OBSERVATIONS = ("native_chars", "images", "paths", "widgets", "rotation", "page_label")
+_SAME_LINE = 0.1  # points of baseline float noise still read as one line
 _FORM_DEPTH = 15  # nesting levels of Form XObjects traversed; deeper content makes the counts unknown
 
 
@@ -144,22 +145,29 @@ def _title(bookmark):
 
 def _destination(document, bookmark, page_count):
     """Return (local page index or None, destination y or None) without resolving anything external."""
+    action = pdfium_c.FPDFBookmark_GetAction(bookmark)
+    # PDFium also hands out the /D of a remote (GoToR) action as a destination: only local jumps count
+    if action and pdfium_c.FPDFAction_GetType(action) != pdfium_c.PDFACTION_GOTO:
+        return None, None
     dest = pdfium_c.FPDFBookmark_GetDest(document, bookmark)
-    if not dest:
-        action = pdfium_c.FPDFBookmark_GetAction(bookmark)
-        if not action or pdfium_c.FPDFAction_GetType(action) != pdfium_c.PDFACTION_GOTO:
-            return None, None
+    if not dest and action:
         dest = pdfium_c.FPDFAction_GetDest(document, action)
-        if not dest:
-            return None, None
+    if not dest:
+        return None, None
     page = pdfium_c.FPDFDest_GetDestPageIndex(document, dest)
     if not 0 <= page < page_count:
         return None, None
     has_x, has_y, has_zoom = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
     x, y, zoom = ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
-    if not pdfium_c.FPDFDest_GetLocationInPage(dest, has_x, has_y, has_zoom, x, y, zoom) or not has_y.value:
-        return page, None
-    return page, (y.value if math.isfinite(y.value) else None)
+    if pdfium_c.FPDFDest_GetLocationInPage(dest, has_x, has_y, has_zoom, x, y, zoom):  # XYZ only
+        top = y.value if has_y.value else None
+    else:
+        count, params = ctypes.c_ulong(), (ctypes.c_float * 4)()
+        mode = pdfium_c.FPDFDest_GetView(dest, count, params)
+        # PDFium reads a null top as 0, so an explicit 0 is indistinguishable from "unchanged": abstain
+        explicit = mode in (pdfium_c.PDFDEST_VIEW_FITH, pdfium_c.PDFDEST_VIEW_FITBH) and count.value >= 1 and params[0] != 0
+        top = params[0] if explicit else None
+    return page, (top if top is not None and math.isfinite(top) else None)
 
 
 def _support(bookmarks, pages, texts):
@@ -185,15 +193,15 @@ def _unsupported(bookmark, pages, texts, same_target):
     page = pages[index]
     if page["status"] == "failed" or page["native_chars"] is None or index not in texts:
         return "page_unavailable"
-    chars, bottom, top = texts[index]
+    chars, (left, bottom, right, top) = texts[index]
     if y is None or page["rotation"] != 0 or not bottom <= y <= top:
         return "no_usable_position"
     if same_target > 1:
         return "ambiguous"
     low, high = max(bottom, y - 33), min(top, y + 8)
-    band = [(char, base) for char, base in chars if low <= base <= high]
-    baselines = {base for char, base in band if not char.isspace()}
-    if len(baselines) > 1:
+    band = [(char, base) for char, x, base in chars if low <= base <= high and left <= x <= right]
+    baselines = [base for char, base in band if not char.isspace()]
+    if baselines and max(baselines) - min(baselines) > _SAME_LINE:
         return "ambiguous"
     if baselines and _words("".join(char for char, _ in band)) == _words(bookmark["title"]):
         return None
@@ -205,13 +213,13 @@ def _words(text):
 
 
 def _positioned_chars(textpage):
-    """Each character with its baseline (rounded to absorb float noise) in PDF page coordinates."""
+    """Each character with its origin (x, baseline) in PDF page coordinates."""
     x, y = ctypes.c_double(), ctypes.c_double()
     chars = []
     for i in range(pdfium_c.FPDFText_CountChars(textpage)):
         if not pdfium_c.FPDFText_GetCharOrigin(textpage, i, x, y):
             raise pypdfium2.PdfiumError("Failed to get character origin.")
-        chars.append((chr(pdfium_c.FPDFText_GetUnicode(textpage, i)), round(y.value, 1)))
+        chars.append((chr(pdfium_c.FPDFText_GetUnicode(textpage, i)), x.value, y.value))
     return chars
 
 
@@ -236,8 +244,7 @@ def _inspect_page(document, index, texts=None):
         else:
             if texts is not None:
                 try:  # outline evidence only: a failure here leaves the target page unavailable, not the page partial
-                    left, bottom, right, top = page.get_cropbox()
-                    texts[index] = (_positioned_chars(textpage), bottom, top)
+                    texts[index] = (_positioned_chars(textpage), page.get_bbox())
                 except Exception:
                     texts.pop(index, None)
         try:
