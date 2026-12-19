@@ -16,7 +16,8 @@ def stream(data, extra=b''):
     return b'<< /Length %d ' % len(data) + extra + b' >>\nstream\n' + data + b'\nendstream'
 
 
-def layout_pdf(content, *, crop=None, rotation=0, form_depth=0, widget=False, form_matrix=b''):
+def layout_pdf(content, *, crop=None, rotation=0, form_depth=0, widget=False, form_matrix=b'',
+               form_content='/Im1 Do', widget_rect=b'/Rect [20 20 100 40] ', inherit_media=False):
     """One 200-point page with optional nested form matrices."""
     objects = [None, None, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
                b'<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\xff\x00\x00\nendstream']
@@ -27,7 +28,7 @@ def layout_pdf(content, *, crop=None, rotation=0, form_depth=0, widget=False, fo
 
     child = None
     for _ in range(form_depth):
-        body = '/Im1 Do' if child is None else '/Fm Do'
+        body = form_content if child is None else '/Fm Do'
         resources = b'/Resources << /XObject << /Im1 4 0 R' + (b' /Fm %d 0 R' % child if child else b'') + b' >> >>'
         child = add(stream(body, b'/Type /XObject /Subtype /Form /BBox [0 0 200 200] ' + form_matrix + resources))
     resources = b'/Font << /F1 3 0 R >> /XObject << /Im1 4 0 R' + (b' /Fm %d 0 R' % child if child else b'') + b' >>'
@@ -35,11 +36,12 @@ def layout_pdf(content, *, crop=None, rotation=0, form_depth=0, widget=False, fo
     annots = b''
     field = None
     if widget:
-        field = add(b'<< /Type /Annot /Subtype /Widget /FT /Tx /T (private) /Rect [20 20 100 40] /F 4 >>')
+        field = add(b'<< /Type /Annot /Subtype /Widget /FT /Tx /T (private) ' + widget_rect + b'/F 4 >>')
         annots = b' /Annots [%d 0 R]' % field
     crop_box = b' /CropBox [%s]' % ' '.join(map(str, crop)).encode() if crop else b''
-    page = add(b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Rotate %d /Resources << ' % rotation + resources + b' >> /Contents %d 0 R' % data + crop_box + annots + b' >>')
-    objects[1] = b'<< /Type /Pages /Count 1 /Kids [%d 0 R] >>' % page
+    media = b'/MediaBox [0 0 200 200] '
+    page = add(b'<< /Type /Page /Parent 2 0 R ' + (b'' if inherit_media else media) + b'/Rotate %d /Resources << ' % rotation + resources + b' >> /Contents %d 0 R' % data + crop_box + annots + b' >>')
+    objects[1] = b'<< /Type /Pages ' + (media if inherit_media else b'') + b'/Count 1 /Kids [%d 0 R] >>' % page
     objects[0] = b'<< /Type /Catalog /Pages 2 0 R' + (b' /AcroForm << /Fields [%d 0 R] >>' % field if field else b'') + b' >>'
     result = bytearray(b'%PDF-1.7\n%\xe2\xe3\xcf\xd3\n')
     offsets = [0]
@@ -120,6 +122,24 @@ class LayoutTests(unittest.TestCase):
                 self.assertAlmostEqual(page['coverage']['text'], expected, delta=.0001)
                 self.assertAlmostEqual(page['coverage']['overlap'], expected if overlap else 0, delta=.0001)
 
+    def test_multiple_intervals_per_slab_overlap(self):
+        # Images [0,0,100,100] and [0,120,100,160]; texts [20,90,60,130] and [40,150,80,170].
+        # Within x=40..60 one text interval meets both images and one image meets both texts.
+        # Image 10000+4000, text 1600+800, overlap 400+400+400; page area 40000.
+        def text(x0, y0, x1, y1):  # Helvetica H at 20pt has glyph box [1.54,0,12.92,14.36]
+            a, d = (x1 - x0) / 11.38, (y1 - y0) / 14.36
+            return f'BT /F1 20 Tf {a:.6f} 0 0 {d:.6f} {x0 - 1.54 * a:.6f} {y0} Tm (H) Tj ET '
+        content = ('q 100 0 0 100 0 0 cm /Im1 Do Q q 100 0 0 40 0 120 cm /Im1 Do Q '
+                   + text(20, 90, 60, 130) + text(40, 150, 80, 170))
+        page = self.analyze(layout_pdf(content))['pages'][0]
+        texts = [r['box'] for r in page['regions'] if r['kind'] == 'text']
+        self.assertEqual(len(texts), 2)
+        self.assert_box(texts[0], [40, 150, 80, 170])
+        self.assert_box(texts[1], [20, 90, 60, 130])
+        self.assertAlmostEqual(page['coverage']['image'], 14000 / 40000, delta=.0001)
+        self.assertAlmostEqual(page['coverage']['text'], 2400 / 40000, delta=.0001)
+        self.assertAlmostEqual(page['coverage']['overlap'], 1200 / 40000, delta=.0001)
+
     def test_mixed_regions_connected_rules_and_sort_order(self):
         # Four horizontal and two vertical segments meet at endpoints. Repeating
         # a rule does not add a distinct position; the widget overlaps the image.
@@ -137,6 +157,15 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(grid_region['evidence']['vertical'], 2)
         keys = [(-r['box'][3], r['box'][0], -r['box'][1], r['box'][2], r['kind']) for r in page['regions']]
         self.assertEqual(keys, sorted(keys))
+
+        # The same zero-width grid drawn in a form placed at 3x: hairlines stay
+        # rules, so horizontals at form y=10..40 from x=10..50 give [30,30,150,120].
+        form_grid = '0 w ' + ' '.join(f'10 {y} m 50 {y} l S' for y in (10, 20, 30, 40)) + ' 10 10 m 10 40 l S 50 10 m 50 40 l S'
+        page = self.analyze(layout_pdf('q 3 0 0 3 0 0 cm /Fm Do Q', form_depth=1, form_content=form_grid))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        scaled, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
+        self.assert_box(scaled['box'], [30, 30, 150, 120])
+        self.assertEqual(scaled['evidence'], {'horizontal': 4, 'vertical': 2})
 
     def test_disconnected_rules_and_empty_page_are_not_tables(self):
         # Each isolated group has two horizontals and two verticals, not four.
@@ -168,17 +197,22 @@ class LayoutTests(unittest.TestCase):
         self.path.write_bytes(layout_pdf(content, widget=True))
         raw = pypdfium2.raw
         original_bounds = raw.FPDFPageObj_GetBounds
+        original_rect = raw.FPDFAnnot_GetRect
 
         def fail_path_bounds(obj, *args):
             if raw.FPDFPageObj_GetType(obj) == raw.FPDF_PAGEOBJ_PATH:
                 return 0
             return original_bounds(obj, *args)
 
-        for name, failure, issue, retained_kind in (
-            ('FPDFPageObj_GetBounds', fail_path_bounds, 'rules_incomplete', 'widget'),
-            ('FPDFAnnot_GetRect', lambda *args: 0, 'widgets_incomplete', 'table_candidate'),
+        complete = self.path.read_bytes()
+        missing_rect = layout_pdf(content, widget=True, widget_rect=b'')  # PDFium reports a default empty Rect
+        for name, failure, issue, retained_kind, data in (
+            ('FPDFPageObj_GetBounds', fail_path_bounds, 'rules_incomplete', 'widget', complete),
+            ('FPDFAnnot_GetRect', lambda *args: 0, 'widgets_incomplete', 'table_candidate', complete),
+            ('FPDFAnnot_GetRect', original_rect, 'widgets_incomplete', 'table_candidate', missing_rect),
         ):
-            with self.subTest(issue=issue), mock.patch.object(raw, name, failure):
+            self.path.write_bytes(data)
+            with self.subTest(issue=issue, data=len(data)), mock.patch.object(raw, name, failure):
                 report = analyze_pdf(self.path)
             page = report['pages'][0]
             self.assertEqual(report['status'], 'partial')
@@ -191,6 +225,12 @@ class LayoutTests(unittest.TestCase):
             self.assertAlmostEqual(page['coverage']['image'], .25, delta=.0001)
             self.assertGreater(page['coverage']['text'], 0)
             self.assertEqual(page['coverage']['overlap'], 0)
+
+        # A supplied zero-area Rect is a measured empty widget box, not a fault.
+        page = self.analyze(layout_pdf(content, widget=True, widget_rect=b'/Rect [20 20 20 40] '))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        self.assertEqual(page['issues'], [])
+        self.assertNotIn('widget', [r['kind'] for r in page['regions']])
 
     def test_truncated_forms_keep_sibling_in_both_orders(self):
         sibling = 'q 40 0 0 50 120 100 cm /Im1 Do Q'
@@ -218,6 +258,25 @@ class LayoutTests(unittest.TestCase):
         self.assertIsNone(page['page_box'])
         self.assertEqual(page['regions'], [])
         self.assertEqual(page['coverage'], {'image': None, 'text': None, 'overlap': None})
+
+        # PDFium silently replaces an empty crop with the media box and an empty
+        # media box with Letter; explicit degenerate boxes are not safe geometry.
+        image = 'q 100 0 0 100 20 20 cm /Im1 Do Q'
+        empty_media = layout_pdf(image).replace(b'/MediaBox [0 0 200 200]', b'/MediaBox [0 0 200   0]')
+        for data in (layout_pdf(image, crop=[20, 0, 20, 200]), empty_media):
+            with self.subTest(data=data[-80:]):
+                report = self.analyze(data)
+                page = report['pages'][0]
+                self.assertEqual(report['status'], 'partial')
+                self.assertEqual(page['status'], 'partial')
+                self.assertEqual(page['issues'], ['geometry_unavailable'])
+                self.assertIsNone(page['page_box'])
+                self.assertEqual(page['regions'], [])
+                self.assertEqual(page['coverage'], {'image': None, 'text': None, 'overlap': None})
+        page = self.analyze(layout_pdf(image, inherit_media=True))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        self.assert_box(page['page_box'], [0, 0, 200, 200])
+        self.assertAlmostEqual(page['coverage']['image'], .25, delta=.0001)
 
     def test_failed_text_measurement_keeps_image_and_unknown_coverage(self):
         self.path.write_bytes(layout_pdf('q 100 0 0 100 20 20 cm /Im1 Do Q BT /F1 20 Tf 20 30 Td (H) Tj ET'))
