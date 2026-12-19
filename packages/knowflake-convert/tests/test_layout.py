@@ -167,6 +167,23 @@ class LayoutTests(unittest.TestCase):
         self.assert_box(scaled['box'], [30, 30, 150, 120])
         self.assertEqual(scaled['evidence'], {'horizontal': 4, 'vertical': 2})
 
+        # The top rule encoded as a cubic with collinear control points is the same straight hairline.
+        cubic = form_grid.replace('10 40 m 50 40 l S', '10 40 m 20 40 40 40 50 40 c S')
+        page = self.analyze(layout_pdf('q 3 0 0 3 0 0 cm /Fm Do Q', form_depth=1, form_content=cubic))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        curved, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
+        self.assert_box(curved['box'], [30, 30, 150, 120])
+        self.assertEqual(curved['evidence'], {'horizontal': 4, 'vertical': 2})
+
+        # Horizontals under x -> .7*x + 10 end at 80, where untransformed verticals stand: [10,10,80,40].
+        mixed = ('0 w q 0.7 0 0 1 10 0 cm ' + ' '.join(f'0 {y} m 100 {y} l S' for y in (10, 20, 30, 40))
+                 + ' Q 10 10 m 10 40 l S 80 10 m 80 40 l S')
+        page = self.analyze(layout_pdf(mixed))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        joined, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
+        self.assert_box(joined['box'], [10, 10, 80, 40])
+        self.assertEqual(joined['evidence'], {'horizontal': 4, 'vertical': 2})
+
         # At 1x with a fractional right edge, exact endpoint joins must survive: [10,10,63.7,40].
         fractional = form_grid.replace('50 ', '63.7 ')
         page = self.analyze(layout_pdf('/Fm Do', form_depth=1, form_content=fractional))['pages'][0]
@@ -270,13 +287,10 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(page['coverage'], {'image': None, 'text': None, 'overlap': None})
 
         # PDFium silently replaces an empty crop with the media box and an empty
-        # media box with Letter; explicit degenerate boxes are not safe geometry.
+        # media box with Letter; explicit local degenerate boxes are not safe geometry.
         image = 'q 100 0 0 100 20 20 cm /Im1 Do Q'
         empty_media = layout_pdf(image).replace(b'/MediaBox [0 0 200 200]', b'/MediaBox [0 0 200   0]')
-        # Inherited from /Pages, PDFium's local getters miss them, so the same substitution must not pass.
-        inherited_empty_media = layout_pdf(image, inherit_media=True).replace(b'/MediaBox [0 0 200 200]', b'/MediaBox [0 0 200   0]')
-        inherited_empty_crop = layout_pdf(image, crop=[20, 0, 20, 200], inherit_media=True, inherit_crop=True)
-        for data in (layout_pdf(image, crop=[20, 0, 20, 200]), empty_media, inherited_empty_media, inherited_empty_crop):
+        for data in (layout_pdf(image, crop=[20, 0, 20, 200]), empty_media):
             with self.subTest(data=data[-80:]):
                 report = self.analyze(data)
                 page = report['pages'][0]
@@ -290,6 +304,25 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(page['status'], 'analyzed')
         self.assert_box(page['page_box'], [0, 0, 200, 200])
         self.assertAlmostEqual(page['coverage']['image'], .25, delta=.0001)
+        # R2: inherited boxes report PDFium's effective geometry. A degenerate inherited media box
+        # yields the same Letter page as a valid inherited Letter box; a degenerate inherited crop
+        # yields the inherited media box, as with no crop. Neither is an inferred error.
+        letter = layout_pdf(image, inherit_media=True).replace(b'/MediaBox [0 0 200 200]', b'/MediaBox [0 0 612 792]')
+        inherited_empty_media = layout_pdf(image, inherit_media=True).replace(b'/MediaBox [0 0 200 200]', b'/MediaBox [0 0 200   0]')
+        inherited_empty_crop = layout_pdf(image, crop=[20, 0, 20, 200], inherit_media=True, inherit_crop=True)
+        for data, page_box, image_fraction in ((letter, [0, 0, 612, 792], 10000 / (612 * 792)),
+                                               (inherited_empty_media, [0, 0, 612, 792], 10000 / (612 * 792)),
+                                               (inherited_empty_crop, [0, 0, 200, 200], .25)):
+            with self.subTest(data=data[-80:]):
+                report = self.analyze(data)
+                page = report['pages'][0]
+                self.assertEqual(report['status'], 'ok')
+                self.assertEqual(page['status'], 'analyzed')
+                self.assertEqual(page['issues'], [])
+                self.assert_box(page['page_box'], page_box)
+                self.assertEqual(page['coverage']['text'], 0)
+                self.assertEqual(page['coverage']['overlap'], 0)
+                self.assertAlmostEqual(page['coverage']['image'], image_fraction, delta=.0001)
         # A valid inherited crop with a nonzero origin is still the effective geometry.
         page = self.analyze(layout_pdf(image, crop=[20, 20, 120, 120], inherit_media=True, inherit_crop=True))['pages'][0]
         self.assertEqual(page['status'], 'analyzed')
