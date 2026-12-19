@@ -75,6 +75,7 @@ class LayoutTests(unittest.TestCase):
         content = ('q 80 0 0 100 0 0 cm /Im1 Do Q '
                    'q 80 0 0 100 80 0 cm /Im1 Do Q '
                    'q 80 0 0 100 0 0 cm /Im1 Do Q '
+                   'q 80 0 0 100 40 0 cm /Im1 Do Q '
                    'q 10 0 0 100 199.75 0 cm /Im1 Do Q '
                    'q 10 0 0 10 210 210 cm /Im1 Do Q')
         report = self.analyze(layout_pdf(content, rotation=90))
@@ -82,9 +83,9 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(page['status'], 'analyzed')
         self.assert_box(page['page_box'], [0, 0, 200, 200])
         images = [r for r in page['regions'] if r['kind'] == 'image']
-        self.assertEqual(len(images), 4)
-        self.assertEqual([r['evidence']['source'] for r in images], ['image_object'] * 4)
-        for region, expected in zip(images, ([0, 0, 80, 100], [0, 0, 80, 100], [80, 0, 160, 100], [199.75, 0, 200, 100]), strict=True):
+        self.assertEqual(len(images), 5)
+        self.assertEqual([r['evidence']['source'] for r in images], ['image_object'] * 5)
+        for region, expected in zip(images, ([0, 0, 80, 100], [0, 0, 80, 100], [40, 0, 120, 100], [80, 0, 160, 100], [199.75, 0, 200, 100]), strict=True):
             self.assert_box(region['box'], expected)
         self.assertAlmostEqual(page['coverage']['image'], 16025 / 40000, delta=0.0001)
         self.assertEqual(page['coverage']['text'], 0)
