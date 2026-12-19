@@ -37,9 +37,20 @@ sorted `review` list (`no_native_text`, `visual_content`, `form_fields`,
 `unknown_observation`, `page_failed`). An unknown measurement is `null`, never
 zero. `page_label` is the explicit PDF page label only.
 
-Outline corroboration is not implemented yet. A PDF without bookmarks reports
-`outline: []`; a PDF with bookmarks reports `outline: []` with the issue
-`outline_incomplete` and status `partial`, never an empty outline as complete.
+`outline` lists bookmarks in document order, each with `title` (original),
+`depth` (top level 1), `pdf_page` (local destination or `null`), `support`
+and `reason`. A PDF without bookmarks reports `outline: []`. A bookmark is
+`corroborated` only when its local destination has a vertical position on a
+successfully read, unrotated page and the band from 33 points below to
+8 points above it (clipped to the page) holds exactly one text line equal to
+the whole title after collapsing whitespace. Otherwise it is `unresolved` with
+the first applicable reason: `no_local_page`, `page_unavailable`,
+`no_usable_position`, `ambiguous` (duplicate target or more than one line in
+the band) or `text_mismatch`. Corroboration marks a candidate section start
+only; it assigns no text, table or page to a section. External destinations
+and link actions are never followed. If bookmark traversal fails part way,
+the entries read so far are kept and the report is `partial` with
+`outline_incomplete`; page observations are unaffected.
 
 ## Results
 

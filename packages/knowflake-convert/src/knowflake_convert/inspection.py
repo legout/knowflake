@@ -1,6 +1,8 @@
 """Offline inspection of one local PDF: page observations without guessed content."""
 
+import ctypes
 import hashlib
+import math
 import os
 import stat
 
@@ -82,8 +84,10 @@ def _inspect_bytes(data):
         page_count = len(document)
         if page_count <= 0:
             raise InspectionError("invalid_pdf")
-        pages = [_inspect_page(document, index) for index in range(page_count)]
-        outline_complete = _outline_is_empty(document)
+        bookmarks, outline_complete = _read_outline(document, page_count)
+        targets = {b["page"] for b in bookmarks if b["page"] is not None}
+        texts = {}  # positioned characters of bookmark target pages, captured while the page is open
+        pages = [_inspect_page(document, index, texts if index in targets else None) for index in range(page_count)]
     finally:
         document.close()
 
@@ -99,20 +103,119 @@ def _inspect_bytes(data):
         "source_sha256": hashlib.sha256(data).hexdigest(),
         "page_count": page_count,
         "pages": pages,
-        "outline": [],
+        "outline": _support(bookmarks, pages, texts),
         "issues": issues,
     }
 
 
-def _outline_is_empty(document):
-    # shortcut: bookmark corroboration is not implemented yet (#20), so any outline is reported incomplete.
+def _read_outline(document, page_count):
+    """Walk bookmarks in document order; return (entries, complete). Actions are only read, never followed."""
+    entries, seen = [], set()
+    stack = []  # (bookmark, depth) still to visit, in reverse order
     try:
-        return not pdfium_c.FPDFBookmark_GetFirstChild(document, None)
+        first = pdfium_c.FPDFBookmark_GetFirstChild(document, None)
+        if first:
+            stack.append((first, 1))
+        while stack:
+            bookmark, depth = stack.pop()
+            address = ctypes.addressof(bookmark.contents)
+            if address in seen:  # circular bookmark structure: the rest cannot be trusted
+                return entries, False
+            seen.add(address)
+            page, y = _destination(document, bookmark, page_count)
+            entries.append({"title": _title(bookmark), "depth": depth, "page": page, "y": y})
+            sibling = pdfium_c.FPDFBookmark_GetNextSibling(document, bookmark)
+            if sibling:
+                stack.append((sibling, depth))
+            child = pdfium_c.FPDFBookmark_GetFirstChild(document, bookmark)
+            if child:
+                stack.append((child, depth + 1))
     except Exception:
-        return False
+        return entries, False
+    return entries, True
 
 
-def _inspect_page(document, index):
+def _title(bookmark):
+    size = pdfium_c.FPDFBookmark_GetTitle(bookmark, None, 0)
+    buffer = ctypes.create_string_buffer(size)
+    pdfium_c.FPDFBookmark_GetTitle(bookmark, buffer, size)
+    return buffer.raw[: max(size - 2, 0)].decode("utf-16-le", errors="replace")
+
+
+def _destination(document, bookmark, page_count):
+    """Return (local page index or None, destination y or None) without resolving anything external."""
+    dest = pdfium_c.FPDFBookmark_GetDest(document, bookmark)
+    if not dest:
+        action = pdfium_c.FPDFBookmark_GetAction(bookmark)
+        if not action or pdfium_c.FPDFAction_GetType(action) != pdfium_c.PDFACTION_GOTO:
+            return None, None
+        dest = pdfium_c.FPDFAction_GetDest(document, action)
+        if not dest:
+            return None, None
+    page = pdfium_c.FPDFDest_GetDestPageIndex(document, dest)
+    if not 0 <= page < page_count:
+        return None, None
+    has_x, has_y, has_zoom = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    x, y, zoom = ctypes.c_float(), ctypes.c_float(), ctypes.c_float()
+    if not pdfium_c.FPDFDest_GetLocationInPage(dest, has_x, has_y, has_zoom, x, y, zoom) or not has_y.value:
+        return page, None
+    return page, (y.value if math.isfinite(y.value) else None)
+
+
+def _support(bookmarks, pages, texts):
+    """Apply the conservative destination-band test; abstain with the first applicable reason."""
+    targets = [(b["page"], b["y"]) for b in bookmarks if b["page"] is not None and b["y"] is not None]
+    outline = []
+    for b in bookmarks:
+        reason = _unsupported(b, pages, texts, targets.count((b["page"], b["y"])))
+        outline.append({
+            "title": b["title"],
+            "depth": b["depth"],
+            "pdf_page": None if b["page"] is None else b["page"] + 1,
+            "support": "unresolved" if reason else "corroborated",
+            "reason": reason,
+        })
+    return outline
+
+
+def _unsupported(bookmark, pages, texts, same_target):
+    index, y = bookmark["page"], bookmark["y"]
+    if index is None:
+        return "no_local_page"
+    page = pages[index]
+    if page["status"] == "failed" or page["native_chars"] is None or index not in texts:
+        return "page_unavailable"
+    chars, bottom, top = texts[index]
+    if y is None or page["rotation"] != 0 or not bottom <= y <= top:
+        return "no_usable_position"
+    if same_target > 1:
+        return "ambiguous"
+    low, high = max(bottom, y - 33), min(top, y + 8)
+    band = [(char, base) for char, base in chars if low <= base <= high]
+    baselines = {base for char, base in band if not char.isspace()}
+    if len(baselines) > 1:
+        return "ambiguous"
+    if baselines and _words("".join(char for char, _ in band)) == _words(bookmark["title"]):
+        return None
+    return "text_mismatch"
+
+
+def _words(text):
+    return " ".join(text.split())
+
+
+def _positioned_chars(textpage):
+    """Each character with its baseline (rounded to absorb float noise) in PDF page coordinates."""
+    x, y = ctypes.c_double(), ctypes.c_double()
+    chars = []
+    for i in range(pdfium_c.FPDFText_CountChars(textpage)):
+        if not pdfium_c.FPDFText_GetCharOrigin(textpage, i, x, y):
+            raise pypdfium2.PdfiumError("Failed to get character origin.")
+        chars.append((chr(pdfium_c.FPDFText_GetUnicode(textpage, i)), round(y.value, 1)))
+    return chars
+
+
+def _inspect_page(document, index, texts=None):
     slot = {"pdf_page": index + 1, "status": "failed", **dict.fromkeys(_OBSERVATIONS), "review": ["page_failed"]}
     try:
         page = document.get_page(index)
@@ -124,11 +227,19 @@ def _inspect_page(document, index):
         visual = widget_seen = False  # positive evidence survives a later failure of the same count
 
         try:
-            text = page.get_textpage().get_text_range()
+            textpage = page.get_textpage()
+            text = textpage.get_text_range()
             slot["native_chars"] = len(text)
             blank_text = not text.strip()
         except Exception:
             failed = True
+        else:
+            if texts is not None:
+                try:  # outline evidence only: a failure here leaves the target page unavailable, not the page partial
+                    left, bottom, right, top = page.get_cropbox()
+                    texts[index] = (_positioned_chars(textpage), bottom, top)
+                except Exception:
+                    texts.pop(index, None)
         try:
             images = paths = 0
             truncated = False
