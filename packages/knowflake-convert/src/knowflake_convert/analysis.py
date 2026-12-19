@@ -52,7 +52,7 @@ def _analyze_page(document, index):
         return slot
     try:
         issues = set()
-        page_box = _page_box(document, index, page)
+        page_box = _page_box(page)
         if page_box is None:
             issues.add("geometry_unavailable")
         else:
@@ -82,12 +82,13 @@ def _analyze_page(document, index):
     return slot
 
 
-def _page_box(document, index, page):
+def _page_box(page):
     """Effective crop ∩ media box in unrotated canvas units, or None when unsafe."""
     try:
         # PDFium silently swaps an empty crop for the media box and an empty media box for Letter.
-        for explicit in _declared_boxes(document, index, page):
-            if explicit is not None and not _positive(explicit):
+        # Local declarations are validated; inherited or absent ones yield PDFium's effective box (Spec 0004 R2).
+        for local in (page.get_mediabox(fallback_ok=False), page.get_cropbox(fallback_ok=False)):
+            if local is not None and not _positive(local):
                 return None
         left, bottom, right, top = page.get_bbox()
     except Exception:
@@ -95,27 +96,6 @@ def _page_box(document, index, page):
     if not _positive((left, bottom, right, top)) or right <= left or top <= bottom:
         return None
     return (left, bottom, right, top)
-
-
-def _declared_boxes(document, index, page):
-    """Media and crop boxes as declared, including ones inherited from the page tree.
-
-    PDFium's box getters read only the page dictionary; page import copies inherited boxes onto the
-    copy, so a box missing locally is read from a disposable one-page import.
-    """
-    boxes = (page.get_mediabox(fallback_ok=False), page.get_cropbox(fallback_ok=False))
-    if None not in boxes:
-        return boxes
-    scratch = pypdfium2.PdfDocument.new()
-    try:
-        scratch.import_pages(document, [index])
-        copy = scratch.get_page(0)
-        try:
-            return copy.get_mediabox(fallback_ok=False), copy.get_cropbox(fallback_ok=False)
-        finally:
-            copy.close()
-    finally:
-        scratch.close()
 
 
 def _positive(box):
@@ -134,9 +114,14 @@ def _keep(boxes, box):
         boxes.append(box)
 
 
+def _f32(value):
+    return ctypes.c_float(value).value
+
+
 def _transform(points, matrix):
+    """PDFium's float32 point transform, so endpoints match those PDFium computes for the same source."""
     a, b, c, d, e, f = matrix
-    return [(a * x + c * y + e, b * x + d * y + f) for x, y in points]
+    return [(_f32(_f32(_f32(a * x) + _f32(c * y)) + e), _f32(_f32(_f32(b * x) + _f32(d * y)) + f)) for x, y in points]
 
 
 def _enclose(points):
@@ -185,9 +170,10 @@ def _objects(page, page_box, images, issues):
 
 
 def _hairline_points(obj):
-    """Container-space endpoints of a straight zero-width stroked path, else None.
+    """Container-space segment and control points of a zero-width stroked path, else None.
 
-    PDFium pads hairline bounds by 0.5 in float32, so they are rebuilt from the unpadded segment points.
+    PDFium pads hairline bounds by 0.5 in float32, so they are rebuilt from the unpadded points,
+    Bézier control points included as in PDFium's own path bounds.
     """
     fill, stroke, width = ctypes.c_int(), ctypes.c_int(), ctypes.c_float()
     if not (pdfium_c.FPDFPath_GetDrawMode(obj, fill, stroke) and pdfium_c.FPDFPageObj_GetStrokeWidth(obj, width)):
@@ -201,9 +187,7 @@ def _hairline_points(obj):
     for i in range(count):
         segment = pdfium_c.FPDFPath_GetPathSegment(obj, i)
         kind = pdfium_c.FPDFPathSegment_GetType(segment) if segment else pdfium_c.FPDF_SEGMENT_UNKNOWN
-        if kind == pdfium_c.FPDF_SEGMENT_BEZIERTO:
-            return None  # curves keep the padded bounds; only straight hairlines are rule evidence
-        if kind not in (pdfium_c.FPDF_SEGMENT_LINETO, pdfium_c.FPDF_SEGMENT_MOVETO) or not pdfium_c.FPDFPathSegment_GetPoint(segment, x, y):
+        if kind not in (pdfium_c.FPDF_SEGMENT_LINETO, pdfium_c.FPDF_SEGMENT_MOVETO, pdfium_c.FPDF_SEGMENT_BEZIERTO) or not pdfium_c.FPDFPathSegment_GetPoint(segment, x, y):
             raise pypdfium2.PdfiumError("Failed to read path segment.")
         points.append((x.value, y.value))
     return _transform(points, obj.get_matrix().get())
