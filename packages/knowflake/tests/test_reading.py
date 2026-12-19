@@ -390,6 +390,21 @@ class ReadingTest(unittest.TestCase):
         assert partial.citation
         self.assertEqual(bundle.resolve(partial.citation).text, "Bremsenhaltemoment: 5 Nm")
 
+    def test_source_filter_before_limit_and_mixed_identifier_order(self):
+        bundle = cast(Any, Bundle(self.vault))
+        selected = bundle.ingest(text="1214C quiet\n\nArbeitsspeicher quiet", title="Selected", source_id="selected")
+        bundle.ingest(text="\n\n".join(f"1214C Arbeitsspeicher {i}" for i in range(12)),
+                      title="Excluded", source_id="excluded")
+        unscoped = bundle.search("1214C Arbeitsspeicher", passages=True, limit=2).hits
+        self.assertEqual([h.source_id for h in unscoped], ["excluded", "excluded"])
+        hits = bundle.search("1214C Arbeitsspeicher", passages=True, source_id="selected", limit=2).hits
+        self.assertEqual([bundle.resolve(h.citation).text for h in hits],
+                         ["1214C quiet", "Arbeitsspeicher quiet"])
+        self.assertEqual([h.capture_id for h in hits], [selected.capture_id, selected.capture_id])
+        self.assertEqual(len({h.citation for h in hits}), 2)
+        self.assertEqual(bundle.search("1214C Arbeitsspeicher", passages=True,
+                                       source_id="absent", limit=2).hits, [])
+
     def test_cli_ingest_json_is_immediately_searchable_from_python(self):
         text = "## Limits\n\n1. Blue: 12 minutes"
         result = json.loads(self.sb("ingest", "-", "--title", "Manual", "--source-id", "manual",

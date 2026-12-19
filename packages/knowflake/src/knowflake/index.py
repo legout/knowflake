@@ -314,7 +314,7 @@ def fallback_terms(query: str) -> list[str]:
     return list(dict.fromkeys(term for term in query.split() if term.isalpha() and len(term) >= 4))
 
 PERSONAL_FILTER = " AND (? OR p.path NOT LIKE 'personal/%')"
-SOURCE_FILTER = " AND p.rowid IN (SELECT rowid FROM passage_targets WHERE source_id = ?)"
+SOURCE_FILTER = " AND EXISTS (SELECT 1 FROM passage_targets t WHERE t.rowid = p.rowid AND t.source_id = ?)"
 CAPTURE_FILTER = " AND p.rowid IN (SELECT rowid FROM passage_targets WHERE capture_id = ?)"
 # Captures of a source with a preference other than that preference; a JSON array of capture IDs.
 HISTORY_FILTER = (" AND p.rowid NOT IN (SELECT rowid FROM passage_targets"
