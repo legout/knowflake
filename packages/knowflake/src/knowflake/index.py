@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import tempfile
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,6 +24,7 @@ from .common import (
     TARGETS_DDL,
     TRIGRAM_DDL,
     KnowflakeError,
+    StructuredCapture,
     _mask_fenced_code,
     actor_kinds,
     atomic_write_text,
@@ -31,6 +32,7 @@ from .common import (
     capture_warnings,
     connect,
     db_path,
+    file_sha256,
     fts_layout,
     has_trigram,
     is_personal,
@@ -409,17 +411,46 @@ class OutdatedIndexError(ValueError):
     """The index needs an explicitly authorized rebuild."""
 
 
-def capture_limits(vault: Path, rel: str, passage_id: str | None = None) -> tuple[str, ...]:
-    """Capture warnings, plus the row-association limitation of a CSV table hit (D9, D12)."""
-    path = vault / rel
-    try:
-        stored = structured_capture(path, path.read_bytes())
-    except (KnowflakeError, OSError) as exc:
-        return (f"unusable capture: {exc}",)
-    if not stored:
-        return ()
-    table = next((p for p in stored.passages if p["passage_id"] == passage_id and p.get("kind") == "table"), None)
-    return tuple(capture_warnings(stored) + (table_limits(path.parent, table) if table else []))
+@dataclass
+class _CaptureCheck:
+    data: bytes
+    stored: StructuredCapture
+    warnings: tuple[str, ...] | None = None
+    tables: dict[str, dict] = field(default_factory=dict)
+
+
+class _SearchCaptures:
+    """Reuse successful structural checks within one search, not across revisions."""
+
+    def __init__(self) -> None:
+        self.checked: dict[Path, _CaptureCheck] = {}
+
+    def validate(self, path: Path, data: bytes) -> StructuredCapture | None:
+        previous = self.checked.get(path)
+        if previous is not None and data == previous.data:
+            # Compare content, not timestamps; a failed check goes through normal validation.
+            with suppress(OSError):
+                if file_sha256(path.with_name("capture.json")) == previous.stored.fields["companion_sha256"]:
+                    return previous.stored
+        stored = structured_capture(path, data)
+        if stored is not None:
+            self.checked[path] = _CaptureCheck(data, stored)
+        return stored
+
+    def limits(self, path: Path, passage_id: str | None = None) -> tuple[str, ...]:
+        """Capture warnings, plus the row-association limitation of a CSV table hit (D9, D12)."""
+        try:
+            stored = self.validate(path, path.read_bytes())
+        except (KnowflakeError, OSError) as exc:
+            return (f"unusable capture: {exc}",)
+        if stored is None:
+            return ()
+        check = self.checked[path]
+        if check.warnings is None:
+            check.warnings = tuple(capture_warnings(stored))
+            check.tables = {p["passage_id"]: p for p in stored.passages if p.get("kind") == "table"}
+        table = check.tables.get(passage_id) if passage_id is not None else None
+        return check.warnings + tuple(table_limits(path.parent, table)) if table is not None else check.warnings
 
 
 def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
@@ -452,7 +483,9 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
         if passages:
             has_targets = bool(con.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'passage_targets'").fetchone())
-            preferences = source_preferences(vault, current=capture_id is None and not history)
+            captures = _SearchCaptures()
+            preferences = source_preferences(vault, current=capture_id is None and not history,
+                                             validate=captures.validate)
             if (source_id is not None or capture_id is not None or preferences) and not has_targets:
                 raise OutdatedIndexError("index.db has an older layout without source identities")
             targets = {row[0]: row[1:] for row in con.execute(
@@ -469,17 +502,15 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
                 "SELECT path, status, stale_after, verified FROM notes")}
             gone = {path for _, path, *_ in rows if not (vault / path).is_file()}
             visible = [row for row in rows if row[1] not in gone][:limit]
-            limits: dict[tuple[str, str], tuple[str, ...]] = {}
 
             def identity(rowid: int, path: str) -> dict:
                 citation, sid, cid = targets.get(rowid, (None, "", None))
                 if cid is None:
                     return {"citation": citation, "source_id": sid, "capture_id": cid}
-                key = (path, (citation or "").rsplit("/", 1)[-1])
-                if key not in limits:
-                    limits[key] = capture_limits(vault, *key)
+                passage_id = (citation or "").rsplit("/", 1)[-1]
                 return {"citation": citation, "source_id": sid, "capture_id": cid,
-                        "preferred": preferences.get(sid) == cid, "warnings": limits[key]}
+                        "preferred": preferences.get(sid) == cid,
+                        "warnings": captures.limits(vault / path, passage_id)}
 
             hits = [hit(path, kind, snippet, *states.get(path, ("", "", "")),
                         heading=heading, anchor=anchor or None, partial=partial, **identity(rowid, path))
@@ -494,7 +525,7 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
                     "SELECT DISTINCT p.path FROM passage_targets t JOIN passages p ON p.rowid = t.rowid"
                     " WHERE t.capture_id IN (SELECT value FROM json_each(?))",
                     (json.dumps(sorted(cid for cid, _ in searched)),))})
-                warnings = tuple(dict.fromkeys(w for path in paths for w in capture_limits(vault, path)))
+                warnings = tuple(dict.fromkeys(w for path in paths for w in captures.limits(vault / path)))
             return SearchResult(hits, unavailable, tuple(sorted(gone)), warnings=warnings)
 
         match = fts_query(query, raw)

@@ -15,7 +15,7 @@ import unicodedata
 import urllib.parse
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -904,12 +904,13 @@ def source_info(vault: Path, record: Path) -> SourceInfo:
 INTAKE_MARKER = ".intake-incomplete"  # In a capture folder until its intake finished (D4, D5).
 
 
-def check_preference(vault: Path, record: Path, source_id: str, preferred: str) -> None:
+def check_preference(vault: Path, record: Path, source_id: str, preferred: str, *,
+                     validate: Callable[[Path, bytes], StructuredCapture | None] | None = None) -> None:
     """A preference whose capture is missing, unusable, another source's or unfinished is an error,
     never a fallback to another capture (B17)."""
     capture = record.parent / preferred / "capture.md"
     try:
-        stored = (structured_capture(capture, capture.read_bytes())
+        stored = ((validate or structured_capture)(capture, capture.read_bytes())
                   if UUID_RE.fullmatch(preferred) and not capture.parent.is_symlink()
                   and visible_source(vault, capture) and capture.is_file() else None)
     except (KnowflakeError, OSError):
@@ -920,7 +921,8 @@ def check_preference(vault: Path, record: Path, source_id: str, preferred: str) 
                              "missing, unusable or unfinished; promote an available capture")
 
 
-def source_preferences(vault: Path, current: bool = False) -> dict[str, str]:
+def source_preferences(vault: Path, current: bool = False, *,
+                       validate: Callable[[Path, bytes], StructuredCapture | None] | None = None) -> dict[str, str]:
     """source_id -> preferred capture UUID of every visible source. An unsupported record is reported.
     `current`: the preferences are used for current lookup, so a broken one is an error (B17)."""
     found = {}
@@ -931,7 +933,7 @@ def source_preferences(vault: Path, current: bool = False) -> dict[str, str]:
             continue
         sid = str(data.get("source_id"))
         if current:
-            check_preference(vault, record, sid, preferred)
+            check_preference(vault, record, sid, preferred, validate=validate)
         found[sid] = preferred
     return found
 
