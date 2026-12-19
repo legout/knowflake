@@ -49,6 +49,15 @@ uv run --package knowflake python -m unittest discover -s packages/knowflake/tes
 uv build --package knowflake --out-dir dist/knowflake
 ```
 
+The independent [PDF inspection package](packages/knowflake-convert/) has
+its own dependency (`pypdfium2`) and does not depend on the core:
+
+```sh
+uv sync --locked --package knowflake-convert --python 3.12
+uv run --package knowflake-convert python -m unittest discover -s packages/knowflake-convert/tests
+uv build --package knowflake-convert --out-dir dist/knowflake-convert
+```
+
 For an editable install into an existing environment, use
 `python -m pip install -e ./packages/knowflake` instead of `-e .`.
 
