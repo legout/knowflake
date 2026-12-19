@@ -105,6 +105,17 @@ class LayoutTests(unittest.TestCase):
         self.assertAlmostEqual(page['coverage']['image'], .04, delta=.0001)
         self.assertEqual(page['coverage']['overlap'], 0)
 
+        # L3 keeps tiny placements: x -> .001*x + 100 on the page, then .001*x in the form,
+        # puts the unit image at [100,0,100.000001,100], a positive region and coverage.
+        page = self.analyze(layout_pdf('q 0.001 0 0 100 100 0 cm /Fm Do Q', form_depth=1,
+                                       form_content='q 0.001 0 0 1 0 0 cm /Im1 Do Q'))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        self.assertEqual(page['issues'], [])
+        tiny, = [r for r in page['regions'] if r['kind'] == 'image']
+        self.assert_box(tiny['box'], [100, 0, 100.000001, 100])
+        self.assertGreater(tiny['box'][2], tiny['box'][0])
+        self.assertGreater(page['coverage']['image'], 0)
+
     def test_native_text_inside_and_outside_image(self):
         image = 'q 160 0 0 100 0 0 cm /Im1 Do Q '
         # Helvetica H at 20pt has glyph box [1.54,0,12.92,14.36].
@@ -191,6 +202,29 @@ class LayoutTests(unittest.TestCase):
         exact, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
         self.assert_box(exact['box'], [10, 10, 63.7, 40])
         self.assertEqual(exact['evidence'], {'horizontal': 4, 'vertical': 2})
+
+        # Horizontals under x -> .8*x - 12.2 span 0.6..20.6 and touch verticals at 1 and 20.6: [0.6,10,20.6,40].
+        # Moving the right vertical to 20.7 genuinely separates it, leaving one vertical position and no candidate.
+        def translated(right):
+            return ('0 w q 0.8 0 0 1 -12.2 0 cm ' + ' '.join(f'16 {y} m 41 {y} l S' for y in (10, 20, 30, 40))
+                    + f' Q 1 10 m 1 40 l S {right} 10 m {right} 40 l S')
+        page = self.analyze(layout_pdf(translated('20.6')))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        touching, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
+        self.assert_box(touching['box'], [0.6, 10, 20.6, 40])
+        self.assertEqual(touching['evidence'], {'horizontal': 4, 'vertical': 2})
+        page = self.analyze(layout_pdf(translated('20.7')))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        self.assertNotIn('table_candidate', [r['kind'] for r in page['regions']])
+
+        # 16-unit horizontals translated by 0.3 are exactly the 8% minimum on the 200-unit page: [0.3,10,16.3,40].
+        threshold = ('0 w q 1 0 0 1 0.3 0 cm ' + ' '.join(f'0 {y} m 16 {y} l S' for y in (10, 20, 30, 40))
+                     + ' Q 0.3 10 m 0.3 40 l S 16.3 10 m 16.3 40 l S')
+        page = self.analyze(layout_pdf(threshold))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        minimum, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
+        self.assert_box(minimum['box'], [0.3, 10, 16.3, 40])
+        self.assertEqual(minimum['evidence'], {'horizontal': 4, 'vertical': 2})
 
     def test_disconnected_rules_and_empty_page_are_not_tables(self):
         # Each isolated group has two horizontals and two verticals, not four.
