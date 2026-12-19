@@ -1,0 +1,211 @@
+"""Layout contract on synthetic, unbookmarked PDFs with hand-positioned objects."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import pypdfium2
+
+from knowflake_convert.analysis import analyze_pdf
+from test_inspection import make_pdf
+
+
+def stream(data, extra=b''):
+    data = data.encode('ascii')
+    return b'<< /Length %d ' % len(data) + extra + b' >>\nstream\n' + data + b'\nendstream'
+
+
+def layout_pdf(content, *, crop=None, rotation=0, form_depth=0, widget=False, form_matrix=b''):
+    """One 200-point page with optional nested form matrices."""
+    objects = [None, None, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+               b'<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n\xff\x00\x00\nendstream']
+
+    def add(data):
+        objects.append(data)
+        return len(objects)
+
+    child = None
+    for _ in range(form_depth):
+        body = '/Im1 Do' if child is None else '/Fm Do'
+        resources = b'/Resources << /XObject << /Im1 4 0 R' + (b' /Fm %d 0 R' % child if child else b'') + b' >> >>'
+        child = add(stream(body, b'/Type /XObject /Subtype /Form /BBox [0 0 200 200] ' + form_matrix + resources))
+    resources = b'/Font << /F1 3 0 R >> /XObject << /Im1 4 0 R' + (b' /Fm %d 0 R' % child if child else b'') + b' >>'
+    data = add(stream(content))
+    annots = b''
+    field = None
+    if widget:
+        field = add(b'<< /Type /Annot /Subtype /Widget /FT /Tx /T (private) /Rect [20 20 100 40] /F 4 >>')
+        annots = b' /Annots [%d 0 R]' % field
+    crop_box = b' /CropBox [%s]' % ' '.join(map(str, crop)).encode() if crop else b''
+    page = add(b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Rotate %d /Resources << ' % rotation + resources + b' >> /Contents %d 0 R' % data + crop_box + annots + b' >>')
+    objects[1] = b'<< /Type /Pages /Count 1 /Kids [%d 0 R] >>' % page
+    objects[0] = b'<< /Type /Catalog /Pages 2 0 R' + (b' /AcroForm << /Fields [%d 0 R] >>' % field if field else b'') + b' >>'
+    result = bytearray(b'%PDF-1.7\n%\xe2\xe3\xcf\xd3\n')
+    offsets = [0]
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(result))
+        result.extend(b'%d 0 obj\n' % number + obj + b'\nendobj\n')
+    xref = len(result)
+    result.extend(b'xref\n0 %d\n0000000000 65535 f \n' % (len(objects) + 1))
+    for offset in offsets[1:]:
+        result.extend(b'%010d 00000 n \n' % offset)
+    result.extend(b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, xref))
+    return bytes(result)
+
+
+class LayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / 'layout.pdf'
+
+    def analyze(self, data):
+        self.path.write_bytes(data)
+        return analyze_pdf(self.path)
+
+    def assert_box(self, actual, expected):
+        self.assertEqual(len(actual), 4)
+        for a, e in zip(actual, expected, strict=True):
+            self.assertAlmostEqual(a, e, delta=0.001)
+
+    def test_tiles_duplicate_fractional_clipping_and_rotation(self):
+        # Two adjacent 80 x 100 tiles, with the first repeated. Off-page strips
+        # add 0.25 x 100; the outside image contributes nothing.
+        content = ('q 80 0 0 100 0 0 cm /Im1 Do Q '
+                   'q 80 0 0 100 80 0 cm /Im1 Do Q '
+                   'q 80 0 0 100 0 0 cm /Im1 Do Q '
+                   'q 10 0 0 100 199.75 0 cm /Im1 Do Q '
+                   'q 10 0 0 10 210 210 cm /Im1 Do Q')
+        report = self.analyze(layout_pdf(content, rotation=90))
+        page = report['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        self.assert_box(page['page_box'], [0, 0, 200, 200])
+        images = [r for r in page['regions'] if r['kind'] == 'image']
+        self.assertEqual(len(images), 4)
+        self.assertEqual([r['evidence']['source'] for r in images], ['image_object'] * 4)
+        for region, expected in zip(images, ([0, 0, 80, 100], [0, 0, 80, 100], [80, 0, 160, 100], [199.75, 0, 200, 100]), strict=True):
+            self.assert_box(region['box'], expected)
+        self.assertAlmostEqual(page['coverage']['image'], 16025 / 40000, delta=0.0001)
+        self.assertEqual(page['coverage']['text'], 0)
+        self.assertEqual(page['coverage']['overlap'], 0)
+
+    def test_shifted_crop_nested_transform_and_overlap(self):
+        # Two form transforms x -> .5*x + .1, followed by page scale 100
+        # and translation (10,20), place the image at [25,35,50,60].
+        content = 'q 100 0 0 100 10 20 cm /Fm Do Q'
+        page = self.analyze(layout_pdf(content, crop=[30, 40, 130, 140], rotation=270, form_depth=2, form_matrix=b'/Matrix [.5 0 0 .5 .1 .1] '))['pages'][0]
+        self.assert_box(page['page_box'], [30, 40, 130, 140])
+        images = [r for r in page['regions'] if r['kind'] == 'image']
+        self.assertEqual(len(images), 1)
+        self.assert_box(images[0]['box'], [30, 40, 50, 60])
+        self.assertAlmostEqual(page['coverage']['image'], .04, delta=.0001)
+        self.assertEqual(page['coverage']['overlap'], 0)
+
+    def test_native_text_inside_and_outside_image(self):
+        image = 'q 160 0 0 100 0 0 cm /Im1 Do Q '
+        # Helvetica H at 20pt has glyph box [1.54,0,12.92,14.36].
+        # Scale and translate that known box to [20,y,120,y+20].
+        for y, overlap in [(30, True), (170, False)]:
+            with self.subTest(y=y):
+                text = f'BT /F1 20 Tf 8.787346 0 0 1.392758 6.46749 {y} Tm (H) Tj ET'
+                page = self.analyze(layout_pdf(image + text))['pages'][0]
+                texts = [r for r in page['regions'] if r['kind'] == 'text']
+                self.assertEqual(len(texts), 1)
+                self.assertEqual(texts[0]['evidence']['source'], 'native_text')
+                self.assert_box(texts[0]['box'], [20, y, 120, y + 20])
+                expected = .05
+                self.assertAlmostEqual(page['coverage']['image'], .4, delta=.0001)
+                self.assertAlmostEqual(page['coverage']['text'], expected, delta=.0001)
+                self.assertAlmostEqual(page['coverage']['overlap'], expected if overlap else 0, delta=.0001)
+
+    def test_mixed_regions_connected_rules_and_sort_order(self):
+        # Four horizontal and two vertical segments meet at endpoints. Repeating
+        # a rule does not add a distinct position; the widget overlaps the image.
+        grid = '0 w ' + ' '.join(f'20 {y} m 100 {y} l S' for y in (20, 40, 60, 80))
+        grid += ' 20 20 m 20 80 l S 100 20 m 100 80 l S 20 20 m 100 20 l S'
+        content = 'BT /F1 12 Tf 20 170 Td (Header) Tj ET q 120 0 0 100 10 10 cm /Im1 Do Q ' + grid
+        page = self.analyze(layout_pdf(content, widget=True))['pages'][0]
+        kinds = [r['kind'] for r in page['regions']]
+        for kind in ('text', 'image', 'widget', 'table_candidate'):
+            self.assertIn(kind, kinds)
+        grid_region, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
+        for actual, expected in zip(grid_region['box'], [20, 20, 100, 80], strict=True):
+            self.assertAlmostEqual(actual, expected, delta=0.51)
+        self.assertEqual(grid_region['evidence']['horizontal'], 4)
+        self.assertEqual(grid_region['evidence']['vertical'], 2)
+        keys = [(-r['box'][3], r['box'][0], -r['box'][1], r['box'][2], r['kind']) for r in page['regions']]
+        self.assertEqual(keys, sorted(keys))
+
+    def test_disconnected_rules_and_empty_page_are_not_tables(self):
+        # Each isolated group has two horizontals and two verticals, not four.
+        content = ('0 w 10 20 m 70 20 l S 10 40 m 70 40 l S 10 20 m 10 40 l S 70 20 m 70 40 l S '
+                   '110 120 m 180 120 l S 110 140 m 180 140 l S 110 120 m 110 140 l S 180 120 m 180 140 l S')
+        page = self.analyze(layout_pdf(content))['pages'][0]
+        self.assertNotIn('table_candidate', [r['kind'] for r in page['regions']])
+        empty = self.analyze(layout_pdf(''))['pages'][0]
+        self.assertEqual(empty['status'], 'analyzed')
+        self.assertEqual(empty['regions'], [])
+        self.assertEqual(empty['coverage'], {'image': 0, 'text': 0, 'overlap': 0})
+
+    def test_truncated_forms_keep_sibling_in_both_orders(self):
+        sibling = 'q 40 0 0 50 120 100 cm /Im1 Do Q'
+        nested = 'q 10 0 0 10 10 10 cm /Fm Do Q'
+        for content in (sibling + ' ' + nested, nested + ' ' + sibling):
+            with self.subTest(content=content):
+                report = self.analyze(layout_pdf(content, form_depth=17))
+                page = report['pages'][0]
+                self.assertEqual(report['status'], 'partial')
+                self.assertIn('layout_incomplete', report['issues'])
+                self.assertEqual(page['status'], 'partial')
+                self.assertIn('image_incomplete', page['issues'])
+                self.assertIsNone(page['coverage']['image'])
+                self.assertIsNone(page['coverage']['overlap'])
+                self.assertEqual(page['coverage']['text'], 0)
+                self.assertTrue(any(r['kind'] == 'image' and all(abs(a-b) < .001 for a, b in zip(r['box'], [120, 100, 160, 150], strict=True)) for r in page['regions']))
+
+    def test_failed_geometry_does_not_invent_coordinates(self):
+        self.path.write_bytes(layout_pdf('q 100 0 0 100 20 20 cm /Im1 Do Q'))
+        with mock.patch.object(pypdfium2.PdfPage, 'get_bbox', side_effect=RuntimeError('geometry unavailable')):
+            report = analyze_pdf(self.path)
+        page = report['pages'][0]
+        self.assertEqual(page['status'], 'partial')
+        self.assertIn('geometry_unavailable', page['issues'])
+        self.assertIsNone(page['page_box'])
+        self.assertEqual(page['regions'], [])
+        self.assertEqual(page['coverage'], {'image': None, 'text': None, 'overlap': None})
+
+    def test_failed_text_measurement_keeps_image_and_unknown_coverage(self):
+        self.path.write_bytes(layout_pdf('q 100 0 0 100 20 20 cm /Im1 Do Q BT /F1 20 Tf 20 30 Td (H) Tj ET'))
+        with mock.patch.object(pypdfium2.PdfPage, 'get_textpage', side_effect=RuntimeError('text unavailable')):
+            report = analyze_pdf(self.path)
+        page = report['pages'][0]
+        self.assertEqual(page['status'], 'partial')
+        self.assertIn('text_incomplete', page['issues'])
+        self.assertIn('layout_incomplete', report['issues'])
+        self.assertIsNone(page['coverage']['text'])
+        self.assertIsNone(page['coverage']['overlap'])
+        self.assertAlmostEqual(page['coverage']['image'], .25, delta=.0001)
+        self.assertTrue(any(r['kind'] == 'image' for r in page['regions']))
+
+    def test_failed_middle_page_preserves_physical_slots(self):
+        self.path.write_bytes(make_pdf(['', '', 'q 100 0 0 100 20 20 cm /Im1 Do Q']))
+        original = pypdfium2.PdfDocument.get_page
+
+        def fail_middle(document, index, *args, **kwargs):
+            if index == 1:
+                raise RuntimeError('unavailable page')
+            return original(document, index, *args, **kwargs)
+
+        with mock.patch.object(pypdfium2.PdfDocument, 'get_page', fail_middle):
+            report = analyze_pdf(self.path)
+        self.assertEqual(report['status'], 'partial')
+        self.assertIn('layout_incomplete', report['issues'])
+        self.assertEqual([p['pdf_page'] for p in report['pages']], [1, 2, 3])
+        middle = report['pages'][1]
+        self.assertEqual(middle['status'], 'failed')
+        self.assertIsNone(middle['page_box'])
+        self.assertEqual(middle['regions'], [])
+        self.assertEqual(middle['coverage'], {'image': None, 'text': None, 'overlap': None})
+        self.assertEqual(report['pages'][2]['status'], 'analyzed')
+        self.assertAlmostEqual(report['pages'][2]['coverage']['image'], .25, delta=.0001)
