@@ -149,6 +149,49 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(empty['regions'], [])
         self.assertEqual(empty['coverage'], {'image': 0, 'text': 0, 'overlap': 0})
 
+    def test_borderless_table_has_text_but_no_ruled_candidate(self):
+        content = ' '.join(
+            f'BT /F1 12 Tf {x} {y} Td ({value}) Tj ET'
+            for y, row in ((150, ('Item', 'Count')), (130, ('Bolt', '12')), (110, ('Nut', '8')))
+            for x, value in zip((20, 110), row, strict=True)
+        )
+        page = self.analyze(layout_pdf(content))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        self.assertTrue(any(r['kind'] == 'text' for r in page['regions']))
+        self.assertGreater(page['coverage']['text'], 0)
+        self.assertNotIn('table_candidate', [r['kind'] for r in page['regions']])
+
+    def test_failed_rule_and_widget_measurements_keep_other_evidence(self):
+        grid = '0 w ' + ' '.join(f'20 {y} m 100 {y} l S' for y in (20, 40, 60, 80))
+        grid += ' 20 20 m 20 80 l S 100 20 m 100 80 l S'
+        content = 'q 100 0 0 100 20 20 cm /Im1 Do Q BT /F1 12 Tf 20 170 Td (Header) Tj ET ' + grid
+        self.path.write_bytes(layout_pdf(content, widget=True))
+        raw = pypdfium2.raw
+        original_bounds = raw.FPDFPageObj_GetBounds
+
+        def fail_path_bounds(obj, *args):
+            if raw.FPDFPageObj_GetType(obj) == raw.FPDF_PAGEOBJ_PATH:
+                return 0
+            return original_bounds(obj, *args)
+
+        for name, failure, issue, retained_kind in (
+            ('FPDFPageObj_GetBounds', fail_path_bounds, 'rules_incomplete', 'widget'),
+            ('FPDFAnnot_GetRect', lambda *args: 0, 'widgets_incomplete', 'table_candidate'),
+        ):
+            with self.subTest(issue=issue), mock.patch.object(raw, name, failure):
+                report = analyze_pdf(self.path)
+            page = report['pages'][0]
+            self.assertEqual(report['status'], 'partial')
+            self.assertIn('layout_incomplete', report['issues'])
+            self.assertEqual(page['status'], 'partial')
+            self.assertIn(issue, page['issues'])
+            kinds = [r['kind'] for r in page['regions']]
+            for kind in ('text', 'image', retained_kind):
+                self.assertIn(kind, kinds)
+            self.assertAlmostEqual(page['coverage']['image'], .25, delta=.0001)
+            self.assertGreater(page['coverage']['text'], 0)
+            self.assertEqual(page['coverage']['overlap'], 0)
+
     def test_truncated_forms_keep_sibling_in_both_orders(self):
         sibling = 'q 40 0 0 50 120 100 cm /Im1 Do Q'
         nested = 'q 10 0 0 10 10 10 cm /Fm Do Q'
