@@ -44,7 +44,7 @@ def analyze_pdf(path):
 
 
 def _analyze_page(document, index):
-    slot = {"pdf_page": index + 1, "status": "failed", "page_box": None, "regions": [],
+    slot = {"pdf_page": index + 1, "status": "failed", "page_box": None, "regions": [], "rule_hints": [],
             "coverage": dict.fromkeys(("image", "text", "overlap")), "issues": ["page_failed"]}
     try:
         page = document.get_page(index)
@@ -65,14 +65,15 @@ def _analyze_page(document, index):
             except Exception:
                 issues.add("text_incomplete")
             rules = _objects(page, page_box, images, issues)
-            tables = _tables(rules, page_box)
             _widgets(page, page_box, widgets, issues)
             regions = ([("text", box, {"source": "native_text"}) for box in texts]
                        + [("image", box, {"source": "image_object"}) for box in images]
-                       + [("widget", box, {"source": "form_widget"}) for box in widgets]
-                       + tables)
+                       + [("widget", box, {"source": "form_widget"}) for box in widgets])
             regions.sort(key=lambda r: (-r[1][3], r[1][0], -r[1][1], r[1][2], r[0]))  # stable: ties keep discovery order
             slot["regions"] = [{"kind": kind, "box": list(box), "evidence": evidence} for kind, box, evidence in regions]
+            rules.sort(key=lambda r: (r[0] != "horizontal", r[1], r[2], r[3]))
+            slot["rule_hints"] = [{"axis": axis, "position": position, "start": start, "end": end}
+                                  for axis, position, start, end in rules]
             slot["coverage"] = _coverage(images, texts, page_box,
                                          "image_incomplete" not in issues, "text_incomplete" not in issues)
     finally:
@@ -114,10 +115,6 @@ def _keep(boxes, box):
         boxes.append(box)
 
 
-def _f32(value):
-    return ctypes.c_float(value).value
-
-
 def _transform(points, matrix):
     a, b, c, d, e, f = matrix
     return [(a * x + c * y + e, b * x + d * y + f) for x, y in points]
@@ -141,7 +138,7 @@ def _to_page(points, obj):
 
 
 def _objects(page, page_box, images, issues):
-    """Collect clipped image placements into ``images`` and return rule centre lines."""
+    """Collect clipped image placements into ``images`` and return one rule centre line per qualifying path placement."""
     rules = []
     try:
         for obj in page.get_objects(max_depth=_FORM_DEPTH):
@@ -193,7 +190,10 @@ def _hairline_points(obj):
 
 
 def _rule(box, page_box):
-    """A thin path as a clipped centre line: ('h', y, x0, x1) or ('v', x, y0, y1)."""
+    """A thin path as a clipped centre line: ('horizontal', y, x0, x1) or ('vertical', x, y0, y1).
+
+    Plain comparisons on the measured values: no rounding, no tolerance (Spec 0004 R3).
+    """
     left, bottom, right, top = box
     width, height = right - left, top - bottom
     if min(width, height) > _RULE_THICKNESS:
@@ -202,47 +202,13 @@ def _rule(box, page_box):
         y = (bottom + top) / 2
         x0, x1 = max(left, page_box[0]), min(right, page_box[2])
         if page_box[1] <= y <= page_box[3] and x1 - x0 >= _RULE_WIDTH * (page_box[2] - page_box[0]):
-            return ("h", y, x0, x1)
+            return ("horizontal", y, x0, x1)
     else:
         x = (left + right) / 2
         y0, y1 = max(bottom, page_box[1]), min(top, page_box[3])
         if page_box[0] <= x <= page_box[2] and y1 - y0 >= _RULE_HEIGHT * (page_box[3] - page_box[1]):
-            return ("v", x, y0, y1)
+            return ("vertical", x, y0, y1)
     return None
-
-
-def _tables(rules, page_box):
-    """Connected groups of intersecting rules with ≥4 distinct horizontal and ≥2 vertical positions."""
-    parent = list(range(len(rules)))
-
-    def root(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for i, h in enumerate(rules):
-        if h[0] != "h":
-            continue
-        for j, v in enumerate(rules):
-            # endpoints count; PDFium holds coordinates as float32, so contacts compare at that input precision only
-            if v[0] == "v" and _f32(v[2]) <= _f32(h[1]) <= _f32(v[3]) and _f32(h[2]) <= _f32(v[1]) <= _f32(h[3]):
-                parent[root(i)] = root(j)
-    groups = {}
-    for i in range(len(rules)):
-        groups.setdefault(root(i), []).append(rules[i])
-    tables = []
-    for group in groups.values():  # dict order follows first discovery
-        horizontal = {r[1] for r in group if r[0] == "h"}
-        vertical = {r[1] for r in group if r[0] == "v"}
-        if len(horizontal) < 4 or len(vertical) < 2:
-            continue
-        xs = [x for r in group for x in ((r[2], r[3]) if r[0] == "h" else (r[1],))]
-        ys = [y for r in group for y in ((r[1],) if r[0] == "h" else (r[2], r[3]))]
-        box = _clip((min(xs), min(ys), max(xs), max(ys)), page_box)
-        if box is not None:
-            tables.append(("table_candidate", box, {"horizontal": len(horizontal), "vertical": len(vertical)}))
-    return tables
 
 
 def _widgets(page, page_box, widgets, issues):
