@@ -247,7 +247,7 @@ appear in it or in diagnostics. Exit codes follow the table above: 0 for
 
 **Sensitivity.** Machine output holds page text (possibly hidden or covered
 text) and the document's full outline even for a page subset; handle it with
-the source's access restrictions. A page with `no_native_text` has no text
-layer within its bounds; it may still show visible content such as scanned
-images, and a completed stream does not certify that all visible content was
-captured.
+the source's access restrictions. A page with `no_native_text` has empty or
+whitespace-only bounded text; that does not prove the page has no text layer
+or no visible content (it may show scanned images, for example), and a
+completed stream does not certify that all visible content was captured.

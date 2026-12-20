@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import tempfile
@@ -94,11 +95,11 @@ class ExtractCliTests(unittest.TestCase):
         self.path.write_bytes(data)
         return self.path
 
-    def cli(self, *args, fault=None):
+    def cli(self, *args, fault=None, stdout=None):
         command = (['knowflake-convert'] if fault is None else
                    [sys.executable, '-c', FAULT_SCRIPT, fault])
         return subprocess.run([*command, 'extract', str(self.path), *args], cwd=self.root,
-                              capture_output=True, text=True, timeout=10)
+                              stdout=subprocess.PIPE if stdout is None else stdout, stderr=subprocess.PIPE, text=True, timeout=10)
 
     def records(self, output):
         return [json.loads(line) for line in output.splitlines()]
@@ -166,7 +167,10 @@ class ExtractCliTests(unittest.TestCase):
         invalid = [('--pages', value, '--json') for value in
                    ('', '0', '4-2', '1,5', '1-999999999999999999999999999999',
                     '1,,2', '1 -2', '+1', '1-', '١')]
-        invalid += [('--json', '--jsonl'), ('--pages',), ('--unknown-option',)]
+        invalid += [('--json', '--jsonl'), ('--pages',), ('--unknown-option',),
+                    ('--json', str(self.root / 'PRIVATE_PATH_MARKER_2.pdf')),
+                    ('--json=PRIVATE_PATH_MARKER',), ('--pages', '2', '--pages', '1', '--json'),
+                    ('--pages', '1-' + '9' * 5000, '--json'), ('--pages', '9' * 5000, '--json')]
         for args in invalid:
             with self.subTest(args=args):
                 result = self.cli(*args)
@@ -175,11 +179,12 @@ class ExtractCliTests(unittest.TestCase):
                 self.assertIn('usage:', result.stderr.lower())
                 self.assertNotIn('invalid choice', result.stderr.lower())
                 self.assert_private(result.stderr)
-        for value in ('01,003-004', '3-3'):
+                self.assertNotIn('9' * 30, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+        for value, pages in (('01,003-004', [1, 3, 4]), ('3-3', [3]), ('0' * 4400 + '2', [2])):
             result = self.cli('--pages', value, '--json')
             self.assertEqual(result.returncode, 0)
-            self.assertEqual(json.loads(result.stdout)['selected_pages'],
-                             [1, 3, 4] if value.startswith('01') else [3])
+            self.assertEqual(json.loads(result.stdout)['selected_pages'], pages)
 
     def test_fatal_envelopes_and_human_privacy(self):
         encrypted = (Path(__file__).parent / 'fixtures' / 'password.pdf').read_bytes()
@@ -213,6 +218,20 @@ class ExtractCliTests(unittest.TestCase):
         result = self.cli()
         self.assertEqual(result.returncode, 0)
         self.assert_private(result.stdout + result.stderr)
+        # An unwritable output (fatal envelope, report or human summary) is a failure, not a traceback.
+        if os.path.exists('/dev/full'):
+            for data in (b'not a PDF', make_pdf([line('PRIVATE_BODY_MARKER')])):
+                self.pdf(data)
+                for mode in ('--json', '--jsonl', None):
+                    with self.subTest(sink='full', mode=mode, valid=data != b'not a PDF'), \
+                            open('/dev/full', 'w') as full:
+                        result = self.cli(*([mode] if mode else []), stdout=full)
+                        self.assertEqual(result.returncode, 1)
+                        # A human fatal error writes nothing to stdout, so only its code is expected.
+                        self.assertIn('output' if mode or data != b'not a PDF' else 'invalid_pdf', result.stderr)
+                        self.assertNotIn('Traceback', result.stderr)
+                        self.assertNotIn('Exception ignored', result.stderr)
+                        self.assert_private(result.stderr)
 
     def test_partial_completion_and_strict_consumer(self):
         self.pdf(make_pdf([line('Header') + ' ' + IMAGE, IMAGE, line('unreadable'),
@@ -250,9 +269,10 @@ class ExtractCliTests(unittest.TestCase):
     def test_incremental_output_and_interruption(self):
         self.pdf(make_pdf([line('first'), line('second'), line('third')]))
         for mode in ('--json', '--jsonl'):
-            for fault in ('wait', 'fatal'):
+            for fault in ('wait', 'fatal', 'interrupt'):
                 with self.subTest(mode=mode, fault=fault):
-                    proc = subprocess.Popen([sys.executable, '-c', FAULT_SCRIPT, fault, 'extract',
+                    script_mode = 'wait' if fault == 'interrupt' else fault
+                    proc = subprocess.Popen([sys.executable, '-c', FAULT_SCRIPT, script_mode, 'extract',
                                              str(self.path), mode], cwd=self.root, stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     self.addCleanup(self.cleanup_process, proc)
@@ -269,9 +289,12 @@ class ExtractCliTests(unittest.TestCase):
                         prefix += chunk
                         self.assertLess(len(prefix), 100000)
                     self.assertIn(b'pdf_extraction', prefix)
+                    if fault == 'interrupt':  # the backend is still blocked before the third page
+                        proc.send_signal(signal.SIGINT)
                     stdout, stderr = proc.communicate(input=b'x', timeout=10)
                     output = (prefix + stdout).decode()
                     self.assert_private(stderr.decode())
+                    self.assertNotIn(b'Traceback', stderr)
                     if fault == 'wait':
                         self.assertEqual(proc.returncode, 0)
                         report = json.loads(output) if mode == '--json' else consume(self.records(output))

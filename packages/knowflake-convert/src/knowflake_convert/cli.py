@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from typing import NoReturn
 
 from .analysis import analyze_pdf
 from .extraction import extract_pdf
@@ -27,14 +28,20 @@ def main(argv=None):
     analyze.add_argument("--json", action="store_true", help="print the report as one JSON object")
     extract = commands.add_parser("extract", help="stream native page text with positions of one local PDF")
     extract.add_argument("file", help="local PDF file")
-    extract.add_argument("--pages", type=_page_ranges, help="physical pages to extract, e.g. 3,5-7 (default: all)")
+    extract.error = lambda message: _usage_error(extract, message)
+    extract.add_argument("--pages", type=_page_ranges, action=_Once,
+                         help="physical pages to extract, e.g. 3,5-7 (default: all)")
     extract.add_argument("--characters", action="store_true", help="add one position record per code point")
     modes = extract.add_mutually_exclusive_group()
     modes.add_argument("--json", action="store_true", help="print the result as one JSON object")
     modes.add_argument("--jsonl", action="store_true", help="print header, page and summary records, one per line")
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
     if args.command == "extract":
+        if extra:  # e.g. a shell glob matching two files; never echo the strings
+            extract.error("unrecognized arguments")
         return _extract(args, extract)
+    if extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
 
     run, kind, describe = ((inspect_pdf, "pdf_inspection", summary) if args.command == "inspect"
                            else (analyze_pdf, "pdf_analysis", analysis_summary))
@@ -50,12 +57,38 @@ def main(argv=None):
     return 0 if report["status"] == "ok" else 1
 
 
+def _usage_error(parser: argparse.ArgumentParser, message: str) -> NoReturn:
+    """Usage and argparse's own wording, but never user-supplied strings (paths, option values)."""
+    head, _, tail = message.partition(": ")
+    if head.startswith("argument ") and ("'" in tail or '"' in tail):
+        message = head + ": invalid value"
+    elif not (head.startswith("argument ") or head == "the following arguments are required"):
+        message = "unrecognized or invalid arguments"
+    parser.print_usage(sys.stderr)
+    parser.exit(2, f"{parser.prog}: error: {message}\n")
+
+
+class _Once(argparse.Action):
+    """The contract takes one comma-separated list; a repeated option would silently drop one."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"argument {option_string}: give one comma-separated list, not repeated options")
+        setattr(namespace, self.dest, values)
+
+
+def _page(digits):
+    digits = digits.lstrip("0") or "0"
+    # Beyond any physical page count: avoids int()'s digit limit; the document check rejects it.
+    return int(digits) if len(digits) < 19 else 10 ** 19
+
+
 def _page_ranges(value):
     """Inclusive ascending ``(start, end)`` pairs; expansion is left to the consumer so huge ends stay cheap."""
     ranges = []
     for item in value.split(","):
         match = _RANGE.fullmatch(item)
-        start, end = (int(match[1]), int(match[2] or match[1])) if match else (0, 0)
+        start, end = (_page(match[1]), _page(match[2] or match[1])) if match else (0, 0)
         if not match or start < 1 or end < start:
             raise argparse.ArgumentTypeError("expected positive page numbers or ascending ranges like 3,5-7")
         ranges.append((start, end))
@@ -63,14 +96,36 @@ def _page_ranges(value):
 
 
 def _numbers(ranges):
+    """Endpoints first, so the iterator rejects an out-of-range end before any interior expands."""
     for start, end in ranges:
-        yield from range(start, end + 1)
+        yield start
+        yield end
+    for start, end in ranges:
+        yield from range(start + 1, end)
+
+
+class _OutputFailed(Exception):
+    pass
 
 
 def _extract(args, parser):
+    stream = {"started": False}
+    try:
+        return _stream(args, parser, stream)
+    except KeyboardInterrupt:
+        print("error: interrupted: extraction stopped" + ("; the output is incomplete" if stream["started"] else "")
+              + ", re-run the extraction", file=sys.stderr)
+    except _OutputFailed as error:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # no second failing flush at exit
+        if not isinstance(error.__cause__, BrokenPipeError):  # a consumer stopping early is not an error
+            print("error: output_failed: the output could not be written and is incomplete; "
+                  "re-run the extraction", file=sys.stderr)
+    return 1
+
+
+def _stream(args, parser, stream):
     mode = "json" if args.json else "jsonl" if args.jsonl else None
     pages = None if args.pages is None else _numbers(args.pages)
-    started = False
     try:
         try:
             document = extract_pdf(args.file, pages=pages, characters=args.characters)
@@ -82,7 +137,7 @@ def _extract(args, parser):
                 _write(json.dumps(header)[:-1] + ', "pages": [')
             elif mode == "jsonl":
                 _write(json.dumps({"record": "header", "data": header}) + "\n")
-            started = mode is not None
+            stream["started"] = mode is not None
             for i, page in enumerate(document):
                 if mode == "json":
                     _write(("" if i == 0 else ", ") + json.dumps(vars(page)))
@@ -95,9 +150,9 @@ def _extract(args, parser):
             elif mode == "jsonl":
                 _write(json.dumps({"record": "summary", "data": result}) + "\n")
             else:
-                print(extraction_summary(document, result))
+                _write(extraction_summary(document, result) + "\n")
     except InspectionError as error:
-        if started:  # interrupted stream: no completion, no second document
+        if stream["started"]:  # interrupted stream: no completion, no second document
             print(f"error: {error.code}: extraction stopped; the output is incomplete, re-run the extraction",
                   file=sys.stderr)
         elif mode is None:
@@ -106,15 +161,15 @@ def _extract(args, parser):
             envelope = {"schema_version": 1, "kind": "pdf_extraction", "status": "error", "code": error.code}
             _write(json.dumps(envelope if mode == "json" else {"record": "error", "data": envelope}) + "\n")
         return 1
-    except BrokenPipeError:  # the consumer stopped reading: early termination, not a completed extraction
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 1
     return 0 if result["status"] == "ok" else 1
 
 
 def _write(text):
-    sys.stdout.write(text)
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        raise _OutputFailed from error
 
 
 def extraction_summary(document, result):
