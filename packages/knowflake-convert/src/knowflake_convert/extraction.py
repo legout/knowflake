@@ -20,11 +20,9 @@ def extract_pdf(path, *, pages=None, characters=False):
         raise ValueError("characters must be a boolean")
     if pages is not None:
         try:
-            pages = list(pages)
+            pages = iter(pages)  # consumed once, after the page count is known
         except TypeError:
             raise ValueError("pages must be an iterable of page numbers") from None
-        if not pages or any(type(n) is not int or n < 1 for n in pages):
-            raise ValueError("pages must be a nonempty iterable of positive integers")
     return PdfExtraction(_read_snapshot(path), pages, characters)
 
 
@@ -36,13 +34,25 @@ class PdfExtraction:
 
     def __init__(self, data, pages, characters):
         self._data = data  # PDFium reads the snapshot in place; keep it alive while the document is open
-        self._document = _open_document(data)
-        self.page_count = len(self._document)
-        if pages is not None and max(pages) > self.page_count:
-            self.close()
-            raise ValueError(f"pages must be between 1 and {self.page_count}")
+        self._document = None
         try:
-            self.selected_pages = sorted(set(pages)) if pages is not None else list(range(1, self.page_count + 1))
+            self._document = _open_document(data)
+            self.page_count = len(self._document)
+        except InspectionError:
+            self.close()
+            raise
+        except Exception:
+            self.close()
+            raise InspectionError("inspection_failed") from None
+        except BaseException:
+            self.close()
+            raise
+        try:
+            self.selected_pages = self._select(pages)
+        except BaseException:
+            self.close()
+            raise
+        try:
             self.source_sha256 = hashlib.sha256(data).hexdigest()
             self.characters = characters
             self.extractor = {"name": "knowflake-convert", "version": version("knowflake-convert"),
@@ -61,6 +71,18 @@ class PdfExtraction:
         self._issues = set() if outline_complete else {"outline_incomplete"}
         self._counts = dict.fromkeys(("extracted", "partial", "failed", "no_native_text"), 0)
         self._next = 0
+
+    def _select(self, pages):
+        if pages is None:
+            return list(range(1, self.page_count + 1))
+        selected = set()
+        for n in pages:  # each number is checked as it arrives, so an oversized range never expands
+            if type(n) is not int or not 1 <= n <= self.page_count:
+                raise ValueError(f"pages must be integers between 1 and {self.page_count}")
+            selected.add(n)
+        if not selected:
+            raise ValueError("pages must be a nonempty iterable of page numbers")
+        return sorted(selected)
 
     def __enter__(self):
         return self

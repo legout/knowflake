@@ -70,7 +70,7 @@ class ExtractPdfTests(unittest.TestCase):
     def test_invalid_requests_fail_before_any_page(self):
         from knowflake_convert import extract_pdf
         path = self.write(make_pdf([line('one'), line('two')]))
-        for pages in ([], [0], [-1], [3], [1, 3], [True], [1.0], ['1'], 1):
+        for pages in ([], [0], [-1], [3], [1, 3], [True], [1.0], ['1'], 1, range(1, 10**30)):
             with self.subTest(pages=pages), self.assertRaises(ValueError):
                 with extract_pdf(path, pages=pages) as doc:
                     next(iter(doc))
@@ -151,6 +151,12 @@ class ExtractPdfTests(unittest.TestCase):
                 with extract_pdf(path, pages=[1]) as doc:
                     list(doc)
             self.assertEqual(caught.exception.code, code)
+        valid = self.write(make_pdf([line('one'), line('two')]))
+        fault = mock.patch.object(pypdfium2.PdfDocument, '__init__', side_effect=RuntimeError('sensitive backend details'))
+        with fault, self.assertRaises(InspectionError) as caught, extract_pdf(valid, pages=[1]) as doc:
+            list(doc)
+        self.assertEqual(caught.exception.code, 'inspection_failed')
+        self.assertNotIn('sensitive backend details', str(caught.exception))
 
     def test_lazy_iteration_early_close_and_exception_do_not_drain(self):
         from knowflake_convert import extract_pdf
