@@ -1,11 +1,19 @@
-"""Command line: ``knowflake-convert {inspect,analyze} FILE [--json]``."""
+"""Command line: ``knowflake-convert {inspect,analyze} FILE [--json]`` and
+``knowflake-convert extract FILE [--pages LIST] [--characters] [--json | --jsonl]``."""
 
 import argparse
 import json
+import os
+import re
 import sys
 
 from .analysis import analyze_pdf
+from .extraction import extract_pdf
 from .inspection import REMEDIES, InspectionError, inspect_pdf
+
+_RANGE = re.compile(r"([0-9]+)(?:-([0-9]+))?")
+_HEADER = ("schema_version", "kind", "source_sha256", "page_count", "selected_pages", "characters", "extractor",
+           "outline")
 
 
 def main(argv=None):
@@ -17,7 +25,16 @@ def main(argv=None):
     analyze = commands.add_parser("analyze", help="add measured page regions and heading evidence to the inspection")
     analyze.add_argument("file", help="local PDF file")
     analyze.add_argument("--json", action="store_true", help="print the report as one JSON object")
+    extract = commands.add_parser("extract", help="stream native page text with positions of one local PDF")
+    extract.add_argument("file", help="local PDF file")
+    extract.add_argument("--pages", type=_page_ranges, help="physical pages to extract, e.g. 3,5-7 (default: all)")
+    extract.add_argument("--characters", action="store_true", help="add one position record per code point")
+    modes = extract.add_mutually_exclusive_group()
+    modes.add_argument("--json", action="store_true", help="print the result as one JSON object")
+    modes.add_argument("--jsonl", action="store_true", help="print header, page and summary records, one per line")
     args = parser.parse_args(argv)
+    if args.command == "extract":
+        return _extract(args, extract)
 
     run, kind, describe = ((inspect_pdf, "pdf_inspection", summary) if args.command == "inspect"
                            else (analyze_pdf, "pdf_analysis", analysis_summary))
@@ -31,6 +48,84 @@ def main(argv=None):
         return 1
     print(json.dumps(report) if args.json else describe(report))
     return 0 if report["status"] == "ok" else 1
+
+
+def _page_ranges(value):
+    """Inclusive ascending ``(start, end)`` pairs; expansion is left to the consumer so huge ends stay cheap."""
+    ranges = []
+    for item in value.split(","):
+        match = _RANGE.fullmatch(item)
+        start, end = (int(match[1]), int(match[2] or match[1])) if match else (0, 0)
+        if not match or start < 1 or end < start:
+            raise argparse.ArgumentTypeError("expected positive page numbers or ascending ranges like 3,5-7")
+        ranges.append((start, end))
+    return ranges
+
+
+def _numbers(ranges):
+    for start, end in ranges:
+        yield from range(start, end + 1)
+
+
+def _extract(args, parser):
+    mode = "json" if args.json else "jsonl" if args.jsonl else None
+    pages = None if args.pages is None else _numbers(args.pages)
+    started = False
+    try:
+        try:
+            document = extract_pdf(args.file, pages=pages, characters=args.characters)
+        except ValueError:  # selection outside 1..page_count, rejected before any output
+            return parser.error("argument --pages: pages must lie between 1 and the physical page count")
+        with document:
+            header = {name: getattr(document, name) for name in _HEADER}
+            if mode == "json":
+                _write(json.dumps(header)[:-1] + ', "pages": [')
+            elif mode == "jsonl":
+                _write(json.dumps({"record": "header", "data": header}) + "\n")
+            started = mode is not None
+            for i, page in enumerate(document):
+                if mode == "json":
+                    _write(("" if i == 0 else ", ") + json.dumps(vars(page)))
+                elif mode == "jsonl":
+                    _write(json.dumps({"record": "page", "data": vars(page)}) + "\n")
+            result = document.summary
+            assert result is not None  # exhausting the iterator sets the summary
+            if mode == "json":
+                _write('], "summary": ' + json.dumps(result) + "}\n")
+            elif mode == "jsonl":
+                _write(json.dumps({"record": "summary", "data": result}) + "\n")
+            else:
+                print(extraction_summary(document, result))
+    except InspectionError as error:
+        if started:  # interrupted stream: no completion, no second document
+            print(f"error: {error.code}: extraction stopped; the output is incomplete, re-run the extraction",
+                  file=sys.stderr)
+        elif mode is None:
+            print(f"error: {error.code}: {REMEDIES[error.code]}", file=sys.stderr)
+        else:
+            envelope = {"schema_version": 1, "kind": "pdf_extraction", "status": "error", "code": error.code}
+            _write(json.dumps(envelope if mode == "json" else {"record": "error", "data": envelope}) + "\n")
+        return 1
+    except BrokenPipeError:  # the consumer stopped reading: early termination, not a completed extraction
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
+    return 0 if result["status"] == "ok" else 1
+
+
+def _write(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def extraction_summary(document, result):
+    return "\n".join([
+        f"status: {result['status']}",
+        f"pages: {document.page_count} physical, {result['selected_count']} selected",
+        f"outcomes: {result['extracted_count']} extracted, {result['partial_count']} partial, "
+        f"{result['failed_count']} failed",
+        f"no native text: {result['no_native_text_count']}",
+        "issues: " + (", ".join(result["issues"]) or "none"),
+    ])
 
 
 def summary(report):
