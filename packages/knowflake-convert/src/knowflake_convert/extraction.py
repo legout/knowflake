@@ -1,13 +1,135 @@
-"""Opt-in native page text with compact provenance (Spec 0005 N3-N5, page level)."""
+"""Opt-in native page text with compact provenance (Spec 0005 N1-N5)."""
 
 import ctypes
+import hashlib
 import math
 import struct
+from importlib.metadata import version
 from types import SimpleNamespace
 
+import pypdfium2
 import pypdfium2.raw as pdfium_c
 
 from .analysis import _clip, _page_box
+from .inspection import InspectionError, _open_document, _read_outline, _read_snapshot
+
+
+def extract_pdf(path, *, pages=None, characters=False):
+    """Open one snapshot of a local PDF as a forward-only context yielding selected pages in physical order."""
+    if not isinstance(characters, bool):
+        raise ValueError("characters must be a boolean")
+    if pages is not None:
+        try:
+            pages = iter(pages)  # consumed once, after the page count is known
+        except TypeError:
+            raise ValueError("pages must be an iterable of page numbers") from None
+    return PdfExtraction(_read_snapshot(path), pages, characters)
+
+
+class PdfExtraction:
+    """Header attributes, then pages on iteration; ``summary`` is set only once iteration is exhausted."""
+
+    schema_version = 1
+    kind = "pdf_extraction"
+
+    def __init__(self, data, pages, characters):
+        self._data = data  # PDFium reads the snapshot in place; keep it alive while the document is open
+        self._document = None
+        try:
+            self._document = _open_document(data)
+            self.page_count = len(self._document)
+        except InspectionError:
+            self.close()
+            raise
+        except Exception:
+            self.close()
+            raise InspectionError("inspection_failed") from None
+        except BaseException:
+            self.close()
+            raise
+        try:
+            self.selected_pages = self._select(pages)
+        except BaseException:
+            self.close()
+            raise
+        try:
+            self.source_sha256 = hashlib.sha256(data).hexdigest()
+            self.characters = characters
+            self.extractor = {"name": "knowflake-convert", "version": version("knowflake-convert"),
+                              "backend": "pypdfium2", "backend_version": version("pypdfium2"),
+                              "pdfium_version": str(pypdfium2.PDFIUM_INFO.version)}
+            bookmarks, outline_complete = _read_outline(self._document, self.page_count)
+        except Exception:
+            self.close()
+            raise InspectionError("inspection_failed") from None
+        except BaseException:
+            self.close()
+            raise
+        self.outline = [{"title": b["title"], "depth": b["depth"],
+                         "pdf_page": None if b["page"] is None else b["page"] + 1} for b in bookmarks]
+        self.summary = None
+        self._issues = set() if outline_complete else {"outline_incomplete"}
+        self._counts = dict.fromkeys(("extracted", "partial", "failed", "no_native_text"), 0)
+        self._next = 0
+
+    def _select(self, pages):
+        if pages is None:
+            return list(range(1, self.page_count + 1))
+        selected = set()
+        for n in pages:  # each number is checked as it arrives, so an oversized range never expands
+            if type(n) is not int or not 1 <= n <= self.page_count:
+                raise ValueError(f"pages must be integers between 1 and {self.page_count}")
+            selected.add(n)
+        if not selected:
+            raise ValueError("pages must be a nonempty iterable of page numbers")
+        return sorted(selected)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._document is None:
+            raise StopIteration
+        if self._next == len(self.selected_pages):
+            self._finish()
+            raise StopIteration
+        index = self.selected_pages[self._next] - 1
+        self._next += 1
+        try:
+            page = extract_page(self._document, index, characters=self.characters)
+        except Exception:
+            self.close()  # no completion summary after a fatal interruption
+            raise InspectionError("inspection_failed") from None
+        self._counts[page.status] += 1
+        self._counts["no_native_text"] += "no_native_text" in page.issues
+        if page.status != "extracted":
+            self._issues.add("page_incomplete")
+        return page
+
+    def _finish(self):
+        self.close()
+        self.summary = {
+            "status": "partial" if self._issues else "ok",
+            "selected_count": len(self.selected_pages),
+            "extracted_count": self._counts["extracted"],
+            "partial_count": self._counts["partial"],
+            "failed_count": self._counts["failed"],
+            "no_native_text_count": self._counts["no_native_text"],
+            "issues": sorted(self._issues),
+        }
+
+    def close(self):
+        """Release the document and snapshot; does not process remaining pages."""
+        if self._document is not None:
+            self._document.close()
+            self._document = None
+        self._data = None
 
 
 def extract_page(document, index, *, characters=False):

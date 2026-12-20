@@ -66,8 +66,8 @@ def _read_snapshot(path):
     return data
 
 
-def _inspect_bytes(data, evidence=None):
-    """Inspect snapshot bytes; ``evidence`` (a dict), if given, receives the raw bookmark destinations."""
+def _open_document(data):
+    """Open snapshot bytes (kept alive by the caller) as a ``PdfDocument`` with at least one page."""
     # Open the raw handle ourselves: the binding rejects zero pages with a stale, history-dependent error code.
     raw = pdfium_c.FPDF_LoadMemDocument64(data, len(data), None)
     if not raw:
@@ -83,9 +83,19 @@ def _inspect_bytes(data, evidence=None):
         pdfium_c.FPDF_CloseDocument(raw)
         raise
     try:
-        page_count = len(document)
-        if page_count <= 0:
+        if len(document) <= 0:
             raise InspectionError("invalid_pdf")
+    except BaseException:
+        document.close()
+        raise
+    return document
+
+
+def _inspect_bytes(data, evidence=None):
+    """Inspect snapshot bytes; ``evidence`` (a dict), if given, receives the raw bookmark destinations."""
+    document = _open_document(data)
+    try:
+        page_count = len(document)
         bookmarks, outline_complete = _read_outline(document, page_count)
         if evidence is not None:
             evidence["bookmarks"] = bookmarks
