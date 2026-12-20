@@ -311,7 +311,10 @@ class ExtractCliTests(unittest.TestCase):
                     early = b''
                     if fault == 'final':  # SIGINT while the summary is pending in a blocked write
                         assert proc.stderr is not None
+                        selector.unregister(proc.stdout)
+                        selector.register(proc.stderr, selectors.EVENT_READ)
                         while b'final write blocked' not in early:
+                            self.assertTrue(selector.select(timeout=5), 'final write not reached')
                             chunk = os.read(proc.stderr.fileno(), 4096)
                             self.assertTrue(chunk, 'CLI exited before the final write')
                             early += chunk
