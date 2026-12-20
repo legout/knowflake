@@ -66,7 +66,8 @@ def _read_snapshot(path):
     return data
 
 
-def _inspect_bytes(data):
+def _inspect_bytes(data, evidence=None):
+    """Inspect snapshot bytes; ``evidence`` (a dict), if given, receives the raw bookmark destinations."""
     # Open the raw handle ourselves: the binding rejects zero pages with a stale, history-dependent error code.
     raw = pdfium_c.FPDF_LoadMemDocument64(data, len(data), None)
     if not raw:
@@ -86,6 +87,8 @@ def _inspect_bytes(data):
         if page_count <= 0:
             raise InspectionError("invalid_pdf")
         bookmarks, outline_complete = _read_outline(document, page_count)
+        if evidence is not None:
+            evidence["bookmarks"] = bookmarks
         targets = {b["page"] for b in bookmarks if b["page"] is not None}
         texts = {}  # positioned characters of bookmark target pages, captured while the page is open
         pages = [_inspect_page(document, index, texts if index in targets else None) for index in range(page_count)]
