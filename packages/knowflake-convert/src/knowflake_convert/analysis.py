@@ -1,49 +1,227 @@
-"""Opt-in layout analysis: measured regions per physical page beside the unchanged strict inspection.
+"""Opt-in layout analysis: measured regions per physical page and supplementary heading evidence
+beside the unchanged strict inspection (Spec 0004)."""
 
-Plan 0004 step 1: physical page layout only. Heading candidates, the package export and the CLI arrive in step 2.
-"""
-
+import contextlib
 import ctypes
 import math
+import re
 
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .inspection import _FORM_DEPTH, InspectionError, _inspect_bytes, _read_snapshot
+from .inspection import (
+    _FORM_DEPTH,
+    _SAME_LINE,
+    InspectionError,
+    _inspect_bytes,
+    _read_snapshot,
+    _words,
+)
 
 _RULE_THICKNESS = 2  # thin path bounds of the probe, in PDF units
 _RULE_WIDTH = 0.08  # minimum horizontal rule length, fraction of page width
 _RULE_HEIGHT = 0.03  # minimum vertical rule length, fraction of page height
+_MARGIN = 0.10  # top and bottom page fraction checked for repeated running lines
+_NUMBERED = re.compile(r"(\d+(?:\.\d+)*)\.?(?:\s|$)")  # leading decimal section number
+_PREFIXED = re.compile(r"(\d+(?:\.\d+)*)\.?\s+(.*)")  # printed number before a title
 
 
 def analyze_pdf(path):
     """Analyse a local PDF; return a JSON-compatible report with the nested strict inspection."""
     data = _read_snapshot(path)
     try:
-        inspection = _inspect_bytes(data)
+        evidence = {}
+        inspection = _inspect_bytes(data, evidence)
+        eligible = _eligible(inspection["outline"], evidence["bookmarks"])
+        lines = {} if eligible else None  # native lines per page index, only when a heading comparison needs them
         document = pypdfium2.PdfDocument(data)  # same snapshot; _inspect_bytes already rejected unusable input
         try:
-            pages = [_analyze_page(document, index) for index in range(inspection["page_count"])]
+            pages = [_analyze_page(document, index, lines) for index in range(inspection["page_count"])]
         finally:
             document.close()
+        issues = set(inspection["issues"])
+        candidates = _candidates(inspection["outline"], evidence["bookmarks"], eligible, lines or {},
+                                 inspection["page_count"], issues)
     except InspectionError:
         raise
     except Exception:
         raise InspectionError("inspection_failed") from None
-    issues = set(inspection["issues"])
     if any(page["status"] != "analyzed" for page in pages):
         issues.add("layout_incomplete")
+    if "outline_incomplete" in issues:
+        issues.add("heading_analysis_incomplete")
     return {
         "schema_version": 1,
         "kind": "pdf_analysis",
-        "status": "partial" if inspection["status"] != "ok" or "layout_incomplete" in issues else "ok",
+        "status": "partial" if issues else "ok",
         "inspection": inspection,
         "pages": pages,
+        "heading_candidates": candidates,
         "issues": sorted(issues),
     }
 
 
-def _analyze_page(document, index):
+def _eligible(outline, bookmarks):
+    """Indexes of unresolved bookmarks with a unique, positioned local target (L4)."""
+    targets = [(b["page"], b["y"]) for b in bookmarks]
+    return {i for i, (entry, b) in enumerate(zip(outline, bookmarks, strict=True))
+            if entry["reason"] in ("text_mismatch", "ambiguous") and b["page"] is not None and b["y"] is not None
+            and targets.count((b["page"], b["y"])) == 1}
+
+
+def _candidates(outline, bookmarks, eligible, lines, page_count, issues):
+    """At most one candidate per eligible bookmark, in traversal order; never rewrites the strict result."""
+    numbers = {}  # outline position -> known section number (strict numbered heading or candidate)
+    parents, result = [], []
+    for i, (entry, b) in enumerate(zip(outline, bookmarks, strict=True)):
+        del parents[b["depth"] - 1:]
+        parent = parents[-1] if parents else None
+        parents.append(i)
+        if entry["support"] == "corroborated":
+            if found := _NUMBERED.match(_words(entry["title"])):
+                numbers[i] = found.group(1)
+            continue
+        if i not in eligible:
+            continue
+        if b["page"] not in lines:  # the target itself cannot be checked: omit, never guess
+            issues.add("heading_analysis_incomplete")
+            continue
+        page_box, _, chars = lines[b["page"]]
+        found = _match(entry["title"], b["y"], page_box, chars)
+        if found is None:
+            continue
+        span, kind, number, others = found
+        conflicts = set()
+        if others:
+            conflicts.add("additional_lines")
+        check = "unknown"
+        if number is not None and parent in numbers:
+            check = "agrees" if number.rpartition(".")[0] == numbers[parent] else "conflicts"
+            if check == "conflicts":
+                conflicts.add("parent_conflict")
+        margin = _margin_check(span[0], b["page"], lines, page_count)
+        if margin:
+            conflicts.add(margin)
+            if margin == "margin_unchecked":
+                issues.add("heading_analysis_incomplete")
+        box = _clip(_union([line["box"] for line in span]), page_box)
+        if box is None:
+            issues.add("heading_analysis_incomplete")
+            continue
+        if number is not None:
+            numbers[i] = number
+        result.append({"outline_index": i + 1, "pdf_page": b["page"] + 1, "box": list(box),
+                       "line_count": len(span), "match": kind, "section_number": number,
+                       "parent_check": check, "conflicts": sorted(conflicts)})
+    return result
+
+
+def _match(title, y, page_box, chars):
+    """The unique whole match of the first one or two lines of the I4 band, or None to abstain."""
+    low, high = max(page_box[1], y - 33), min(page_box[3], y + 8)
+    band = _group(chars, lambda base: low <= base <= high)  # I4 bounds on character origins, before grouping
+    if any(line["uncertain"] for line in band) or any(a["base"] <= b["base"] for a, b in zip(band, band[1:], strict=False)):
+        return None  # native order disagrees with top-down order: the first line is not known
+    spans = [band[i:i + n] for n in (1, 2) for i in range(len(band) - n + 1)]
+    matches = [(span, found) for span in spans if (found := _compare(title, " ".join(line["text"] for line in span)))]
+    if len(matches) != 1 or matches[0][0][0] is not band[0]:
+        return None  # nothing, a later-only match or competing spans
+    span, (kind, number) = matches[0]
+    return span, kind, number, len(band) > len(span)
+
+
+def _compare(title, text):
+    title = _words(title)
+    if text == title:
+        found = _NUMBERED.match(text)
+        return "exact", found.group(1) if found else None
+    found = _PREFIXED.fullmatch(text)
+    if found and found.group(2) == title and not _NUMBERED.match(title):
+        return "printed_prefix", found.group(1)
+    return None
+
+
+def _margin_check(line, index, lines, page_count):
+    """'repeated_margin', 'margin_unchecked' or None for the first matched line (L4 step 4)."""
+    zone = _zone(line, lines[index][0])
+    if zone is None:
+        return None
+    complete = True
+    for other in range(page_count):
+        if other == index:
+            continue
+        if other not in lines:
+            complete = False
+            continue
+        box, page_lines, _ = lines[other]
+        if any(o["text"] == line["text"] and _zone(o, box) == zone for o in page_lines):
+            return "repeated_margin"
+    return None if complete else "margin_unchecked"
+
+
+def _zone(line, page_box):
+    band = _MARGIN * (page_box[3] - page_box[1])
+    if line["base"] >= page_box[3] - band:
+        return "top"
+    if line["base"] <= page_box[1] + band:
+        return "bottom"
+    return None
+
+
+def _union(boxes):
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+def _native_chars(textpage, page_box):
+    """Native-order (baseline, character, loose box) inside the page box; whitespace keeps its origin, no box."""
+    x, y, rect = ctypes.c_double(), ctypes.c_double(), pdfium_c.FS_RECTF()
+    chars = []
+    for i in range(pdfium_c.FPDFText_CountChars(textpage)):
+        char = chr(pdfium_c.FPDFText_GetUnicode(textpage, i))
+        space = char.isspace()
+        if not (pdfium_c.FPDFText_GetCharOrigin(textpage, i, x, y)
+                and (space or pdfium_c.FPDFText_GetLooseCharBox(textpage, i, rect))):
+            raise pypdfium2.PdfiumError("Failed to get character position.")
+        if not (page_box[0] <= x.value <= page_box[2] and page_box[1] <= y.value <= page_box[3]):
+            continue
+        if space:
+            chars.append((y.value, " ", None))
+            continue
+        box = (rect.left, rect.bottom, rect.right, rect.top)
+        if not all(math.isfinite(v) for v in box):
+            raise ValueError("non-finite character box")
+        chars.append((y.value, char, box))
+    return chars
+
+
+def _group(chars, keep=lambda base: True):
+    """Whitespace-normalized native lines of the kept characters in native order: text, baseline, loose box
+    and order certainty."""
+    segments = []  # [baseline, characters, boxes]
+    for base, char, box in chars:
+        if not keep(base):
+            continue
+        if box is None:  # whitespace only separates kept characters
+            if segments:
+                segments[-1][1].append(" ")
+        elif segments and abs(base - segments[-1][0]) <= _SAME_LINE:
+            segments[-1][1].append(char)
+            segments[-1][2].append(box)
+        else:
+            segments.append([base, [char], [box]])
+    lines = []
+    for base, chars, boxes in segments:
+        same = [line for line in lines if abs(line["base"] - base) <= _SAME_LINE]
+        if same:  # one baseline split by other text in native order: its line order is uncertain
+            same[0]["uncertain"] = True
+            same[0]["text"] = _words(same[0]["text"] + " " + "".join(chars))
+            same[0]["box"] = _union([same[0]["box"], *boxes])
+        else:
+            lines.append({"base": base, "text": _words("".join(chars)), "box": _union(boxes), "uncertain": False})
+    return lines
+
+
+def _analyze_page(document, index, lines=None):
     slot = {"pdf_page": index + 1, "status": "failed", "page_box": None, "regions": [], "rule_hints": [],
             "coverage": dict.fromkeys(("image", "text", "overlap")), "issues": ["page_failed"]}
     try:
@@ -64,6 +242,12 @@ def _analyze_page(document, index):
                     _keep(texts, _clip(textpage.get_rect(i), page_box))
             except Exception:
                 issues.add("text_incomplete")
+            else:
+                if lines is not None:
+                    # heading evidence only: a missing page leaves comparisons incomplete, not the layout partial
+                    with contextlib.suppress(Exception):
+                        chars = _native_chars(textpage, page_box)
+                        lines[index] = (page_box, _group(chars), chars)
             rules = _objects(page, page_box, images, issues)
             _widgets(page, page_box, widgets, issues)
             regions = ([("text", box, {"source": "native_text"}) for box in texts]
