@@ -147,14 +147,19 @@ class AnalysisTests(unittest.TestCase):
                    ('Later', None, 0, 100), ('Repeated', None, 1, 150),
                    ('Duplicate', None, 1, 100), ('Duplicate', None, 1, 100),
                    ('Elsewhere', None, 1, 50), ('External', None, None, None),
-                   ('table row A', None, 2, 100), ('Interface', None, 2, 150)]
+                   ('table row A', None, 2, 100), ('Interface', None, 2, 150),
+                   ('Interface', None, 2, 40)]
         pages = [' '.join([line('1 Header', 185), line('2 Nearby', 145), line('body secret', 135),
                            line('unrelated', 95), line('3 Later', 83)]),
                  ' '.join([line('1 Header', 185), line('4 Repeated', 145), line('4 Repeated', 132),
                            line('5 Duplicate', 95)]),
                  ' '.join([line('table row A', 95), line('6 Elsewhere', 50),
                            # split baseline: only '1' is inside the band 117..158 of the destination at 150
-                           'BT /F1 10 Tf 20 117.04 Td (1 ) Tj ET BT /F1 10 Tf 32 116.96 Td (Interface) Tj ET'])]
+                           'BT /F1 10 Tf 20 117.04 Td (1 ) Tj ET BT /F1 10 Tf 32 116.96 Td (Interface) Tj ET',
+                           # three runs, band 7..48 of the destination at 40: the middle run's letters and
+                           # spaces fall below it, so only '1Interface' remains, never '1 Interface'
+                           'BT /F1 10 Tf 20 7.04 Td (1) Tj ET BT /F1 10 Tf 25.56 6.96 Td (A - ) Tj ET',
+                           'BT /F1 10 Tf 41.12 7.04 Td (Interface) Tj ET'])]
         path = self.pdf(positioned_pdf(entries, pages))
         strict = inspect_pdf(path)
         report = self.analyze(path)
@@ -164,7 +169,8 @@ class AnalysisTests(unittest.TestCase):
             ('unresolved', 'ambiguous'), ('unresolved', 'ambiguous'),
             ('unresolved', 'ambiguous'), ('unresolved', 'ambiguous'),
             ('unresolved', 'text_mismatch'), ('unresolved', 'no_local_page'),
-            ('corroborated', None), ('unresolved', 'text_mismatch')])
+            ('corroborated', None), ('unresolved', 'text_mismatch'),
+            ('unresolved', 'text_mismatch')])
         self.assertEqual([c['outline_index'] for c in report['heading_candidates']], [1, 2])
         self.candidate(report, 1, 1, 'printed_prefix', '1', 'unknown', ['repeated_margin'])
         self.candidate(report, 2, 1, 'printed_prefix', '2', 'unknown', ['additional_lines'])

@@ -173,17 +173,19 @@ def _union(boxes):
 
 
 def _native_chars(textpage, page_box):
-    """Native-order (baseline, character, loose box) inside the page box; whitespace has no baseline or box."""
+    """Native-order (baseline, character, loose box) inside the page box; whitespace keeps its origin, no box."""
     x, y, rect = ctypes.c_double(), ctypes.c_double(), pdfium_c.FS_RECTF()
     chars = []
     for i in range(pdfium_c.FPDFText_CountChars(textpage)):
         char = chr(pdfium_c.FPDFText_GetUnicode(textpage, i))
-        if char.isspace():
-            chars.append((None, " ", None))
-            continue
-        if not (pdfium_c.FPDFText_GetCharOrigin(textpage, i, x, y) and pdfium_c.FPDFText_GetLooseCharBox(textpage, i, rect)):
+        space = char.isspace()
+        if not (pdfium_c.FPDFText_GetCharOrigin(textpage, i, x, y)
+                and (space or pdfium_c.FPDFText_GetLooseCharBox(textpage, i, rect))):
             raise pypdfium2.PdfiumError("Failed to get character position.")
         if not (page_box[0] <= x.value <= page_box[2] and page_box[1] <= y.value <= page_box[3]):
+            continue
+        if space:
+            chars.append((y.value, " ", None))
             continue
         box = (rect.left, rect.bottom, rect.right, rect.top)
         if not all(math.isfinite(v) for v in box):
@@ -197,11 +199,11 @@ def _group(chars, keep=lambda base: True):
     and order certainty."""
     segments = []  # [baseline, characters, boxes]
     for base, char, box in chars:
-        if base is None:
+        if not keep(base):
+            continue
+        if box is None:  # whitespace only separates kept characters
             if segments:
                 segments[-1][1].append(" ")
-        elif not keep(base):
-            continue
         elif segments and abs(base - segments[-1][0]) <= _SAME_LINE:
             segments[-1][1].append(char)
             segments[-1][2].append(box)
