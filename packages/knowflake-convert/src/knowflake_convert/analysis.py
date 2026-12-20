@@ -86,8 +86,8 @@ def _candidates(outline, bookmarks, eligible, lines, page_count, issues):
         if b["page"] not in lines:  # the target itself cannot be checked: omit, never guess
             issues.add("heading_analysis_incomplete")
             continue
-        page_box, page_lines = lines[b["page"]]
-        found = _match(entry["title"], b["y"], page_box, page_lines)
+        page_box, _, chars = lines[b["page"]]
+        found = _match(entry["title"], b["y"], page_box, chars)
         if found is None:
             continue
         span, kind, number, others = found
@@ -116,10 +116,10 @@ def _candidates(outline, bookmarks, eligible, lines, page_count, issues):
     return result
 
 
-def _match(title, y, page_box, page_lines):
+def _match(title, y, page_box, chars):
     """The unique whole match of the first one or two lines of the I4 band, or None to abstain."""
     low, high = max(page_box[1], y - 33), min(page_box[3], y + 8)
-    band = [line for line in page_lines if low <= line["base"] <= high]
+    band = _group(chars, lambda base: low <= base <= high)  # I4 bounds on character origins, before grouping
     if any(line["uncertain"] for line in band) or any(a["base"] <= b["base"] for a, b in zip(band, band[1:], strict=False)):
         return None  # native order disagrees with top-down order: the first line is not known
     spans = [band[i:i + n] for n in (1, 2) for i in range(len(band) - n + 1)]
@@ -153,7 +153,7 @@ def _margin_check(line, index, lines, page_count):
         if other not in lines:
             complete = False
             continue
-        box, page_lines = lines[other]
+        box, page_lines, _ = lines[other]
         if any(o["text"] == line["text"] and _zone(o, box) == zone for o in page_lines):
             return "repeated_margin"
     return None if complete else "margin_unchecked"
@@ -172,15 +172,14 @@ def _union(boxes):
     return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
 
 
-def _native_lines(textpage, page_box):
-    """Whitespace-normalized native lines in native order: text, baseline, loose box and order certainty."""
+def _native_chars(textpage, page_box):
+    """Native-order (baseline, character, loose box) inside the page box; whitespace has no baseline or box."""
     x, y, rect = ctypes.c_double(), ctypes.c_double(), pdfium_c.FS_RECTF()
-    segments = []  # [baseline, characters, boxes]
+    chars = []
     for i in range(pdfium_c.FPDFText_CountChars(textpage)):
         char = chr(pdfium_c.FPDFText_GetUnicode(textpage, i))
         if char.isspace():
-            if segments:
-                segments[-1][1].append(" ")
+            chars.append((None, " ", None))
             continue
         if not (pdfium_c.FPDFText_GetCharOrigin(textpage, i, x, y) and pdfium_c.FPDFText_GetLooseCharBox(textpage, i, rect)):
             raise pypdfium2.PdfiumError("Failed to get character position.")
@@ -189,11 +188,25 @@ def _native_lines(textpage, page_box):
         box = (rect.left, rect.bottom, rect.right, rect.top)
         if not all(math.isfinite(v) for v in box):
             raise ValueError("non-finite character box")
-        if segments and abs(y.value - segments[-1][0]) <= _SAME_LINE:
+        chars.append((y.value, char, box))
+    return chars
+
+
+def _group(chars, keep=lambda base: True):
+    """Whitespace-normalized native lines of the kept characters in native order: text, baseline, loose box
+    and order certainty."""
+    segments = []  # [baseline, characters, boxes]
+    for base, char, box in chars:
+        if base is None:
+            if segments:
+                segments[-1][1].append(" ")
+        elif not keep(base):
+            continue
+        elif segments and abs(base - segments[-1][0]) <= _SAME_LINE:
             segments[-1][1].append(char)
             segments[-1][2].append(box)
         else:
-            segments.append([y.value, [char], [box]])
+            segments.append([base, [char], [box]])
     lines = []
     for base, chars, boxes in segments:
         same = [line for line in lines if abs(line["base"] - base) <= _SAME_LINE]
@@ -231,7 +244,8 @@ def _analyze_page(document, index, lines=None):
                 if lines is not None:
                     # heading evidence only: a missing page leaves comparisons incomplete, not the layout partial
                     with contextlib.suppress(Exception):
-                        lines[index] = (page_box, _native_lines(textpage, page_box))
+                        chars = _native_chars(textpage, page_box)
+                        lines[index] = (page_box, _group(chars), chars)
             rules = _objects(page, page_box, images, issues)
             _widgets(page, page_box, widgets, issues)
             regions = ([("text", box, {"source": "native_text"}) for box in texts]

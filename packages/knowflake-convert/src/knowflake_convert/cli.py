@@ -54,7 +54,8 @@ def summary(report):
 
 def analysis_summary(report):
     pages = report["pages"]
-    incomplete = [p["pdf_page"] for p in pages if p["status"] != "analyzed"]
+    incomplete = sorted({p["pdf_page"] for p in pages if p["status"] != "analyzed"}
+                        | {p["pdf_page"] for p in report["inspection"]["pages"] if p["status"] != "inspected"})
     lines = [
         f"status: {report['status']}",
         f"pages: {len(pages)} physical, incomplete: {_ranges(incomplete) or 'none'}",

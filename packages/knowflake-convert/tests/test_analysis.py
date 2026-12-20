@@ -97,10 +97,11 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(self.analyze(str(self.pdf(data, 'renamed.pdf'))), report)
 
     def test_numbered_hierarchy_two_lines_and_conflicts(self):
-        entries = [('9', None, 0, 185), ('9.10', 0, 0, 150),
-                   ('Interface', 1, 0, 115), ('Split title', 1, 1, 175),
-                   ('Wrong parent', 0, 1, 115), ('Unknown parent', None, None, None),
-                   ('Orphan', 5, 2, 150), ('8.2 Explicit', None, 2, 100)]
+        # An unnumbered grouping level puts 9.10.01 at depth four, deeper than its three components.
+        entries = [('Part', None, None, None), ('9', 0, 0, 185), ('9.10', 1, 0, 150),
+                   ('Interface', 2, 0, 115), ('Split title', 2, 1, 175),
+                   ('Wrong parent', 1, 1, 115), ('Unknown parent', None, None, None),
+                   ('Orphan', 6, 2, 150), ('8.2 Explicit', None, 2, 100)]
         pages = [' '.join([line('9', 180), line('9.10', 145), line('9.10.01 Interface', 110)]),
                  ' '.join([line('9.10.02 Split', 170), line('title', 157), line('9.10.03 Wrong parent', 110)]),
                  ' '.join([line('01.02 Orphan', 145), line('8.3 Explicit', 95)])]
@@ -109,17 +110,19 @@ class AnalysisTests(unittest.TestCase):
         report = self.analyze(path)
         self.assertEqual(report['inspection'], strict)
         self.assertEqual([(e['support'], e['reason']) for e in strict['outline']], [
+            ('unresolved', 'no_local_page'),
             ('corroborated', None), ('corroborated', None), ('unresolved', 'text_mismatch'),
             ('unresolved', 'ambiguous'), ('unresolved', 'text_mismatch'),
             ('unresolved', 'no_local_page'), ('unresolved', 'text_mismatch'),
             ('unresolved', 'text_mismatch')])
-        self.assertEqual([c['outline_index'] for c in report['heading_candidates']], [3, 4, 5, 7])
-        c = self.candidate(report, 3, 1, 'printed_prefix', '9.10.01', 'agrees', [])
+        self.assertEqual(strict['outline'][3]['depth'], 4)
+        self.assertEqual([c['outline_index'] for c in report['heading_candidates']], [4, 5, 6, 8])
+        c = self.candidate(report, 4, 1, 'printed_prefix', '9.10.01', 'agrees', [])
         self.assertLess(c['box'][1], 111)
         self.assertGreater(c['box'][3], 110)
-        self.candidate(report, 4, 2, 'printed_prefix', '9.10.02', 'agrees', [], 2)
-        self.candidate(report, 5, 2, 'printed_prefix', '9.10.03', 'conflicts', ['parent_conflict'])
-        self.candidate(report, 7, 3, 'printed_prefix', '01.02', 'unknown', [])
+        self.candidate(report, 5, 2, 'printed_prefix', '9.10.02', 'agrees', [], 2)
+        self.candidate(report, 6, 2, 'printed_prefix', '9.10.03', 'conflicts', ['parent_conflict'])
+        self.candidate(report, 8, 3, 'printed_prefix', '01.02', 'unknown', [])
         self.assertNotIn('9.10.01 Interface', json.dumps(report))
         self.assertEqual(report['status'], 'ok')
 
@@ -144,12 +147,14 @@ class AnalysisTests(unittest.TestCase):
                    ('Later', None, 0, 100), ('Repeated', None, 1, 150),
                    ('Duplicate', None, 1, 100), ('Duplicate', None, 1, 100),
                    ('Elsewhere', None, 1, 50), ('External', None, None, None),
-                   ('table row A', None, 2, 100)]
+                   ('table row A', None, 2, 100), ('Interface', None, 2, 150)]
         pages = [' '.join([line('1 Header', 185), line('2 Nearby', 145), line('body secret', 135),
                            line('unrelated', 95), line('3 Later', 83)]),
                  ' '.join([line('1 Header', 185), line('4 Repeated', 145), line('4 Repeated', 132),
                            line('5 Duplicate', 95)]),
-                 ' '.join([line('table row A', 95), line('6 Elsewhere', 50)])]
+                 ' '.join([line('table row A', 95), line('6 Elsewhere', 50),
+                           # split baseline: only '1' is inside the band 117..158 of the destination at 150
+                           'BT /F1 10 Tf 20 117.04 Td (1 ) Tj ET BT /F1 10 Tf 32 116.96 Td (Interface) Tj ET'])]
         path = self.pdf(positioned_pdf(entries, pages))
         strict = inspect_pdf(path)
         report = self.analyze(path)
@@ -159,7 +164,7 @@ class AnalysisTests(unittest.TestCase):
             ('unresolved', 'ambiguous'), ('unresolved', 'ambiguous'),
             ('unresolved', 'ambiguous'), ('unresolved', 'ambiguous'),
             ('unresolved', 'text_mismatch'), ('unresolved', 'no_local_page'),
-            ('corroborated', None)])
+            ('corroborated', None), ('unresolved', 'text_mismatch')])
         self.assertEqual([c['outline_index'] for c in report['heading_candidates']], [1, 2])
         self.candidate(report, 1, 1, 'printed_prefix', '1', 'unknown', ['repeated_margin'])
         self.candidate(report, 2, 1, 'printed_prefix', '2', 'unknown', ['additional_lines'])
@@ -244,6 +249,21 @@ with mock.patch.object(pypdfium2.raw, 'FPDFBookmark_GetFirstChild',
         self.assertEqual(report['inspection']['pages'][0]['status'], 'partial')
         self.assertEqual(report['status'], 'partial')
         self.assertEqual(report['pages'][0]['status'], 'analyzed')
+        script = """
+import sys
+from unittest import mock
+import pypdfium2
+from knowflake_convert.cli import main
+with mock.patch.object(pypdfium2.PdfDocument, 'get_page_label', side_effect=RuntimeError('label failed')):
+    sys.exit(main(sys.argv[1:]))
+"""
+        failed = subprocess.run(['python', '-c', script, 'analyze', str(path)],
+                                cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertRegex(failed.stdout, r'incomplete: 1\b')
+        absent = self.cli('analyze', path)
+        self.assertEqual(absent.returncode, 0)
+        self.assertIn('incomplete: none', absent.stdout)
 
     def test_snapshot_replacement_and_fatal_inputs(self):
         data = make_pdf([line('original body', 150)])
