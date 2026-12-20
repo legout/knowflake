@@ -53,6 +53,8 @@ def python_result(path, pages=None, characters=False):
 
 # Patch only the PDFium boundary, then call the same CLI entry point as the executable.
 FAULT_SCRIPT = r'''
+import io
+import os
 import sys
 import pypdfium2
 from knowflake_convert.cli import main
@@ -80,6 +82,21 @@ def page_close(page):
 pypdfium2.PdfDocument.get_page = page
 pypdfium2.PdfTextPage.get_charbox = charbox
 pypdfium2.PdfPage.close = page_close
+class Stdout(io.RawIOBase):  # fd 1, but the final summary write blocks like a full pipe until a signal
+    held = False
+    def writable(self):
+        return True
+    def fileno(self):
+        return 1
+    def write(self, data):
+        if mode == 'final' and not Stdout.held and b'"summary"' in bytes(data):
+            Stdout.held = True
+            sys.stderr.write('final write blocked\n')
+            sys.stderr.flush()
+            sys.stdin.buffer.read(1)
+        return os.write(1, data)
+if mode == 'final':
+    sys.stdout = io.TextIOWrapper(io.BufferedWriter(Stdout()), encoding='utf-8')
 sys.exit(main())
 '''
 
@@ -269,7 +286,7 @@ class ExtractCliTests(unittest.TestCase):
     def test_incremental_output_and_interruption(self):
         self.pdf(make_pdf([line('first'), line('second'), line('third')]))
         for mode in ('--json', '--jsonl'):
-            for fault in ('wait', 'fatal', 'interrupt'):
+            for fault in ('wait', 'fatal', 'interrupt', 'final'):
                 with self.subTest(mode=mode, fault=fault):
                     script_mode = 'wait' if fault == 'interrupt' else fault
                     proc = subprocess.Popen([sys.executable, '-c', FAULT_SCRIPT, script_mode, 'extract',
@@ -291,7 +308,17 @@ class ExtractCliTests(unittest.TestCase):
                     self.assertIn(b'pdf_extraction', prefix)
                     if fault == 'interrupt':  # the backend is still blocked before the third page
                         proc.send_signal(signal.SIGINT)
-                    stdout, stderr = proc.communicate(input=b'x', timeout=10)
+                    early = b''
+                    if fault == 'final':  # SIGINT while the summary is pending in a blocked write
+                        assert proc.stderr is not None
+                        while b'final write blocked' not in early:
+                            chunk = os.read(proc.stderr.fileno(), 4096)
+                            self.assertTrue(chunk, 'CLI exited before the final write')
+                            early += chunk
+                        proc.send_signal(signal.SIGINT)
+                        self.assertEqual(proc.wait(timeout=10), 1)  # exits before the reader drains stdout
+                    stdout, stderr = proc.communicate(input=None if fault == 'final' else b'x', timeout=10)
+                    stderr = early + stderr
                     output = (prefix + stdout).decode()
                     self.assert_private(stderr.decode())
                     self.assertNotIn(b'Traceback', stderr)

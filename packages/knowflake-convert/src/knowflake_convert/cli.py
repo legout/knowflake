@@ -113,14 +113,20 @@ def _extract(args, parser):
     try:
         return _stream(args, parser, stream)
     except KeyboardInterrupt:
+        _discard_stdout()  # a write blocked by the reader must not complete the document at exit
         print("error: interrupted: extraction stopped" + ("; the output is incomplete" if stream["started"] else "")
               + ", re-run the extraction", file=sys.stderr)
     except _OutputFailed as error:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # no second failing flush at exit
+        _discard_stdout()  # no second failing flush at exit
         if not isinstance(error.__cause__, BrokenPipeError):  # a consumer stopping early is not an error
             print("error: output_failed: the output could not be written and is incomplete; "
                   "re-run the extraction", file=sys.stderr)
     return 1
+
+
+def _discard_stdout():
+    """Pending buffered bytes go to the null device when Python flushes stdout at shutdown."""
+    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def _stream(args, parser, stream):
