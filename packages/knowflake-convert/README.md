@@ -195,3 +195,59 @@ covered text, omit visible content and is not in a guaranteed reading order;
 `no_native_text` does not mean the page is blank. Text, spans, bookmark titles
 and the full outline (even for a page subset) can be sensitive: handle results
 with the source's access restrictions.
+
+## Extraction (CLI)
+
+`extract` streams the same results as `extract_pdf`, consuming its iterator
+once per run.
+
+```sh
+knowflake-convert extract manual.pdf                          # human summary only
+knowflake-convert extract manual.pdf --json                   # one JSON object
+knowflake-convert extract manual.pdf --jsonl                  # one record per line
+knowflake-convert extract manual.pdf --pages 26-28,1258 --json
+knowflake-convert extract manual.pdf --pages 26 --characters --jsonl
+```
+
+`--pages` takes a comma-separated list of positive ASCII decimal numbers or
+inclusive ascending ranges (`3`, `3-5`, `3-3`; leading zeroes are still
+decimal). Signs, whitespace, empty items, open ends, descending ranges and
+numbers beyond the physical page count are rejected before any output, even
+for a huge range end. `--characters` adds position detail to the selected
+pages, not more pages. `--json` and `--jsonl` are mutually exclusive. Invalid
+usage prints usage on stderr and exits 2.
+
+**JSON** is the header fields at the top level plus `pages` and `summary`.
+**JSONL** emits `{"record": "header", "data": …}`, then one `"page"` record per
+selected page in order (failed pages included), then exactly one `"summary"`
+record last; assembling them gives the same data as `--json`. Both modes write
+the header and each page as soon as it is extracted and keep no page payloads
+around, so a consumer can start before the last page is read. Nothing but the
+result goes to stdout.
+
+**Completion.** A result is complete only with a header, every selected page
+and the final summary. A complete result with `status: "partial"` (exit 1) is
+not an interrupted one: every selected record is present and the counts say
+what is incomplete. If the input cannot be read before output starts, exit 1
+with the error object
+`{"schema_version": 1, "kind": "pdf_extraction", "status": "error", "code": "…"}`
+in JSON mode, as one `{"record": "error", "data": …}` line in JSONL mode, or
+the code and remedy on stderr in human mode. If a fatal error interrupts a
+started stream, the run stops with exit 1 and a short diagnostic on stderr:
+no summary is written and no second document is appended, so the records
+already written are not a completed extraction; retry with a fresh run. A
+consumer that stops reading early (for example `| head`) ends the run without
+a summary as well.
+
+**Human summary.** Without a machine mode `extract` prints only the status,
+physical and selected page counts, extracted, partial and failed counts, the
+no-native-text count and summary issues; no text, bookmark titles or paths
+appear in it or in diagnostics. Exit codes follow the table above: 0 for
+`ok`, 1 for `partial` or an error, 2 for invalid usage.
+
+**Sensitivity.** Machine output holds page text (possibly hidden or covered
+text) and the document's full outline even for a page subset; handle it with
+the source's access restrictions. A page with `no_native_text` has empty or
+whitespace-only bounded text; that does not prove the page has no text layer
+or no visible content (it may show scanned images, for example), and a
+completed stream does not certify that all visible content was captured.
