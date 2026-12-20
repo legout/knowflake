@@ -152,20 +152,23 @@ class LayoutTests(unittest.TestCase):
         self.assertAlmostEqual(page['coverage']['overlap'], 1200 / 40000, delta=.0001)
 
     def test_mixed_regions_connected_rules_and_sort_order(self):
-        # Four horizontal and two vertical segments meet at endpoints. Repeating
-        # a rule does not add a distinct position; the widget overlaps the image.
+        # Four horizontal and two vertical segments meet at endpoints. A repeated
+        # placement produces another hint; the widget overlaps the image.
         grid = '0 w ' + ' '.join(f'20 {y} m 100 {y} l S' for y in (20, 40, 60, 80))
         grid += ' 20 20 m 20 80 l S 100 20 m 100 80 l S 20 20 m 100 20 l S'
         content = 'BT /F1 12 Tf 20 170 Td (Header) Tj ET q 120 0 0 100 10 10 cm /Im1 Do Q ' + grid
         page = self.analyze(layout_pdf(content, widget=True))['pages'][0]
         kinds = [r['kind'] for r in page['regions']]
-        for kind in ('text', 'image', 'widget', 'table_candidate'):
+        for kind in ('text', 'image', 'widget'):
             self.assertIn(kind, kinds)
-        grid_region, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
-        for actual, expected in zip(grid_region['box'], [20, 20, 100, 80], strict=True):
-            self.assertAlmostEqual(actual, expected, delta=0.51)
-        self.assertEqual(grid_region['evidence']['horizontal'], 4)
-        self.assertEqual(grid_region['evidence']['vertical'], 2)
+        self.assertNotIn('table_candidate', kinds)
+        self.assertEqual(page['rule_hints'], [
+            {'axis': 'horizontal', 'position': y, 'start': 20, 'end': 100}
+            for y in (20, 20, 40, 60, 80)
+        ] + [
+            {'axis': 'vertical', 'position': x, 'start': 20, 'end': 80}
+            for x in (20, 100)
+        ])
         keys = [(-r['box'][3], r['box'][0], -r['box'][1], r['box'][2], r['kind']) for r in page['regions']]
         self.assertEqual(keys, sorted(keys))
 
@@ -174,65 +177,101 @@ class LayoutTests(unittest.TestCase):
         form_grid = '0 w ' + ' '.join(f'10 {y} m 50 {y} l S' for y in (10, 20, 30, 40)) + ' 10 10 m 10 40 l S 50 10 m 50 40 l S'
         page = self.analyze(layout_pdf('q 3 0 0 3 0 0 cm /Fm Do Q', form_depth=1, form_content=form_grid))['pages'][0]
         self.assertEqual(page['status'], 'analyzed')
-        scaled, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
-        self.assert_box(scaled['box'], [30, 30, 150, 120])
-        self.assertEqual(scaled['evidence'], {'horizontal': 4, 'vertical': 2})
+        expected_scaled = ([{'axis': 'horizontal', 'position': y, 'start': 30, 'end': 150}
+                            for y in (30, 60, 90, 120)]
+                           + [{'axis': 'vertical', 'position': x, 'start': 30, 'end': 120}
+                              for x in (30, 150)])
+        self.assertEqual(page['rule_hints'], expected_scaled)
 
         # The top rule encoded as a cubic with collinear control points is the same straight hairline.
         cubic = form_grid.replace('10 40 m 50 40 l S', '10 40 m 20 40 40 40 50 40 c S')
         page = self.analyze(layout_pdf('q 3 0 0 3 0 0 cm /Fm Do Q', form_depth=1, form_content=cubic))['pages'][0]
         self.assertEqual(page['status'], 'analyzed')
-        curved, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
-        self.assert_box(curved['box'], [30, 30, 150, 120])
-        self.assertEqual(curved['evidence'], {'horizontal': 4, 'vertical': 2})
+        self.assertEqual(page['rule_hints'], expected_scaled)
 
-        # Horizontals under x -> .7*x + 10 end at 80, where untransformed verticals stand: [10,10,80,40].
-        mixed = ('0 w q 0.7 0 0 1 10 0 cm ' + ' '.join(f'0 {y} m 100 {y} l S' for y in (10, 20, 30, 40))
-                 + ' Q 10 10 m 10 40 l S 80 10 m 80 40 l S')
+        # Horizontals under x -> .75*x + 10 meet the untransformed verticals.
+        mixed = ('0 w q 0.75 0 0 1 10 0 cm ' + ' '.join(f'0 {y} m 100 {y} l S' for y in (10, 20, 30, 40))
+                 + ' Q 10 10 m 10 40 l S 85 10 m 85 40 l S')
         page = self.analyze(layout_pdf(mixed))['pages'][0]
         self.assertEqual(page['status'], 'analyzed')
-        joined, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
-        self.assert_box(joined['box'], [10, 10, 80, 40])
-        self.assertEqual(joined['evidence'], {'horizontal': 4, 'vertical': 2})
+        self.assertEqual(page['rule_hints'],
+                         [{'axis': 'horizontal', 'position': y, 'start': 10, 'end': 85}
+                          for y in (10, 20, 30, 40)]
+                         + [{'axis': 'vertical', 'position': x, 'start': 10, 'end': 40}
+                            for x in (10, 85)])
 
-        # At 1x with a fractional right edge, exact endpoint joins must survive: [10,10,63.7,40].
-        fractional = form_grid.replace('50 ', '63.7 ')
-        page = self.analyze(layout_pdf('/Fm Do', form_depth=1, form_content=fractional))['pages'][0]
+        # Fractional placement and endpoints are reported in page coordinates.
+        fractional = form_grid.replace('50 ', '63.75 ')
+        page = self.analyze(layout_pdf('q 1 0 0 1 .25 .5 cm /Fm Do Q', form_depth=1, form_content=fractional))['pages'][0]
         self.assertEqual(page['status'], 'analyzed')
-        exact, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
-        self.assert_box(exact['box'], [10, 10, 63.7, 40])
-        self.assertEqual(exact['evidence'], {'horizontal': 4, 'vertical': 2})
+        self.assertEqual(page['rule_hints'],
+                         [{'axis': 'horizontal', 'position': y, 'start': 10.25, 'end': 64}
+                          for y in (10.5, 20.5, 30.5, 40.5)]
+                         + [{'axis': 'vertical', 'position': x, 'start': 10.5, 'end': 40.5}
+                            for x in (10.25, 64)])
 
         # Horizontals under x -> .8*x - 12.2 span 0.6..20.6 and touch verticals at 1 and 20.6: [0.6,10,20.6,40].
-        # Moving the right vertical to 20.7 genuinely separates it, leaving one vertical position and no candidate.
+        # Moving the right vertical to 20.7 separates it but must not remove its hint.
         def translated(right):
             return ('0 w q 0.8 0 0 1 -12.2 0 cm ' + ' '.join(f'16 {y} m 41 {y} l S' for y in (10, 20, 30, 40))
                     + f' Q 1 10 m 1 40 l S {right} 10 m {right} 40 l S')
         page = self.analyze(layout_pdf(translated('20.6')))['pages'][0]
         self.assertEqual(page['status'], 'analyzed')
-        touching, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
-        self.assert_box(touching['box'], [0.6, 10, 20.6, 40])
-        self.assertEqual(touching['evidence'], {'horizontal': 4, 'vertical': 2})
+        self.assertEqual(len(page['rule_hints']), 6)
         page = self.analyze(layout_pdf(translated('20.7')))['pages'][0]
         self.assertEqual(page['status'], 'analyzed')
-        self.assertNotIn('table_candidate', [r['kind'] for r in page['regions']])
+        self.assertEqual(len(page['rule_hints']), 6)
 
-        # 16-unit horizontals translated by 0.3 are exactly the 8% minimum on the 200-unit page: [0.3,10,16.3,40].
+        # Translation can put the measured horizontal length either side of the threshold.
         threshold = ('0 w q 1 0 0 1 0.3 0 cm ' + ' '.join(f'0 {y} m 16 {y} l S' for y in (10, 20, 30, 40))
                      + ' Q 0.3 10 m 0.3 40 l S 16.3 10 m 16.3 40 l S')
         page = self.analyze(layout_pdf(threshold))['pages'][0]
         self.assertEqual(page['status'], 'analyzed')
-        minimum, = [r for r in page['regions'] if r['kind'] == 'table_candidate']
-        self.assert_box(minimum['box'], [0.3, 10, 16.3, 40])
-        self.assertEqual(minimum['evidence'], {'horizontal': 4, 'vertical': 2})
+        # The PDFium-observed float bounds, not source decimals, decide inclusion.
+        self.assertEqual([h['axis'] for h in page['rule_hints']].count('vertical'), 2)
+
+    def test_clipped_rules(self):
+        # Crop to [20,20,180,180]; rule centres outside it are excluded.
+        content = ('0 w 0 30 m 200 30 l S 10 60 m 190 60 l S '
+                   '0 90 m 200 90 l S 10 120 m 190 120 l S '
+                   '40 0 m 40 200 l S 160 10 m 160 190 l S '
+                   '0 10 m 200 10 l S 190 0 m 190 200 l S')
+        page = self.analyze(layout_pdf(content, crop=[20, 20, 180, 180]))['pages'][0]
+        self.assertEqual(page['rule_hints'],
+                         [{'axis': 'horizontal', 'position': y, 'start': 20, 'end': 180}
+                          for y in (30, 60, 90, 120)]
+                         + [{'axis': 'vertical', 'position': x, 'start': 20, 'end': 180}
+                            for x in (40, 160)])
+
+    def test_measured_rule_thresholds(self):
+        # 200-point page thresholds: horizontal 16, vertical 6. The endpoints
+        # below are exactly representable IEEE binary32 measurements.
+        content = ('0 w 0 20 m 15.999998092651367 20 l S '
+                   '0 30 m 16 30 l S 0 40 m 16.000001907348633 40 l S '
+                   '50 0 m 50 5.999999523162842 l S '
+                   '60 0 m 60 6 l S 70 0 m 70 6.000000476837158 l S')
+        page = self.analyze(layout_pdf(content))['pages'][0]
+        self.assertEqual(page['status'], 'analyzed')
+        self.assertEqual(page['issues'], [])
+        self.assertEqual(page['rule_hints'], [
+            {'axis': 'horizontal', 'position': 30, 'start': 0, 'end': 16},
+            {'axis': 'horizontal', 'position': 40, 'start': 0, 'end': 16.000001907348633},
+            {'axis': 'vertical', 'position': 60, 'start': 0, 'end': 6},
+            {'axis': 'vertical', 'position': 70, 'start': 0, 'end': 6.000000476837158},
+        ])
 
     def test_disconnected_rules_and_empty_page_are_not_tables(self):
         # Each isolated group has two horizontals and two verticals, not four.
         content = ('0 w 10 20 m 70 20 l S 10 40 m 70 40 l S 10 20 m 10 40 l S 70 20 m 70 40 l S '
                    '110 120 m 180 120 l S 110 140 m 180 140 l S 110 120 m 110 140 l S 180 120 m 180 140 l S')
         page = self.analyze(layout_pdf(content))['pages'][0]
-        self.assertNotIn('table_candidate', [r['kind'] for r in page['regions']])
+        self.assertEqual(page['rule_hints'],
+                         [{'axis': 'horizontal', 'position': y, 'start': start, 'end': end}
+                          for y, start, end in ((20, 10, 70), (40, 10, 70), (120, 110, 180), (140, 110, 180))]
+                         + [{'axis': 'vertical', 'position': x, 'start': start, 'end': end}
+                            for x, start, end in ((10, 20, 40), (70, 20, 40), (110, 120, 140), (180, 120, 140))])
         empty = self.analyze(layout_pdf(''))['pages'][0]
+        self.assertEqual(empty['rule_hints'], [])
         self.assertEqual(empty['status'], 'analyzed')
         self.assertEqual(empty['regions'], [])
         self.assertEqual(empty['coverage'], {'image': 0, 'text': 0, 'overlap': 0})
@@ -247,7 +286,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(page['status'], 'analyzed')
         self.assertTrue(any(r['kind'] == 'text' for r in page['regions']))
         self.assertGreater(page['coverage']['text'], 0)
-        self.assertNotIn('table_candidate', [r['kind'] for r in page['regions']])
+        self.assertEqual(page['rule_hints'], [])
 
     def test_failed_rule_and_widget_measurements_keep_other_evidence(self):
         grid = '0 w ' + ' '.join(f'20 {y} m 100 {y} l S' for y in (20, 40, 60, 80))
@@ -258,8 +297,12 @@ class LayoutTests(unittest.TestCase):
         original_bounds = raw.FPDFPageObj_GetBounds
         original_rect = raw.FPDFAnnot_GetRect
 
+        failed = False
+
         def fail_path_bounds(obj, *args):
-            if raw.FPDFPageObj_GetType(obj) == raw.FPDF_PAGEOBJ_PATH:
+            nonlocal failed
+            if raw.FPDFPageObj_GetType(obj) == raw.FPDF_PAGEOBJ_PATH and not failed:
+                failed = True
                 return 0
             return original_bounds(obj, *args)
 
@@ -268,9 +311,9 @@ class LayoutTests(unittest.TestCase):
         null_rect = layout_pdf(content, widget=True, widget_rect=b'/Rect null ')  # null equals an absent entry
         for name, failure, issue, retained_kind, data in (
             ('FPDFPageObj_GetBounds', fail_path_bounds, 'rules_incomplete', 'widget', complete),
-            ('FPDFAnnot_GetRect', lambda *args: 0, 'widgets_incomplete', 'table_candidate', complete),
-            ('FPDFAnnot_GetRect', original_rect, 'widgets_incomplete', 'table_candidate', missing_rect),
-            ('FPDFAnnot_GetRect', original_rect, 'widgets_incomplete', 'table_candidate', null_rect),
+            ('FPDFAnnot_GetRect', lambda *args: 0, 'widgets_incomplete', None, complete),
+            ('FPDFAnnot_GetRect', original_rect, 'widgets_incomplete', None, missing_rect),
+            ('FPDFAnnot_GetRect', original_rect, 'widgets_incomplete', None, null_rect),
         ):
             self.path.write_bytes(data)
             with self.subTest(issue=issue, data=len(data)), mock.patch.object(raw, name, failure):
@@ -281,11 +324,18 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(page['status'], 'partial')
             self.assertIn(issue, page['issues'])
             kinds = [r['kind'] for r in page['regions']]
-            for kind in ('text', 'image', retained_kind):
+            for kind in ('text', 'image'):
                 self.assertIn(kind, kinds)
+            if retained_kind:
+                self.assertIn(retained_kind, kinds)
+            expected_hints = ([{'axis': 'horizontal', 'position': y, 'start': 20, 'end': 100}
+                               for y in (20, 40, 60, 80)]
+                              + [{'axis': 'vertical', 'position': x, 'start': 20, 'end': 80}
+                                 for x in (20, 100)])
             self.assertAlmostEqual(page['coverage']['image'], .25, delta=.0001)
             self.assertGreater(page['coverage']['text'], 0)
             self.assertEqual(page['coverage']['overlap'], 0)
+            self.assertEqual(page['rule_hints'], expected_hints[1:] if issue == 'rules_incomplete' else expected_hints)
 
         # A supplied zero-area Rect is a measured empty widget box, not a fault.
         page = self.analyze(layout_pdf(content, widget=True, widget_rect=b'/Rect [20 20 20 40] '))['pages'][0]
@@ -319,6 +369,7 @@ class LayoutTests(unittest.TestCase):
         self.assertIsNone(page['page_box'])
         self.assertEqual(page['regions'], [])
         self.assertEqual(page['coverage'], {'image': None, 'text': None, 'overlap': None})
+        self.assertEqual(page['rule_hints'], [])
 
         # PDFium silently replaces an empty crop with the media box and an empty
         # media box with Letter; explicit local degenerate boxes are not safe geometry.
@@ -395,5 +446,6 @@ class LayoutTests(unittest.TestCase):
         self.assertIsNone(middle['page_box'])
         self.assertEqual(middle['regions'], [])
         self.assertEqual(middle['coverage'], {'image': None, 'text': None, 'overlap': None})
+        self.assertEqual(middle['rule_hints'], [])
         self.assertEqual(report['pages'][2]['status'], 'analyzed')
         self.assertAlmostEqual(report['pages'][2]['coverage']['image'], .25, delta=.0001)
