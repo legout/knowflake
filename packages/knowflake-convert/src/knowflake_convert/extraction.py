@@ -103,7 +103,11 @@ def _aligned_slots(textpage, page_box, text):
                     out += "\r\n"
                     slots += [None, None]
             contains_pre, add_line_feed = True, False
-            if unicode:
+            if 0xDC00 <= unicode <= 0xDFFF and slots and slots[-1] == i - 1 and 0xD800 <= ord(out[-1]) <= 0xDBFF:
+                # PDFium stores a supplementary code point as two UTF-16 slots; keep both for one code point.
+                out[-1] = chr(0x10000 + ((ord(out[-1]) - 0xD800) << 10) + (unicode - 0xDC00))
+                slots[-1] = (i - 1, i)
+            elif unicode:
                 out.append(chr(unicode))
                 slots.append(i)
         elif unicode == 0x20:
@@ -122,6 +126,12 @@ def _measure(textpage, slot, char, page_box):
     """(clipped loose box or None, run key) for one code point."""
     if slot is None:
         return None, (None, (None, None, None))
+    if isinstance(slot, tuple):
+        # Surrogate pair: claim object/font and box only where both slots agree.
+        (box, key), (low_box, low_key) = (_measure(textpage, part, char, page_box) for part in slot)
+        if key != low_key:
+            return None, (None, (None, None, None))
+        return (box if box == low_box else None), key
     obj = pdfium_c.FPDFText_GetTextObject(textpage, slot)
     obj = ctypes.cast(obj, ctypes.c_void_p).value if obj else None
     font = _font(textpage, slot, obj)
@@ -149,8 +159,10 @@ def _font(textpage, slot, obj):
                 name = buffer.raw[:length - 1].decode("utf-8") or None
             except UnicodeDecodeError:
                 name = None
-    size = pdfium_c.FPDFText_GetFontSize(textpage, slot)
-    size = size if math.isfinite(size) and size > 0 else None
+    # The text object call reports failure separately from the value, so a signed native size is kept.
+    native = ctypes.c_float()
+    ok = pdfium_c.FPDFTextObj_GetFontSize(pdfium_c.FPDFText_GetTextObject(textpage, slot), native)
+    size = native.value if ok and math.isfinite(native.value) else None
     weight = pdfium_c.FPDFText_GetFontWeight(textpage, slot)
     return (name, size, weight if weight > 0 else None)
 

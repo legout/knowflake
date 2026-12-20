@@ -27,7 +27,7 @@ def positioned_pdf(content, *, crop='0 0 200 200', rotation=0, form=None):
             '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def '
             '/CMapName /Test def /CMapType 2 def '
             '1 begincodespacerange <00> <FF> endcodespacerange '
-            '1 beginbfchar <80> <2212> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end')
+            '2 beginbfchar <80> <2212> <81> <D83DDE00> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end')
     cmap_id = add(stream(cmap))
     objects[3] = objects[3][:-2] + b' /ToUnicode %d 0 R >>' % cmap_id
     form_resource = b''
@@ -135,6 +135,35 @@ class ExtractionPageTests(unittest.TestCase):
         self.assertTrue(120 <= same[1]['box'][0] < 130)
         self.assertEqual(next(span for text, span in runs if text == '001')['font']['name'], 'Courier')
         self.assertEqual(next(span for text, span in runs if text == 'Maß:')['font']['name'], 'Helvetica')
+
+    def test_supplementary_character_keeps_neighbouring_positions_and_fonts(self):
+        # <81> maps to U+1F600, which PDFium exposes as two UTF-16 slots.
+        data = positioned_pdf(r'BT /F2 12 Tf 20 140 Td (A\201B) Tj ET BT /F1 12 Tf 110 70 Td (End) Tj ET')
+        compact = self.extract(data)
+        detail = self.extract(data, characters=True)
+        self.assertEqual(compact.text, 'A\U0001F600B\r\nEnd')
+        self.assertEqual((compact.status, compact.issues), ('extracted', []))
+        self.assertEqual(detail.spans, compact.spans)
+        self.assert_coverage(compact)
+        self.assertEqual([span['byte_range'] for span in compact.spans], [[0, 6], [8, 11]])
+        courier, helvetica = compact.spans
+        self.assertEqual((courier['font']['name'], courier['font']['size']), ('Courier', 12))
+        self.assertEqual((helvetica['font']['name'], helvetica['font']['size']), ('Helvetica', 12))
+        # Courier 600/1000 em and Helvetica E+n+d = 1779/1000 em at 12 units; vertical extents as in the other fixtures.
+        self.assert_box(courier['box'], [20, 137.024, 41.6, 149.636])
+        self.assert_box(helvetica['box'], [110, 67.312, 131.348, 81.34])
+        self.assertEqual([record['byte_range'] for record in detail.characters],
+                         [[0, 1], [1, 5], [5, 6], [6, 7], [7, 8], [8, 9], [9, 10], [10, 11]])
+        self.assert_box(detail.characters[0]['box'], [20, 137.024, 27.2, 149.636])
+        self.assert_box(detail.characters[1]['box'], [27.2, 137.024, 34.4, 149.636])
+        self.assert_box(detail.characters[2]['box'], [34.4, 137.024, 41.6, 149.636])
+        self.assert_box(detail.characters[5]['box'], [110, 67.312, 118.004, 81.34])
+
+    def test_signed_native_font_size_is_preserved(self):
+        page = self.extract(positioned_pdf(r'BT /F2 -10 Tf -1 0 0 -1 20 100 Tm (AB) Tj ET'))
+        self.assertEqual(page.text, 'AB')
+        self.assertEqual([span['byte_range'] for span in page.spans], [[0, 2]])
+        self.assertEqual((page.spans[0]['font']['name'], page.spans[0]['font']['size']), ('Courier', -10))
 
     def test_crop_exclusion_does_not_shift_repeated_word_and_rotation(self):
         content = (r'BT /F1 12 Tf 5 150 Td (same) Tj ET '
