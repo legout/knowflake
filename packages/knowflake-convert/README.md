@@ -132,3 +132,66 @@ issues; any issue makes the status `partial` (exit 1). Errors print
 in JSON mode. The human summary shows the status, physical and incomplete
 pages, the number of pages with each region kind and with rule hints (counts
 overlap), candidates with and without conflicts, and issues.
+
+## Extraction (Python)
+
+`extract_pdf` is a separate, opt-in operation that streams the native text
+layer of selected pages with compact provenance. It reads one snapshot of the
+file under the input, privacy and error rules above and does not run
+inspection or analysis.
+
+```python
+from knowflake_convert import extract_pdf
+
+with extract_pdf("manual.pdf", pages=[28, 26, 27, 26], characters=True) as document:
+    print(document.source_sha256, document.page_count, document.selected_pages)
+    for page in document:
+        print(page.pdf_page, page.status, page.text)
+    print(document.summary)
+```
+
+**Selection.** `pages` is omitted (every page) or a nonempty finite iterable of
+integers (not booleans); `characters` must be a boolean. The whole selection
+is checked against `1..page_count` before any page is produced: an empty,
+non-integer or out-of-range request raises `ValueError` and is never clipped.
+Duplicates are removed and pages come in ascending **physical** order; page
+labels and bookmark targets never renumber them.
+
+**Header.** The context exposes `schema_version` (`1`), `kind`
+(`"pdf_extraction"`), `source_sha256` (over the whole file, even for one
+page), `page_count`, `selected_pages`, `characters` (the request flag) and
+`extractor` (`name`, `version`, `backend: "pypdfium2"`, `backend_version`,
+`pdfium_version`, all installed values). `outline` lists every bookmark of the
+document in traversal order, including targets outside the selection, with
+`title`, `depth` and `pdf_page` (`null` for a nonlocal or unusable target).
+Metadata, outline and every page come from the same bytes: replacing the file
+after the call does not change later pages; a new call sees the replacement.
+
+**Pages.** Each page has `pdf_page`, `page_label` (explicit label or `null`),
+`page_box`, `rotation`, `status` (`extracted`, `partial` or `failed`),
+`text` (PDFium's bounded text, verbatim, `null` if it could not be read),
+`spans` (`byte_range` into the UTF-8 page text, `box`, `font`), sorted
+`issues` and, only with `characters=True`, `characters` (one `byte_range` and
+`box` per code point). A failed page does not stop iteration. Page issues are
+`no_native_text` (informational), `position_incomplete`,
+`metadata_incomplete`, `page_failed`, `geometry_unavailable` and
+`text_unavailable`.
+
+**Completion.** The document is a single forward iterator; each page is read
+when requested and is not kept by the context. `summary` stays `None` until
+iteration is exhausted, then holds `status`, `selected_count`,
+`extracted_count`, `partial_count`, `failed_count`, `no_native_text_count`
+and `issues` (`page_incomplete`, `outline_incomplete`); any issue makes it
+`partial`. Only selected pages count. Leaving the context, also after an early
+`break` or an exception, releases the document without reading the remaining
+pages or producing a summary. A summary and pages already received stay
+usable after the context closes. An unreadable, encrypted or changed input
+raises `InspectionError` with its `code`; a fatal error mid-stream raises
+`InspectionError("inspection_failed")` and never produces a summary.
+
+**Limits and sensitivity.** Bounded text is what the PDF's text layer holds
+within the page box, including any earlier OCR. It may contain hidden or
+covered text, omit visible content and is not in a guaranteed reading order;
+`no_native_text` does not mean the page is blank. Text, spans, bookmark titles
+and the full outline (even for a page subset) can be sensitive: handle results
+with the source's access restrictions.
