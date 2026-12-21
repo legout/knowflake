@@ -279,6 +279,21 @@ In this workspace, `uv sync --package knowflake-convert --extra cpu` uses
 the lock, which takes torch and torchvision from the CPU index on Linux and
 from PyPI elsewhere.
 
+**Telemetry.** The official ONNX Runtime wheels turn Microsoft telemetry on
+by default. Once `onnxruntime` is imported (RapidOCR imports it), the
+process tries to resolve the telemetry host, even when offline. Set
+`ORT_DISABLE_TELEMETRY=1` in the environment before Python starts:
+
+```sh
+export ORT_DISABLE_TELEMETRY=1
+```
+
+Setting it in `os.environ` also works, as long as that happens before
+anything imports `onnxruntime`. In the tested setup this removed every DNS
+lookup and network connection attempt without changing any results.
+`onnxruntime.disable_telemetry_events()` alone was not enough: lookups
+continued after it was called.
+
 **Models.** RapidOCR ships its PP-OCRv6 small detection/recognition and
 angle-classifier ONNX models inside its wheel (Apache-2.0, see
 `MODEL_LICENSES.md` in its dist-info). Docling's layout and table models are
