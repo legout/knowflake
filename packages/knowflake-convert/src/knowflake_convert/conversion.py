@@ -5,9 +5,12 @@ blocks. Its blocks are used only after their page identity, text and order are c
 anything that does not check out keeps native order and becomes a visible, intake-visible gap.
 """
 
+import bisect
+import contextlib
 import hashlib
 import json
 import re
+import zlib
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -15,12 +18,13 @@ from pathlib import Path
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
+from .analysis import _candidates, _clip, _eligible, _group, _native_chars, _page_box
 from .extraction import extract_page
 from .inspection import (
     _FORM_DEPTH,
     InspectionError,
+    _inspect_bytes,
     _open_document,
-    _read_outline,
     _read_snapshot,
     _words,
 )
@@ -28,7 +32,18 @@ from .inspection import (
 _BATCH = 16  # pages LiteParse materializes at once
 _ORDER_SLACK = 0.5  # points a following block's top may sit above the previous one
 _INLINE = re.compile(r"([\\`*_\[\]<>&|~])")
-_LINE_START = re.compile(r"^(?:[#>+=-]|\d+[.)])")
+_LINE_START = re.compile(r"[#>+=-]")
+_ORDERED = re.compile(r"\d+(?=[.)](?:\s|$))")  # digits of an ordered-list marker, not of a decimal value
+# Associated/embedded file keys (/AF, /EF) with a file-specification value, in any name encoding.
+_WS = rb"(?:[\x00\t\n\x0c\r ]|%[^\r\n]*)*"
+_REF = rb"\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+R"
+_NAME = rb"/((?:[^\x00\t\n\x0c\r ()<>\[\]{}/%#]|#[0-9A-Fa-f]{2})+)"
+_FILE_KEY = re.compile(_NAME + rb"(?=" + _WS + rb"(?:\[" + _WS + rb"(?:<<|" + _REF + rb")|<<|" + _REF + rb"))")
+_ANY_NAME = re.compile(_NAME)
+_OBJECT = re.compile(rb"\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+obj")
+_STREAM = re.compile(rb"stream(?:\r\n|\n|\r)")
+_OBJSTM_NAMES = {b"Type", b"ObjStm", b"N", b"First", b"Length", b"Filter", b"FlateDecode", b"Extends"}
+_INFLATE_CAP = 64 << 20  # bytes per object stream; shortcut: larger object streams refuse, raise if real files need it
 
 
 def stage_pdf(source, staging_directory):
@@ -50,13 +65,14 @@ def _stage(data, staging, created):
     document = _open_document(data)
     try:
         page_count = len(document)
+        _refuse_file_references(data)
         inventory = _inventory(document, page_count)  # refuses attachments before any external parser
         try:
             from liteparse.parser import LiteParse
             from liteparse.types import ParseError
         except ImportError:
             raise InspectionError("cpu_unavailable") from None
-        bookmarks, _ = _read_outline(document, page_count)
+        bookmarks = _bookmarks(data, document, page_count)
         parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
                            keep_headers_footers=True, preserve_very_small_text=True)
         target = staging / "document.md"
@@ -77,6 +93,44 @@ def _stage(data, staging, created):
     if not any(block["method"] == "native" for page in pages for block in page["blocks"]):
         raise InspectionError("no_usable_content")
     return _finish(data, staging, created, pages, writer.items)
+
+
+def _decoded(name):
+    return re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), name)
+
+
+def _refuse_file_references(data):
+    """Refuse (unsupported_input) when the snapshot declares an associated or embedded file anywhere PDFium's
+    attachment API does not report it, e.g. /AF, or when an object stream that could hide one cannot be read.
+
+    Scans dictionary keys in the raw bytes and in Flate object streams; attachment streams are never decoded."""
+    if _has_file_key(data):
+        raise InspectionError("unsupported_input")
+    headers = [m.end() for m in _OBJECT.finditer(data)]
+    for name in _ANY_NAME.finditer(data):
+        if _decoded(name.group(1)) != b"ObjStm":
+            continue
+        position = bisect.bisect_right(headers, name.start())
+        start = headers[position - 1] if position else None
+        stream = _STREAM.search(data, name.end())
+        if start is None or stream is None or data[stream.start() - 3:stream.start()] == b"end":
+            raise InspectionError("unsupported_input")
+        names = {_decoded(n.group(1)) for n in _ANY_NAME.finditer(data, start, stream.start())}
+        if not names <= _OBJSTM_NAMES:  # other filters, decode parameters, encryption: unreadable here
+            raise InspectionError("unsupported_input")
+        if b"FlateDecode" not in names:
+            continue  # unfiltered: its bytes were scanned with the file
+        inflater = zlib.decompressobj()
+        try:
+            content = inflater.decompress(data[stream.end():], _INFLATE_CAP)
+        except zlib.error:
+            raise InspectionError("unsupported_input") from None
+        if not inflater.eof or _has_file_key(content):
+            raise InspectionError("unsupported_input")
+
+
+def _has_file_key(data):
+    return any(_decoded(m.group(1)) in (b"AF", b"EF") for m in _FILE_KEY.finditer(data))
 
 
 def _inventory(document, page_count):
@@ -114,6 +168,35 @@ def _inventory(document, page_count):
         finally:
             page.close()
     return inventory
+
+
+def _bookmarks(data, document, page_count):
+    """Outline entries with ``supported``: strictly corroborated (I4), or a unique exact L4 candidate in the
+    page body without repeated-margin, parent or unchecked conflicts."""
+    evidence = {}
+    outline = _inspect_bytes(data, evidence)["outline"]  # the same snapshot bytes
+    bookmarks = evidence["bookmarks"]
+    eligible = _eligible(outline, bookmarks)
+    lines = {}
+    for index in range(page_count) if eligible else ():
+        with contextlib.suppress(Exception):  # a missing page leaves its candidates unchecked, never accepted
+            page = document.get_page(index)
+            try:
+                box = _page_box(page)
+                textpage = page.get_textpage()
+                try:
+                    chars = _native_chars(textpage, box)
+                finally:
+                    textpage.close()
+                lines[index] = (box, _group(chars), chars)
+            finally:
+                page.close()
+    candidates = {c["outline_index"] - 1: c for c in _candidates(outline, bookmarks, eligible, lines, page_count, set())}
+    for i, (entry, b) in enumerate(zip(outline, bookmarks, strict=True)):
+        c = candidates.get(i)
+        b["supported"] = entry["support"] == "corroborated" or (
+            c is not None and c["match"] == "exact" and set(c["conflicts"]) <= {"additional_lines"})
+    return bookmarks
 
 
 def _batches(parser, data, page_count):
@@ -188,7 +271,9 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer):
         lines = [_escape(line) for line in re.split(r"\r\n|\r|\n", text) if line.strip()]
         blocks.append(writer.block("\n".join(lines), number, "text", "native", list(native.page_box), None))
     else:
-        grounded = _grounded_headings(structure, bookmarks, frame)
+        grounded, unresolved = _grounded_headings(structure, bookmarks, frame)
+        if unresolved:
+            issues.add("heading_unresolved")
         for block, groups in structure:
             heading = grounded.get(id(block))
             for group in groups:
@@ -202,7 +287,7 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer):
                     body = "\n".join(_escape(item.text) for item in group if item.text.strip())
                     blocks.append(writer.block(body, number, "text", "native", box, spans))
     for issue in sorted(issues & {"visual_content_omitted", "form_fields_unconverted", "unknown_observation",
-                                  "position_incomplete", "metadata_incomplete"}):
+                                  "position_incomplete", "metadata_incomplete", "heading_unresolved"}):
         blocks.append(writer.block(_notice(number, _GAPS[issue]), number, "notice", "generated"))
     return _page(number, "partial" if issues else "text", "native", issues, reasons, blocks)
 
@@ -213,6 +298,7 @@ _GAPS = {
     "unknown_observation": "the page content could not be fully inventoried",
     "position_incomplete": "some native text positions are unknown",
     "metadata_incomplete": "some page metadata could not be read",
+    "heading_unresolved": "a bookmarked heading could not be confirmed and is kept as plain text",
 }
 
 
@@ -267,19 +353,21 @@ def _columns(items):
 
 
 def _frame(native, parsed):
-    """(left, top) of the unrotated page box when LiteParse's page frame is that box, else None."""
+    """The unrotated effective page box when LiteParse's page frame is that box, else None."""
     box = native.page_box
     if (parsed is None or box is None or native.rotation != 0
             or abs(parsed.width - (box[2] - box[0])) > 0.01 or abs(parsed.height - (box[3] - box[1])) > 0.01):
         return None
-    return box[0], box[3]
+    return tuple(box)
 
 
 def _pdf_box(item, frame):
+    """The item's box in PDF units clipped to the page box; None when unknown or entirely off the page."""
     if frame is None:
         return None
-    left, top = frame
-    return [left + item.x, top - item.y - item.height, left + item.x + item.width, top - item.y]
+    left, top = frame[0], frame[3]
+    box = _clip((left + item.x, top - item.y - item.height, left + item.x + item.width, top - item.y), frame)
+    return None if box is None else list(box)
 
 
 def _union(boxes):
@@ -289,11 +377,15 @@ def _union(boxes):
 
 
 def _grounded_headings(structure, bookmarks, frame):
-    """{id(block): depth} for LiteParse headings that match exactly one positioned bookmark of this page inside
-    its destination band (I4: y - 33 to y + 8); a font-size guess alone is no heading."""
-    grounded = {}
+    """({id(block): depth}, unresolved) for LiteParse headings that match exactly one natively supported, positioned
+    bookmark of this page inside its destination band (I4: y - 33 to y + 8); a font-size guess alone is no heading.
+    ``unresolved`` is true when an unconfirmed bookmark's title appears on the page as plain text."""
+    grounded, unresolved = {}, False
     for b in bookmarks:
-        if b["y"] is None:
+        if b["y"] is None or not b["supported"]:
+            title = _words(b["title"])
+            unresolved = unresolved or any(_words(block.text) == title or any(_words(i.text) == title for g in groups
+                                                                             for i in g) for block, groups in structure)
             continue
         low, high = b["y"] - 33, b["y"] + 8
         hits = []
@@ -305,7 +397,7 @@ def _grounded_headings(structure, bookmarks, frame):
                 hits.append(block)
         if len(hits) == 1 and sum(_words(o["title"]) == _words(b["title"]) for o in bookmarks) == 1:
             grounded[id(hits[0])] = b["depth"]
-    return grounded
+    return grounded, unresolved
 
 
 def _native_range(text, value):
@@ -320,6 +412,8 @@ def _native_range(text, value):
 def _escape(line):
     """Literal source text that cannot open Markdown or HTML constructs."""
     line = _INLINE.sub(r"\\\1", line.strip())
+    if marker := _ORDERED.match(line):  # escape the marker punctuation; a backslash before a digit would show
+        return line[:marker.end()] + "\\" + line[marker.end():]
     return "\\" + line if _LINE_START.match(line) else line
 
 
