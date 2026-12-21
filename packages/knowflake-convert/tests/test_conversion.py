@@ -2,16 +2,18 @@
 
 import dataclasses
 import hashlib
+import html
 import importlib
 import importlib.util
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import pypdfium2
-from knowflake_convert import InspectionError
+from knowflake_convert import InspectionError, inspect_pdf
 from test_analysis import positioned_pdf as outlined_pdf
 from test_extraction import positioned_pdf as unicode_pdf
 from test_inspection import make_pdf
@@ -36,12 +38,14 @@ def digital_pdf():
                   line('right bottom', 110, 105), line('repeat', 20, 80)])])
 
 
-def with_attachment(data):
-    """Append an embedded-file name tree, without ever opening the attachment."""
+def with_attachment(data, *, associated=False):
+    """Append an embedded file, without ever opening the attachment."""
     previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
     out = bytearray(data)
     offsets = []
-    for number, body in [(1, b'<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(x) 20 0 R] >> >> >>'),
+    catalog = (b'<< /Type /Catalog /Pages 2 0 R /AF [20 0 R] >>' if associated else
+               b'<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(x) 20 0 R] >> >> >>')
+    for number, body in [(1, catalog),
                          (20, b'<< /Type /Filespec /F (x) /EF << /F 21 0 R >> >>'),
                          (21, b'<< /Type /EmbeddedFile /Length 1 >>\nstream\nx\nendstream')]:
         offsets.append(len(out))
@@ -179,16 +183,73 @@ class DigitalConversionTests(unittest.TestCase):
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_attachment_refused_before_external_parser(self):
         LiteParse = importlib.import_module('liteparse').LiteParse
-        self.source.write_bytes(with_attachment(digital_pdf()))
-        with pypdfium2.PdfDocument(self.source.read_bytes()) as document:
-            self.assertEqual(document.count_attachments(), 1)
-        with (mock.patch.object(LiteParse, 'parse', side_effect=AssertionError('parser called')),
-              mock.patch.object(LiteParse, 'parse_batches', side_effect=AssertionError('parser called')),
-              mock.patch('pdfplumber.open', side_effect=AssertionError('parser called')),
-              self.assertRaises(InspectionError) as caught):
-            self.convert()
-        self.assertEqual(caught.exception.code, 'unsupported_input')
-        self.assertFalse((self.stage / 'document.md').exists())
+        for associated in (False, True):
+            with self.subTest(associated=associated):
+                self.source.write_bytes(with_attachment(digital_pdf(), associated=associated))
+                with pypdfium2.PdfDocument(self.source.read_bytes()) as document:
+                    self.assertEqual(document.count_attachments(), 0 if associated else 1)
+                with (mock.patch.object(LiteParse, 'parse', side_effect=AssertionError('parser called')) as parse,
+                      mock.patch.object(LiteParse, 'parse_batches', side_effect=AssertionError('parser called')) as batches,
+                      mock.patch('pdfplumber.open', side_effect=AssertionError('parser called')) as plumber,
+                      mock.patch.object(pypdfium2.raw, 'FPDFAttachment_GetFile',
+                                        side_effect=AssertionError('attachment read')) as attachment_read,
+                      self.assertRaises(InspectionError) as caught):
+                    self.convert()
+                with self.subTest(check='error code'):
+                    self.assertEqual(caught.exception.code, 'unsupported_input')
+                with self.subTest(check='external parsers not called'):
+                    self.assertFalse(parse.called or batches.called or plumber.called,
+                                     'an external parser was called')
+                with self.subTest(check='attachment content not read'):
+                    self.assertFalse(attachment_read.called, 'attachment content was read')
+                self.assertFalse((self.stage / 'document.md').exists())
+
+    @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
+    def test_ambiguous_repeated_margin_does_not_assign_a_section(self):
+        pages = [' '.join([line('Next section', 20, 185, 16), line('unrelated body', 20, 158)]),
+                 ' '.join([line('Next section', 20, 185, 16), line('other body', 20, 130)])]
+        data = outlined_pdf([('Next section', None, 0, 180)], pages)
+        self.source.write_bytes(data)
+        bookmark = inspect_pdf(self.source)['outline'][0]
+        self.assertEqual((bookmark['support'], bookmark['reason']), ('unresolved', 'ambiguous'))
+        self.convert()
+        document, mapping, _ = self.outputs()
+        text = document.decode('utf-8')
+        with self.subTest(check='preserve text without false heading'):
+            self.assertIn('unrelated body', text)
+            self.assertEqual(text.count('Next section'), 2)
+            self.assertNotRegex(text, r'(?m)^#{1,6}\s+Next section\s*$')
+        with self.subTest(check='intake-visible uncertainty'):
+            self.assertIn(mapping['coverage']['pages'][0]['status'], ('partial', 'unknown', 'failed'))
+
+    @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
+    def test_literal_decimal_and_numbered_item(self):
+        self.source.write_bytes(make_pdf([' '.join([line('1.25 V', 20, 160), line('1. item', 20, 120)])]))
+        self.convert()
+        document, _, _ = self.outputs()
+        text = document.decode('utf-8')
+        with self.subTest(value='decimal'):
+            self.assertIn('1.25 V', text)
+            self.assertNotIn(r'\1.25 V', text)
+        with self.subTest(value='numbered item'):
+            self.assertNotRegex(text, r'(?m)^\\1[.)]\s+item\s*$')
+            self.assertNotRegex(text, r'(?m)^1[.)]\s+item\s*$')
+            visible = html.unescape(re.sub(r'\\([!"#$%&\'()*+,\-./:;<=>?@\[\\\]^_`{|}~])', r'\1', text))
+            self.assertIn('1. item', visible)
+
+    @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
+    def test_partially_clipped_glyph_provenance_stays_in_page(self):
+        self.source.write_bytes(make_pdf([line('A', 194, 150, 12)]))
+        self.convert()
+        document, _, report = self.outputs()
+        self.assertIn('A', document.decode('utf-8'))
+        native_blocks = [block for block in report['pages'][0]['blocks'] if block['method'] == 'native']
+        self.assertTrue(native_blocks)
+        for block in native_blocks:
+            with self.subTest(box=block['box']):
+                if block['box'] is not None:
+                    x0, y0, x1, y1 = block['box']
+                    self.assertTrue(0 <= x0 < x1 <= 200 and 0 <= y0 < y1 <= 200, block['box'])
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_missing_duplicate_and_capped_parser_pages_are_not_silent(self):
