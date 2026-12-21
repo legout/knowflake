@@ -33,6 +33,7 @@ from .inspection import (
     _read_snapshot,
     _words,
 )
+from .review import Reviewer
 
 _KNOWN_ANNOT, _LAST_ANNOT = pdfium_c.FPDF_ANNOT_TEXT, pdfium_c.FPDF_ANNOT_REDACT  # PDFium's named subtypes
 _BATCH = 16  # pages LiteParse materializes at once
@@ -42,13 +43,16 @@ _LINE_START = re.compile(r"[#>+=-]")
 _ORDERED = re.compile(r"\d+(?=[.)](?:\s|$))")  # digits of an ordered-list marker, not of a decimal value
 
 
-def stage_pdf(source, staging_directory):
-    """Write document.md, mapping.json and report.json for ``source`` into an existing private directory."""
+def stage_pdf(source, staging_directory, *, artifacts_path=None):
+    """Write document.md, mapping.json and report.json for ``source`` into an existing private directory.
+
+    ``artifacts_path`` is the local directory of staged Docling layout and table models; it is read only
+    when a page needs a second opinion (internal, not a public setting)."""
     data = _read_snapshot(source)
     staging = Path(staging_directory)
     created = []
     try:
-        return _stage(data, staging, created)
+        return _stage(data, staging, created, Reviewer(data, artifacts_path))
     except BaseException as error:
         for path in created:
             path.unlink(missing_ok=True)
@@ -57,7 +61,7 @@ def stage_pdf(source, staging_directory):
         raise InspectionError("conversion_failed") from None
 
 
-def _stage(data, staging, created):
+def _stage(data, staging, created, reviewer):
     document = _open_document(data)
     try:
         page_count = len(document)
@@ -80,14 +84,15 @@ def _stage(data, staging, created):
                     for offset, parsed in enumerate(results):
                         index = start - 1 + offset
                         pages.append(_convert_page(document, index, parsed, inventory[index],
-                                                   [b for b in bookmarks if b["page"] == index], writer))
+                                                   [b for b in bookmarks if b["page"] == index], writer,
+                                                   reviewer))
             except ParseError:
                 raise InspectionError("conversion_failed") from None
     finally:
         document.close()
     if not any(block["method"] == "native" for page in pages for block in page["blocks"]):
         raise InspectionError("no_usable_content")
-    return _finish(data, staging, created, pages, writer.items)
+    return _finish(data, staging, created, pages, writer.items, reviewer.engine)
 
 
 def _inventory(document, page_count):
@@ -192,10 +197,10 @@ class _Writer:
         return {"kind": kind, "method": method, "byte_range": [start, end], "box": box, "native_byte_ranges": native}
 
 
-def _convert_page(document, index, parsed, inventory, bookmarks, writer):
+def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewer):
     number = index + 1
     native = extract_page(document, index)
-    issues, reasons = set(), set()
+    issues, reasons, outcome = set(), set(), None
     blocks = [writer.block(f"<!-- pdf_page: {number} -->", number, "page_marker", "generated")]
     if native.status == "failed":
         issues.add("native_text_unavailable")
@@ -222,9 +227,16 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer):
 
     frame = _frame(native, parsed)
     structure, reason = _structure(parsed, text) if parsed is not None else (None, "page_unaccounted")
+    opinion = None
     if structure is None:
-        issues.add("structure_unresolved")
         reasons.add(reason)
+        opinion = reviewer.review(number, native)  # one targeted second opinion; no retry
+        outcome = "unresolved" if opinion is None else "resolved"
+    if opinion is not None:
+        for value, box, spans in opinion:
+            blocks.append(writer.block(_escape(" ".join(value.split())), number, "text", "native", box, spans))
+    elif structure is None:
+        issues.add("structure_unresolved")
         blocks.append(writer.block(_notice(number, "layout structure is unresolved; text follows native order"),
                                    number, "notice", "generated"))
         lines = [_escape(line) for line in re.split(r"\r\n|\r|\n", text) if line.strip()]
@@ -248,7 +260,7 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer):
     for issue in sorted(issues & {"visual_content_omitted", "form_fields_unconverted", "unknown_observation",
                                   "position_incomplete", "metadata_incomplete", "heading_unresolved"}):
         blocks.append(writer.block(_notice(number, _GAPS[issue]), number, "notice", "generated"))
-    return _page(number, "partial" if issues else "text", "native", issues, reasons, blocks)
+    return _page(number, "partial" if issues else "text", "native", issues, reasons, blocks, outcome)
 
 
 _GAPS = {
@@ -265,11 +277,12 @@ def _notice(number, what):
     return f"*Conversion notice (PDF page {number}): {what}.*"
 
 
-def _page(number, status, method, issues, reasons, blocks):
+def _page(number, status, method, issues, reasons, blocks, outcome=None):
     engines = ["pdfium"] if status in ("failed", "blank") or "no_native_text" in issues else ["pdfium", "liteparse"]
+    if outcome is not None:
+        engines.append("docling")
     return {"pdf_page": number, "status": status, "method": method, "engines": engines, "issues": sorted(issues),
-            "second_pass_reasons": sorted(reasons), "second_pass": "unresolved" if reasons else "not_needed",
-            "blocks": blocks}
+            "second_pass_reasons": sorted(reasons), "second_pass": outcome or "not_needed", "blocks": blocks}
 
 
 def _structure(parsed, text):
@@ -293,7 +306,11 @@ def _structure(parsed, text):
             return None, "reading_order_conflict"  # e.g. separate column blocks: left to review
         previous = top
         groups = _columns(members)
-        if _words(block.text) != _words(" ".join(item.text for group in groups for item in group)):
+        measured = _words(" ".join(item.text for group in groups for item in group))
+        # LiteParse drops a list item's marker from the block text; the emitted text comes from the items.
+        if block.kind == "list_item" and _words(block.text) != measured:
+            measured = measured.partition(" ")[2]
+        if _words(block.text) != measured:
             return None, "reading_order_conflict"  # LiteParse and the measured columns disagree
         result.append((block, groups))
     return result, None
@@ -376,7 +393,7 @@ def _escape(line):
     return "\\" + line if _LINE_START.match(line) else line
 
 
-def _finish(data, staging, created, pages, items):
+def _finish(data, staging, created, pages, items, docling):
     digest = hashlib.sha256(data).hexdigest()
     tool = version("knowflake-convert")
     mapping = {
@@ -398,7 +415,7 @@ def _finish(data, staging, created, pages, items):
         "page_count": len(pages),
         "engines": [{"name": "pdfium", "version": str(pypdfium2.PDFIUM_INFO.version),
                      "binding": "pypdfium2", "binding_version": version("pypdfium2")},
-                    {"name": "liteparse", "version": version("liteparse")}],
+                    {"name": "liteparse", "version": version("liteparse")}] + ([docling] if docling else []),
         "pages": pages,
         "assets": [],
     }
