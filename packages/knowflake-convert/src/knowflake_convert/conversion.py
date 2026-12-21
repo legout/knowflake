@@ -274,9 +274,10 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
             reasons.add(reason)
         structure = None  # reviewed pages claim no table, whatever the outcome
         opinion = reviewer.review(number, native)  # one targeted second opinion for all triggers; no retry
-        outcome = "unresolved" if opinion is None else "resolved"
-        if opinion is None and DISPUTE in reasons:
+        if DISPUTE in reasons:
+            opinion = None  # a validated opinion is text only: it never evidences a cell/header association
             issues.add("table_unresolved")
+        outcome = "unresolved" if opinion is None else "resolved"
     if opinion is not None:
         for value, box, spans in opinion:
             blocks.append(writer.block(_escape(" ".join(value.split())), number, "text", "native", box, spans))
@@ -424,6 +425,7 @@ def _grounded_headings(structure, bookmarks, frame):
     bookmark of this page inside its destination band (I4: y - 33 to y + 8); a font-size guess alone is no heading.
     ``unresolved`` is true when an unconfirmed bookmark's title appears on the page as plain text."""
     grounded, unresolved = {}, False
+    structure = [(block, groups) for block, groups in structure if groups is not None]  # tables hold no headings
     for b in bookmarks:
         if b["y"] is None or not b["supported"]:
             title = _words(b["title"])

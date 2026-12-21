@@ -8,12 +8,14 @@ texts agree with those runs. Anything less is a dispute for the second opinion, 
 
 import io
 import itertools
+import re
 
 from .inspection import InspectionError, _words
 
 DISPUTE = "table_structure_unresolved"
 _SLACK = 1.0  # points a native glyph box may extend past a cell edge
 _ALIGN = 0.5  # points two grid edges may differ and still be one line
+_NUMBER = re.compile(r"[+\-\u2212\u00b1]?\d+(?:[.,\s]\d+)*%?")  # a signed number in any script's digits
 
 
 class RuledTables:
@@ -98,8 +100,8 @@ def _tabular(candidate, spans):
 
 
 def _borderless(blocks, i, items, frame, native):
-    """A LiteParse table block, with the line directly above as its header when that line puts exactly one
-    item over each column; LiteParse's own single header row also counts. Otherwise the header is ambiguous."""
+    """A LiteParse table block with its header: LiteParse's own positioned ``header`` cells, else the line
+    directly above when it puts exactly one item over each column. Otherwise the header is ambiguous."""
     block = blocks[i]
     rows = block.rows or []
     if (not rows or len({len(r) for r in rows}) != 1 or len(rows[0]) < 2
@@ -109,11 +111,21 @@ def _borderless(blocks, i, items, frame, native):
     grid = [[c for c in r if c is not None] for r in found]
     if any(len(r) != len(rows[0]) for r in grid):
         return None  # an empty cell: no inferred key or fill-down
-    if block.header_rows != 1:
+    cells = [c for r in rows for c in r]
+    if block.header:  # LiteParse's simple-table header, kept apart from the body rows
+        if len(block.header) != len(rows[0]) or any(c.colspan not in (None, 1) or c.rowspan not in (None, 1)
+                                                    for c in block.header):
+            return None
+        found = [_union([_item_box(items[k], frame) for k in c.text_item_indices]) for c in block.header]
+        header = [c for c in found if c is not None]
+        if len(header) != len(found):
+            return None  # a header cell without positioned text
+        cells += block.header
+    else:
         header = _header_line(blocks[i - 1] if i else None, items, frame, grid)
         if header is None:
             return None
-        grid.insert(0, header)
+    grid.insert(0, header)
     columns = [[min(r[j][0] for r in grid), max(r[j][2] for r in grid)] for j in range(len(grid[0]))]
     bands = [[min(c[1] for c in r), max(c[3] for c in r)] for r in grid]
     if (any(a[1] >= b[0] for a, b in itertools.pairwise(columns))
@@ -121,7 +133,7 @@ def _borderless(blocks, i, items, frame, native):
         return None  # columns or rows overlap: no unambiguous association
     rects = [[[col[0], band[0], col[1], band[1]] for col in columns] for band in bands]
     box = [columns[0][0], bands[-1][0], columns[-1][1], bands[0][1]]
-    return _verify(rects, box, native, [(_cell_box(c, frame), c.text) for r in rows for c in r])
+    return _verify(rects, box, native, [(_cell_box(c, frame), c.text) for c in cells], bool(block.header))
 
 
 def _header_line(previous, items, frame, grid):
@@ -140,9 +152,10 @@ def _header_line(previous, items, frame, grid):
     return boxes
 
 
-def _verify(rects, box, native, corroboration):
+def _verify(rects, box, native, corroboration, headed=False):
     """Rows of literal cell text, or None unless the grid is rectangular, every native span touching the table
-    lies in exactly one cell, each cell is one non-empty contiguous native run, and parsers agree."""
+    lies in exactly one cell, each cell is one non-empty contiguous native run, parsers agree, and the first
+    row is evidenced as a header (``headed``: LiteParse detected it; otherwise by its column contents)."""
     if (box is None or len(rects) < 2 or len(rects[0]) < 2
             or any(len(row) != len(rects[0]) or None in row for row in rects)):
         return None
@@ -177,7 +190,16 @@ def _verify(rects, box, native, corroboration):
         hits = [(r, j) for r, row in enumerate(rects) for j, c in enumerate(row) if _inside(_centre(cell_box), c)]
         if len(hits) != 1 or _words(value or "") != rows[hits[0][0]][hits[0][1]]:
             return None  # a proposing parser reads that cell differently
+    if not headed and not _header_evidence(rows):
+        return None  # a filled first row alone is not a header: its scope is ambiguous
     return {"rows": rows, "box": list(box), "spans": ranges}
+
+
+def _header_evidence(rows):
+    """True when some column holds numbers in every body row under a first-row cell that is not a number:
+    a label over values, not one more record."""
+    return any(not _NUMBER.fullmatch(rows[0][j]) and all(_NUMBER.fullmatch(r[j]) for r in rows[1:])
+               for j in range(len(rows[0])))
 
 
 def _item_box(item, frame):
