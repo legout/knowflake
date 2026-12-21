@@ -15,6 +15,10 @@ REMEDIES = {
     "invalid_pdf": "the file is not a readable PDF with at least one page",
     "source_changed": "the file changed while it was read; re-run on the intended original",
     "inspection_failed": "the inspection could not complete; re-run on the intended original",
+    "unsupported_input": "the PDF has attachments or their absence cannot be established; supply a copy without them",
+    "cpu_unavailable": "conversion needs the CPU extra; install knowflake-convert[cpu]",
+    "conversion_failed": "the conversion could not complete; re-run on the intended original",
+    "no_usable_content": "no page holds usable text; nothing could be converted",
 }
 
 _OBSERVATIONS = ("native_chars", "images", "paths", "widgets", "rotation", "page_label")
