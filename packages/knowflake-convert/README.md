@@ -296,9 +296,34 @@ hf download docling-project/docling-models \
   --local-dir "$MODELS/docling-project--docling-models"
 ```
 
-`hf` is installed by the extra (huggingface-hub). Pass the directory as
-Docling's `artifacts_path`. With `artifacts_path` set, Docling only reads it
-and fails if a model is missing; it does not download. Model licences:
+`hf` is installed by the extra (huggingface-hub). Use the staged models with
+this tested configuration (Docling 2.159.1):
+
+```python
+from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
+from docling.datamodel.base_models import InputFormat
+from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.document_converter import DocumentConverter, PdfFormatOption
+
+options = PdfPipelineOptions(
+    artifacts_path="/path/to/docling-models",  # $MODELS above
+    do_ocr=False,
+    do_table_structure=True,  # TableFormer, default accurate mode
+    accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CPU),
+    enable_remote_services=False,
+)
+converter = DocumentConverter(
+    format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
+)
+```
+
+`do_ocr=False` is required: Docling enables OCR by default, and its default
+OCR engine looks for OCR models under `artifacts_path`, which the staging
+above does not provide, so pipeline setup fails. RapidOCR is used separately,
+with the models in its wheel, not through Docling. In the tested
+configuration Docling only read the staged models; with an empty
+`artifacts_path` it stopped with a "Download the model" error instead of
+downloading. Other Docling options are not covered by this test. Model licences:
 docling-layout-heron Apache-2.0, docling-models (TableFormer)
 CDLA-Permissive-2.0, as stated on their model cards. Keep the model files
 out of Git and do not redistribute them without their licence terms.
