@@ -38,6 +38,29 @@ def digital_pdf():
                   line('right bottom', 110, 105), line('repeat', 20, 80)])])
 
 
+SENTINEL = b'INERT_ATTACHMENT_PAYLOAD_748291'
+
+
+def with_annotation(data, subtype):
+    """Add an annotation to the last page of the two-page synthetic PDF."""
+    previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+    match = re.search(rb'8 0 obj\n(.*?)\nendobj', data, re.DOTALL)
+    assert match is not None
+    page = match.group(1)[:-2] + b' /Annots [20 0 R] >>'
+    annotation = (b'<< /Type /Annot /Subtype /' + subtype +
+                  b' /Rect [20 20 40 40] /FS 21 0 R >>')
+    out = bytearray(data)
+    offsets = []
+    for number, body in [(8, page), (20, annotation),
+                         (21, b'<< /Type /Filespec /F (inert) >>')]:
+        offsets.append(len(out))
+        out.extend(f'{number} 0 obj\n'.encode() + body + b'\nendobj\n')
+    xref = len(out)
+    out.extend(b'xref\n8 1\n%010d 00000 n \n20 2\n%010d 00000 n \n%010d 00000 n \n' % tuple(offsets))
+    out.extend(f'trailer\n<< /Size 22 /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+    return bytes(out)
+
+
 def with_attachment(data, *, associated=False):
     """Append an embedded file, without ever opening the attachment."""
     previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
@@ -47,12 +70,34 @@ def with_attachment(data, *, associated=False):
                b'<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(x) 20 0 R] >> >> >>')
     for number, body in [(1, catalog),
                          (20, b'<< /Type /Filespec /F (x) /EF << /F 21 0 R >> >>'),
-                         (21, b'<< /Type /EmbeddedFile /Length 1 >>\nstream\nx\nendstream')]:
+                         (21, b'<< /Type /EmbeddedFile /Length %d >>\nstream\n' % len(SENTINEL) + SENTINEL + b'\nendstream')]:
         offsets.append(len(out))
         out.extend(f'{number} 0 obj\n'.encode() + body + b'\nendobj\n')
     xref = len(out)
     out.extend(b'xref\n1 1\n%010d 00000 n \n20 2\n%010d 00000 n \n%010d 00000 n \n' % tuple(offsets))
     out.extend(f'trailer\n<< /Size 22 /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+    return bytes(out)
+
+
+def multi_batch_bookmark_pdf():
+    pages = [' '.join([line('Next section', 20, 185, 16),
+                       line('1 Introduction' if i == 1 else f'body page {i + 1}', 20, 158 if i == 0 else 145, 14)])
+             for i in range(17)]
+    data = make_pdf(pages)
+    previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+    out = bytearray(data)
+    offsets = []
+    for number, body in [
+        (1, b'<< /Type /Catalog /Pages 2 0 R /Outlines 100 0 R >>'),
+        (100, b'<< /Type /Outlines /First 101 0 R /Last 102 0 R /Count 2 >>'),
+        (101, b'<< /Title (Next section) /Parent 100 0 R /Next 102 0 R /Dest [6 0 R /XYZ 0 180 null] >>'),
+        (102, b'<< /Title (1 Introduction) /Parent 100 0 R /Prev 101 0 R /Dest [8 0 R /XYZ 0 150 null] >>'),
+    ]:
+        offsets.append(len(out))
+        out.extend(f'{number} 0 obj\n'.encode() + body + b'\nendobj\n')
+    xref = len(out)
+    out.extend(b'xref\n1 1\n%010d 00000 n \n100 3\n%010d 00000 n \n%010d 00000 n \n%010d 00000 n \n' % tuple(offsets))
+    out.extend(f'trailer\n<< /Size 103 /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n'.encode())
     return bytes(out)
 
 
@@ -183,11 +228,20 @@ class DigitalConversionTests(unittest.TestCase):
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_attachment_refused_before_external_parser(self):
         LiteParse = importlib.import_module('liteparse').LiteParse
-        for associated in (False, True):
-            with self.subTest(associated=associated):
-                self.source.write_bytes(with_attachment(digital_pdf(), associated=associated))
-                with pypdfium2.PdfDocument(self.source.read_bytes()) as document:
-                    self.assertEqual(document.count_attachments(), 0 if associated else 1)
+        for kind in ('name_tree', 'later_annotation'):
+            with self.subTest(kind=kind):
+                data = (with_attachment(digital_pdf()) if kind == 'name_tree' else
+                        with_annotation(make_pdf([line('first', 20, 150), line('second', 20, 150)]), b'FileAttachment'))
+                self.source.write_bytes(data)
+                with pypdfium2.PdfDocument(data) as document:
+                    self.assertEqual(document.count_attachments(), 1 if kind == 'name_tree' else 0)
+                    if kind == 'later_annotation':
+                        page = document.get_page(1)
+                        self.assertEqual(pypdfium2.raw.FPDFPage_GetAnnotCount(page), 1)
+                        annot = pypdfium2.raw.FPDFPage_GetAnnot(page, 0)
+                        self.assertEqual(pypdfium2.raw.FPDFAnnot_GetSubtype(annot), pypdfium2.raw.FPDF_ANNOT_FILEATTACHMENT)
+                        pypdfium2.raw.FPDFPage_CloseAnnot(annot)
+                        page.close()
                 with (mock.patch.object(LiteParse, 'parse', side_effect=AssertionError('parser called')) as parse,
                       mock.patch.object(LiteParse, 'parse_batches', side_effect=AssertionError('parser called')) as batches,
                       mock.patch('pdfplumber.open', side_effect=AssertionError('parser called')) as plumber,
@@ -200,9 +254,75 @@ class DigitalConversionTests(unittest.TestCase):
                 with self.subTest(check='external parsers not called'):
                     self.assertFalse(parse.called or batches.called or plumber.called,
                                      'an external parser was called')
-                with self.subTest(check='attachment content not read'):
-                    self.assertFalse(attachment_read.called, 'attachment content was read')
-                self.assertFalse((self.stage / 'document.md').exists())
+                with self.subTest(check='converter made no attachment content API request'):
+                    self.assertFalse(attachment_read.called, 'attachment content API was called')
+                self.assertEqual(list(self.stage.iterdir()), [])
+
+    @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
+    def test_preflight_observable_failures_are_refused(self):
+        LiteParse = importlib.import_module('liteparse').LiteParse
+        self.source.write_bytes(with_annotation(make_pdf([line('first', 20, 150), line('second', 20, 150)]), b'Text'))
+        for target, name, result in [(pypdfium2.raw, 'FPDFDoc_GetAttachmentCount', -1),
+                                     (pypdfium2.raw, 'FPDFPage_GetAnnotCount', -1),
+                                     (pypdfium2.raw, 'FPDFPage_GetAnnot', None),
+                                     (pypdfium2.raw, 'FPDFAnnot_GetSubtype', 0),
+                                     (pypdfium2.PdfDocument, 'get_page', RuntimeError('page unavailable'))]:
+            with self.subTest(failure=name):
+                failure = (mock.patch.object(target, name, side_effect=result) if isinstance(result, Exception)
+                           else mock.patch.object(target, name, return_value=result))
+                with (failure,
+                      mock.patch.object(LiteParse, 'parse', side_effect=AssertionError('parser called')) as parse,
+                      mock.patch.object(LiteParse, 'parse_batches', side_effect=AssertionError('parser called')) as parser,
+                      mock.patch('pdfplumber.open', side_effect=AssertionError('parser called')) as plumber,
+                      mock.patch.object(pypdfium2.raw, 'FPDFAttachment_GetFile', side_effect=AssertionError('payload requested')) as payload,
+                      self.assertRaises(InspectionError) as caught):
+                    self.convert()
+                with self.subTest(check='error code'):
+                    self.assertEqual(caught.exception.code, 'unsupported_input')
+                with self.subTest(check='no downstream parser or attachment payload request'):
+                    self.assertFalse(parse.called or parser.called or plumber.called or payload.called)
+                with self.subTest(check='no staged files'):
+                    self.assertEqual(list(self.stage.iterdir()), [])
+
+    @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
+    def test_literal_objstm_and_harmless_annotation_convert(self):
+        for annotated in (False, True):
+            with self.subTest(annotated=annotated):
+                for path in self.stage.iterdir():
+                    path.unlink()
+                first = 'ordinary page' if annotated else 'PDF /ObjStm marker'
+                data = make_pdf([line(first, 20, 150), line('second', 20, 150)])
+                self.source.write_bytes(with_annotation(data, b'Text') if annotated else data)
+                with mock.patch('socket.create_connection', side_effect=AssertionError('network forbidden')):
+                    self.convert()
+                document, _, _ = self.outputs()
+                self.assertIn(first, document.decode('utf-8'))
+
+    @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
+    def test_unreported_associated_file_reaches_parser_without_exporting_payload(self):
+        data = with_attachment(make_pdf([line('ordinary page', 20, 150)]), associated=True)
+        self.source.write_bytes(data)
+        with pypdfium2.PdfDocument(data) as document:
+            self.assertEqual(document.count_attachments(), 0)
+            for page in document:
+                self.assertEqual(pypdfium2.raw.FPDFPage_GetAnnotCount(page), 0)
+                page.close()
+        LiteParse = importlib.import_module('liteparse').LiteParse
+        original = LiteParse.parse_batches
+        calls = []
+        def observed(parser, *args, **kwargs):
+            calls.append(True)
+            yield from original(parser, *args, **kwargs)
+        with (mock.patch.object(LiteParse, 'parse_batches', observed),
+              mock.patch.object(pypdfium2.raw, 'FPDFAttachment_GetFile', side_effect=AssertionError('payload requested')) as payload,
+              mock.patch('socket.create_connection', side_effect=AssertionError('network forbidden'))):
+            self.convert()
+        self.assertTrue(calls, 'page parser was not reached')
+        self.assertFalse(payload.called)
+        for path in self.stage.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(SENTINEL, path.read_bytes())
+        self.assertIn(b'ordinary page', (self.stage / 'document.md').read_bytes())
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_ambiguous_repeated_margin_does_not_assign_a_section(self):
@@ -221,6 +341,31 @@ class DigitalConversionTests(unittest.TestCase):
             self.assertNotRegex(text, r'(?m)^#{1,6}\s+Next section\s*$')
         with self.subTest(check='intake-visible uncertainty'):
             self.assertIn(mapping['coverage']['pages'][0]['status'], ('partial', 'unknown', 'failed'))
+
+    @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
+    def test_unresolved_bookmark_and_supported_heading_across_batches(self):
+        self.source.write_bytes(multi_batch_bookmark_pdf())
+        outline = inspect_pdf(self.source)['outline']
+        self.assertEqual((outline[0]['support'], outline[0]['reason']), ('unresolved', 'ambiguous'))
+        self.assertEqual(outline[1]['support'], 'corroborated')
+        LiteParse = importlib.import_module('liteparse').LiteParse
+        original = LiteParse.parse_batches
+        batches = []
+        def observed(parser, *args, **kwargs):
+            for batch in original(parser, *args, **kwargs):
+                batches.append((batch.start_page, batch.end_page))
+                yield batch
+        with (mock.patch.object(LiteParse, 'parse_batches', observed),
+              mock.patch('socket.create_connection', side_effect=AssertionError('network forbidden'))):
+            self.convert()
+        self.assertGreater(len(batches), 1)
+        document, mapping, _ = self.outputs()
+        text = document.decode('utf-8')
+        self.assertEqual(text.count('Next section'), 17)
+        self.assertNotRegex(text, r'(?m)^#{1,6}\s+Next section\s*$')
+        self.assertRegex(text, r'(?m)^#{1,6}\s+1 Introduction\s*$')
+        self.assertIn(mapping['coverage']['pages'][0]['status'], ('partial', 'unknown', 'failed'))
+        self.assert_occurrence(document, mapping, 'body page 17', 17)
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_literal_decimal_and_numbered_item(self):
