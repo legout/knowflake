@@ -6,7 +6,7 @@ every physical page and states what could be observed on it. It does not
 write Markdown, render pages, run OCR or certify that a page is blank or
 fully transcribed. This package does not depend on Knowflake Core.
 
-Requires Python 3.12+. The only runtime dependency is
+Requires Python 3.12+. The only runtime dependency of the base install is
 [`pypdfium2`](https://github.com/pypdfium2-team/pypdfium2) (BSD-3-Clause and
 Apache-2.0; its wheels bundle PDFium and ship their dependency licence notices).
 
@@ -251,3 +251,98 @@ the source's access restrictions. A page with `no_native_text` has empty or
 whitespace-only bounded text; that does not prove the page has no text layer
 or no visible content (it may show scanned images, for example), and a
 completed stream does not certify that all visible content was captured.
+
+## CPU extra (`[cpu]`)
+
+The optional `cpu` extra installs the engines for local CPU conversion:
+LiteParse, pdfplumber, RapidOCR, ONNX Runtime (CPU) and Docling, plus, on
+Linux only, the CPU builds `torch==2.16.0+cpu` and `torchvision==0.29.2+cpu`
+so that no NVIDIA/CUDA wheels are pulled in. The base install above does not
+change. The extra only provides the engines: no `convert` command exists yet.
+
+Tested on CPython 3.12, Linux aarch64: liteparse 2.26.0, pdfplumber
+0.11.11, rapidocr 3.10.1, onnxruntime 1.32.0 (`CPUExecutionProvider`),
+docling 2.159.1, docling-ibm-models 4.0.6, torch 2.16.0+cpu and
+torchvision 0.29.2+cpu. Linux x86_64 resolves to the same CPU builds;
+other platforms are not tested.
+
+The `+cpu` builds come from the PyTorch CPU index. A published wheel cannot
+carry that index, so add it when installing on Linux:
+
+```sh
+uv pip install "knowflake-convert[cpu]" --torch-backend cpu
+# or
+pip install "knowflake-convert[cpu]" --extra-index-url https://download.pytorch.org/whl/cpu
+```
+
+In this workspace, `uv sync --package knowflake-convert --extra cpu` uses
+the lock, which takes torch and torchvision from the CPU index on Linux and
+from PyPI elsewhere.
+
+**Telemetry.** The official ONNX Runtime wheels turn Microsoft telemetry on
+by default. Once `onnxruntime` is imported (RapidOCR imports it), the
+process tries to resolve the telemetry host, even when offline. Set
+`ORT_DISABLE_TELEMETRY=1` in the environment before Python starts:
+
+```sh
+export ORT_DISABLE_TELEMETRY=1
+```
+
+Setting it in `os.environ` also works, as long as that happens before
+anything imports `onnxruntime`. In the tested setup this removed every DNS
+lookup and network connection attempt without changing any results.
+`onnxruntime.disable_telemetry_events()` alone was not enough: lookups
+continued after it was called.
+
+**Models.** RapidOCR ships its PP-OCRv6 small detection/recognition and
+angle-classifier ONNX models inside its wheel (Apache-2.0, see
+`MODEL_LICENSES.md` in its dist-info). Docling's layout and table models are
+not installed with the package and are never bundled here: stage them
+explicitly, at pinned revisions, before working offline:
+
+```sh
+MODELS=/path/to/docling-models
+hf download docling-project/docling-layout-heron \
+  --revision 8f39ad3c0b4c58e9c2d2c84a38465abf757272d8 \
+  --local-dir "$MODELS/docling-project--docling-layout-heron"
+hf download docling-project/docling-models \
+  --revision fc0f2d45e2218ea24bce5045f58a389aed16dc23 \
+  --include 'model_artifacts/tableformer/accurate/*' \
+  --local-dir "$MODELS/docling-project--docling-models"
+```
+
+`hf` is installed by the extra (huggingface-hub). Use the staged models with
+this tested configuration (Docling 2.159.1):
+
+```python
+from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
+from docling.datamodel.base_models import InputFormat
+from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.document_converter import DocumentConverter, PdfFormatOption
+
+options = PdfPipelineOptions(
+    artifacts_path="/path/to/docling-models",  # $MODELS above
+    do_ocr=False,
+    do_table_structure=True,  # TableFormer, default accurate mode
+    accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CPU),
+    enable_remote_services=False,
+)
+converter = DocumentConverter(
+    format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
+)
+```
+
+`do_ocr=False` is required: Docling enables OCR by default, and its default
+OCR engine looks for OCR models under `artifacts_path`, which the staging
+above does not provide, so pipeline setup fails. RapidOCR is used separately,
+with the models in its wheel, not through Docling. In the tested
+configuration Docling only read the staged models; with an empty
+`artifacts_path` it stopped with a "Download the model" error instead of
+downloading. Other Docling options are not covered by this test. Model licences:
+docling-layout-heron Apache-2.0, docling-models (TableFormer)
+CDLA-Permissive-2.0, as stated on their model cards. Keep the model files
+out of Git and do not redistribute them without their licence terms.
+
+The installed software carries its own licence files in each package's
+dist-info. Note that `opencv-python-headless`, a transitive dependency,
+bundles FFmpeg under the LGPL, and `liteparse` bundles its own PDFium.
