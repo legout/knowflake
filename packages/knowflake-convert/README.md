@@ -260,6 +260,20 @@ Linux only, the CPU builds `torch==2.16.0+cpu` and `torchvision==0.29.2+cpu`
 so that no NVIDIA/CUDA wheels are pulled in. The base install above does not
 change. The extra only provides the engines: no `convert` command exists yet.
 
+**Attachments (staged conversion).** Before any other parser sees the
+snapshot, the staged digital conversion asks PDFium for the document's
+attachment count and every page's annotation subtypes. It refuses with
+`unsupported_input`, writing nothing, when PDFium reports an attachment or a
+`FileAttachment` annotation, or when either check cannot complete (including
+an unknown subtype). Passing means only that these checks reported no
+attachment, not that the file is attachment-free: a file referenced only
+through `/AF`, for example, passes. The converter never requests, follows,
+exports or reads text from attachments, but the parsers receive the whole
+original file and may read unreported embedded bytes internally. This is not
+a sanitizer or isolation boundary; do not use it where policy requires proof
+of attachment absence or forbids such internal reads. A report describes page
+coverage only and does not certify the input.
+
 Tested on CPython 3.12, Linux aarch64: liteparse 2.26.0, pdfplumber
 0.11.11, rapidocr 3.10.1, onnxruntime 1.32.0 (`CPUExecutionProvider`),
 docling 2.159.1, docling-ibm-models 4.0.6, torch 2.16.0+cpu and

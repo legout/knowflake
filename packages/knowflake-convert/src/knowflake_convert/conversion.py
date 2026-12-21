@@ -5,12 +5,10 @@ blocks. Its blocks are used only after their page identity, text and order are c
 anything that does not check out keeps native order and becomes a visible, intake-visible gap.
 """
 
-import bisect
 import contextlib
 import hashlib
 import json
 import re
-import zlib
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -18,7 +16,14 @@ from pathlib import Path
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .analysis import _candidates, _clip, _eligible, _group, _native_chars, _page_box
+from .analysis import (
+    _candidates,
+    _clip,
+    _eligible,
+    _HeadingEvidence,
+    _native_chars,
+    _page_box,
+)
 from .extraction import extract_page
 from .inspection import (
     _FORM_DEPTH,
@@ -29,21 +34,12 @@ from .inspection import (
     _words,
 )
 
+_KNOWN_ANNOT, _LAST_ANNOT = pdfium_c.FPDF_ANNOT_TEXT, pdfium_c.FPDF_ANNOT_REDACT  # PDFium's named subtypes
 _BATCH = 16  # pages LiteParse materializes at once
 _ORDER_SLACK = 0.5  # points a following block's top may sit above the previous one
 _INLINE = re.compile(r"([\\`*_\[\]<>&|~])")
 _LINE_START = re.compile(r"[#>+=-]")
 _ORDERED = re.compile(r"\d+(?=[.)](?:\s|$))")  # digits of an ordered-list marker, not of a decimal value
-# Associated/embedded file keys (/AF, /EF) with a file-specification value, in any name encoding.
-_WS = rb"(?:[\x00\t\n\x0c\r ]|%[^\r\n]*)*"
-_REF = rb"\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+R"
-_NAME = rb"/((?:[^\x00\t\n\x0c\r ()<>\[\]{}/%#]|#[0-9A-Fa-f]{2})+)"
-_FILE_KEY = re.compile(_NAME + rb"(?=" + _WS + rb"(?:\[" + _WS + rb"(?:<<|" + _REF + rb")|<<|" + _REF + rb"))")
-_ANY_NAME = re.compile(_NAME)
-_OBJECT = re.compile(rb"\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+obj")
-_STREAM = re.compile(rb"stream(?:\r\n|\n|\r)")
-_OBJSTM_NAMES = {b"Type", b"ObjStm", b"N", b"First", b"Length", b"Filter", b"FlateDecode", b"Extends"}
-_INFLATE_CAP = 64 << 20  # bytes per object stream; shortcut: larger object streams refuse, raise if real files need it
 
 
 def stage_pdf(source, staging_directory):
@@ -65,7 +61,6 @@ def _stage(data, staging, created):
     document = _open_document(data)
     try:
         page_count = len(document)
-        _refuse_file_references(data)
         inventory = _inventory(document, page_count)  # refuses attachments before any external parser
         try:
             from liteparse.parser import LiteParse
@@ -95,44 +90,6 @@ def _stage(data, staging, created):
     return _finish(data, staging, created, pages, writer.items)
 
 
-def _decoded(name):
-    return re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), name)
-
-
-def _refuse_file_references(data):
-    """Refuse (unsupported_input) when the snapshot declares an associated or embedded file anywhere PDFium's
-    attachment API does not report it, e.g. /AF, or when an object stream that could hide one cannot be read.
-
-    Scans dictionary keys in the raw bytes and in Flate object streams; attachment streams are never decoded."""
-    if _has_file_key(data):
-        raise InspectionError("unsupported_input")
-    headers = [m.end() for m in _OBJECT.finditer(data)]
-    for name in _ANY_NAME.finditer(data):
-        if _decoded(name.group(1)) != b"ObjStm":
-            continue
-        position = bisect.bisect_right(headers, name.start())
-        start = headers[position - 1] if position else None
-        stream = _STREAM.search(data, name.end())
-        if start is None or stream is None or data[stream.start() - 3:stream.start()] == b"end":
-            raise InspectionError("unsupported_input")
-        names = {_decoded(n.group(1)) for n in _ANY_NAME.finditer(data, start, stream.start())}
-        if not names <= _OBJSTM_NAMES:  # other filters, decode parameters, encryption: unreadable here
-            raise InspectionError("unsupported_input")
-        if b"FlateDecode" not in names:
-            continue  # unfiltered: its bytes were scanned with the file
-        inflater = zlib.decompressobj()
-        try:
-            content = inflater.decompress(data[stream.end():], _INFLATE_CAP)
-        except zlib.error:
-            raise InspectionError("unsupported_input") from None
-        if not inflater.eof or _has_file_key(content):
-            raise InspectionError("unsupported_input")
-
-
-def _has_file_key(data):
-    return any(_decoded(m.group(1)) in (b"AF", b"EF") for m in _FILE_KEY.finditer(data))
-
-
 def _inventory(document, page_count):
     """Per page (images, widgets, objects) or None where unknown; any attachment, or doubt about one, refuses."""
     if pdfium_c.FPDFDoc_GetAttachmentCount(document) != 0:
@@ -156,8 +113,8 @@ def _inventory(document, page_count):
                     subtype = pdfium_c.FPDFAnnot_GetSubtype(annot)
                 finally:
                     pdfium_c.FPDFPage_CloseAnnot(annot)
-                if subtype == pdfium_c.FPDF_ANNOT_FILEATTACHMENT:
-                    raise InspectionError("unsupported_input")
+                if subtype == pdfium_c.FPDF_ANNOT_FILEATTACHMENT or not _KNOWN_ANNOT <= subtype <= _LAST_ANNOT:
+                    raise InspectionError("unsupported_input")  # a file annotation, or a subtype PDFium cannot name
                 widgets += subtype == pdfium_c.FPDF_ANNOT_WIDGET
             try:
                 objects = list(page.get_objects(max_depth=_FORM_DEPTH))
@@ -172,12 +129,15 @@ def _inventory(document, page_count):
 
 def _bookmarks(data, document, page_count):
     """Outline entries with ``supported``: strictly corroborated (I4), or a unique exact L4 candidate in the
-    page body without repeated-margin, parent or unchecked conflicts."""
+    page body without repeated-margin, parent or unchecked conflicts.
+
+    Decoded characters live one page at a time; only compact evidence (page boxes, margin-line counts and
+    target-band matches) persists across pages."""
     evidence = {}
     outline = _inspect_bytes(data, evidence)["outline"]  # the same snapshot bytes
     bookmarks = evidence["bookmarks"]
     eligible = _eligible(outline, bookmarks)
-    lines = {}
+    headings = _HeadingEvidence(outline, bookmarks, eligible)
     for index in range(page_count) if eligible else ():
         with contextlib.suppress(Exception):  # a missing page leaves its candidates unchecked, never accepted
             page = document.get_page(index)
@@ -185,13 +145,12 @@ def _bookmarks(data, document, page_count):
                 box = _page_box(page)
                 textpage = page.get_textpage()
                 try:
-                    chars = _native_chars(textpage, box)
+                    headings.add(index, box, _native_chars(textpage, box))
                 finally:
                     textpage.close()
-                lines[index] = (box, _group(chars), chars)
             finally:
                 page.close()
-    candidates = {c["outline_index"] - 1: c for c in _candidates(outline, bookmarks, eligible, lines, page_count, set())}
+    candidates = {c["outline_index"] - 1: c for c in _candidates(outline, bookmarks, eligible, headings, page_count, set())}
     for i, (entry, b) in enumerate(zip(outline, bookmarks, strict=True)):
         c = candidates.get(i)
         b["supported"] = entry["support"] == "corroborated" or (

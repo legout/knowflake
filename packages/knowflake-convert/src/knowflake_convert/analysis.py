@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import math
 import re
+from collections import Counter
 
 import pypdfium2
 import pypdfium2.raw as pdfium_c
@@ -33,14 +34,15 @@ def analyze_pdf(path):
         evidence = {}
         inspection = _inspect_bytes(data, evidence)
         eligible = _eligible(inspection["outline"], evidence["bookmarks"])
-        lines = {} if eligible else None  # native lines per page index, only when a heading comparison needs them
+        # compact heading evidence, only when a heading comparison needs it
+        headings = _HeadingEvidence(inspection["outline"], evidence["bookmarks"], eligible) if eligible else None
         document = pypdfium2.PdfDocument(data)  # same snapshot; _inspect_bytes already rejected unusable input
         try:
-            pages = [_analyze_page(document, index, lines) for index in range(inspection["page_count"])]
+            pages = [_analyze_page(document, index, headings) for index in range(inspection["page_count"])]
         finally:
             document.close()
         issues = set(inspection["issues"])
-        candidates = _candidates(inspection["outline"], evidence["bookmarks"], eligible, lines or {},
+        candidates = _candidates(inspection["outline"], evidence["bookmarks"], eligible, headings,
                                  inspection["page_count"], issues)
     except InspectionError:
         raise
@@ -69,7 +71,29 @@ def _eligible(outline, bookmarks):
             and targets.count((b["page"], b["y"])) == 1}
 
 
-def _candidates(outline, bookmarks, eligible, lines, page_count, issues):
+class _HeadingEvidence:
+    """Compact heading evidence gathered one page at a time; decoded characters are never kept past ``add``.
+
+    Holds only the page boxes of read pages, which (text, margin zone) lines occur on how many pages, and the
+    band match of each eligible bookmark on its target page."""
+
+    def __init__(self, outline, bookmarks, eligible):
+        self.wanted = {}  # target page index -> [(bookmark index, title, y)]
+        for i in sorted(eligible):
+            self.wanted.setdefault(bookmarks[i]["page"], []).append((i, outline[i]["title"], bookmarks[i]["y"]))
+        self.boxes, self.margins, self.matches, self.own = {}, Counter(), {}, {}
+
+    def add(self, index, page_box, chars):
+        margins = {(line["text"], zone) for line in _group(chars) if (zone := _zone(line, page_box))}
+        matches = {i: _match(title, y, page_box, chars) for i, title, y in self.wanted.get(index, ())}
+        self.boxes[index] = page_box  # committed only once the whole page was evaluated
+        self.margins.update(margins)
+        self.matches.update(matches)
+        if index in self.wanted:
+            self.own[index] = margins
+
+
+def _candidates(outline, bookmarks, eligible, evidence, page_count, issues):
     """At most one candidate per eligible bookmark, in traversal order; never rewrites the strict result."""
     numbers = {}  # outline position -> known section number (strict numbered heading or candidate)
     parents, result = [], []
@@ -83,11 +107,11 @@ def _candidates(outline, bookmarks, eligible, lines, page_count, issues):
             continue
         if i not in eligible:
             continue
-        if b["page"] not in lines:  # the target itself cannot be checked: omit, never guess
+        if b["page"] not in evidence.boxes:  # the target itself cannot be checked: omit, never guess
             issues.add("heading_analysis_incomplete")
             continue
-        page_box, _, chars = lines[b["page"]]
-        found = _match(entry["title"], b["y"], page_box, chars)
+        page_box = evidence.boxes[b["page"]]
+        found = evidence.matches[i]
         if found is None:
             continue
         span, kind, number, others = found
@@ -99,7 +123,7 @@ def _candidates(outline, bookmarks, eligible, lines, page_count, issues):
             check = "agrees" if number.rpartition(".")[0] == numbers[parent] else "conflicts"
             if check == "conflicts":
                 conflicts.add("parent_conflict")
-        margin = _margin_check(span[0], b["page"], lines, page_count)
+        margin = _margin_check(span[0], b["page"], evidence, page_count)
         if margin:
             conflicts.add(margin)
             if margin == "margin_unchecked":
@@ -141,22 +165,15 @@ def _compare(title, text):
     return None
 
 
-def _margin_check(line, index, lines, page_count):
+def _margin_check(line, index, evidence, page_count):
     """'repeated_margin', 'margin_unchecked' or None for the first matched line (L4 step 4)."""
-    zone = _zone(line, lines[index][0])
+    zone = _zone(line, evidence.boxes[index])
     if zone is None:
         return None
-    complete = True
-    for other in range(page_count):
-        if other == index:
-            continue
-        if other not in lines:
-            complete = False
-            continue
-        box, page_lines, _ = lines[other]
-        if any(o["text"] == line["text"] and _zone(o, box) == zone for o in page_lines):
-            return "repeated_margin"
-    return None if complete else "margin_unchecked"
+    key = (line["text"], zone)
+    if evidence.margins[key] - (key in evidence.own[index]) > 0:  # on another page
+        return "repeated_margin"
+    return None if len(evidence.boxes) == page_count else "margin_unchecked"
 
 
 def _zone(line, page_box):
@@ -221,7 +238,7 @@ def _group(chars, keep=lambda base: True):
     return lines
 
 
-def _analyze_page(document, index, lines=None):
+def _analyze_page(document, index, headings=None):
     slot = {"pdf_page": index + 1, "status": "failed", "page_box": None, "regions": [], "rule_hints": [],
             "coverage": dict.fromkeys(("image", "text", "overlap")), "issues": ["page_failed"]}
     try:
@@ -243,11 +260,10 @@ def _analyze_page(document, index, lines=None):
             except Exception:
                 issues.add("text_incomplete")
             else:
-                if lines is not None:
+                if headings is not None:
                     # heading evidence only: a missing page leaves comparisons incomplete, not the layout partial
                     with contextlib.suppress(Exception):
-                        chars = _native_chars(textpage, page_box)
-                        lines[index] = (page_box, _group(chars), chars)
+                        headings.add(index, page_box, _native_chars(textpage, page_box))
             rules = _objects(page, page_box, images, issues)
             _widgets(page, page_box, widgets, issues)
             regions = ([("text", box, {"source": "native_text"}) for box in texts]
