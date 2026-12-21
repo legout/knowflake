@@ -15,6 +15,10 @@ REMEDIES = {
     "invalid_pdf": "the file is not a readable PDF with at least one page",
     "source_changed": "the file changed while it was read; re-run on the intended original",
     "inspection_failed": "the inspection could not complete; re-run on the intended original",
+    "unsupported_input": "PDFium reports an attachment or file annotation, or could not complete that check; supply a copy without them",
+    "cpu_unavailable": "conversion needs the CPU extra; install knowflake-convert[cpu]",
+    "conversion_failed": "the conversion could not complete; re-run on the intended original",
+    "no_usable_content": "no page holds usable text; nothing could be converted",
 }
 
 _OBSERVATIONS = ("native_chars", "images", "paths", "widgets", "rotation", "page_label")
@@ -99,9 +103,22 @@ def _inspect_bytes(data, evidence=None):
         bookmarks, outline_complete = _read_outline(document, page_count)
         if evidence is not None:
             evidence["bookmarks"] = bookmarks
-        targets = {b["page"] for b in bookmarks if b["page"] is not None}
-        texts = {}  # positioned characters of bookmark target pages, captured while the page is open
-        pages = [_inspect_page(document, index, texts if index in targets else None) for index in range(page_count)]
+        by_page = {}
+        for i, b in enumerate(bookmarks):
+            if b["page"] is not None:
+                by_page.setdefault(b["page"], []).append(i)
+        targets = [(b["page"], b["y"]) for b in bookmarks if b["page"] is not None and b["y"] is not None]
+        reasons, pages = {}, []
+        for index in range(page_count):
+            # positioned characters of a target page live only while its bookmarks are checked
+            texts = {} if index in by_page else None
+            page = _inspect_page(document, index, texts)
+            text = texts.get(index) if texts is not None else None
+            for i in by_page.get(index, ()):
+                b = bookmarks[i]
+                reasons[i] = _unsupported(b, page, text, targets.count((b["page"], b["y"])))
+            pages.append(page)
+            texts = text = None
     finally:
         document.close()
 
@@ -117,7 +134,7 @@ def _inspect_bytes(data, evidence=None):
         "source_sha256": hashlib.sha256(data).hexdigest(),
         "page_count": page_count,
         "pages": pages,
-        "outline": _support(bookmarks, pages, texts),
+        "outline": _support(bookmarks, reasons),
         "issues": issues,
     }
 
@@ -183,12 +200,11 @@ def _destination(document, bookmark, page_count):
     return page, (top if top is not None and math.isfinite(top) else None)
 
 
-def _support(bookmarks, pages, texts):
-    """Apply the conservative destination-band test; abstain with the first applicable reason."""
-    targets = [(b["page"], b["y"]) for b in bookmarks if b["page"] is not None and b["y"] is not None]
+def _support(bookmarks, reasons):
+    """Outline entries from the per-page destination-band results (``reasons`` by bookmark index)."""
     outline = []
-    for b in bookmarks:
-        reason = _unsupported(b, pages, texts, targets.count((b["page"], b["y"])))
+    for i, b in enumerate(bookmarks):
+        reason = reasons.get(i, "no_local_page")
         outline.append({
             "title": b["title"],
             "depth": b["depth"],
@@ -199,14 +215,12 @@ def _support(bookmarks, pages, texts):
     return outline
 
 
-def _unsupported(bookmark, pages, texts, same_target):
-    index, y = bookmark["page"], bookmark["y"]
-    if index is None:
-        return "no_local_page"
-    page = pages[index]
-    if page["status"] == "failed" or page["native_chars"] is None or index not in texts:
+def _unsupported(bookmark, page, text, same_target):
+    """The conservative destination-band test on the bookmark's open target page; the first applicable reason."""
+    y = bookmark["y"]
+    if page["status"] == "failed" or page["native_chars"] is None or text is None:
         return "page_unavailable"
-    chars, (left, bottom, right, top) = texts[index]
+    chars, (left, bottom, right, top) = text
     if y is None or page["rotation"] != 0 or not bottom <= y <= top:
         return "no_usable_position"
     if same_target > 1:
