@@ -57,6 +57,110 @@ class SelectiveReviewTests(unittest.TestCase):
 
         return mock.patch.object(LiteParse, 'parse_batches', damaged)
 
+    def run_positioned_opinion(self, lines, opinion, *, omit_first_pass=True):
+        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
+        from docling.datamodel.base_models import ConversionStatus, InputFormat
+        from docling.datamodel.document import ConversionResult, InputDocument
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+
+        self.source.write_bytes(make_pdf([line('Easy page', 20, 160), ' '.join(lines)]))
+        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
+        self.assertTrue(source.valid)
+        document = DoclingDocument(name='positioned')
+        document.add_page(page_no=2, size=Size(width=200, height=200))
+        for value, (left, bottom, right, top) in opinion:
+            document.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+                page_no=2, bbox=BoundingBox(l=left, b=bottom, r=right, t=top,
+                                           coord_origin=CoordOrigin.BOTTOMLEFT),
+                charspan=(0, len(value))))
+        result = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=document)
+        stage_pdf = importlib.import_module('knowflake_convert.conversion').stage_pdf
+        first_pass = self.without_first_pass_pages(2) if omit_first_pass else contextlib.nullcontext()
+        with (first_pass,
+              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
+              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=result) as convert,
+              self.offline()):
+            stage_pdf(self.source, self.stage, artifacts_path=self.models)
+        self.assertEqual(convert.call_count, 1)
+        self.assertEqual(convert.call_args.kwargs['page_range'], (2, 2))
+        return ((self.stage / 'document.md').read_bytes(),
+                json.loads((self.stage / 'mapping.json').read_text(encoding='utf-8')),
+                json.loads((self.stage / 'report.json').read_text(encoding='utf-8')))
+
+    def assert_unresolved_native(self, outputs, expected, reason):
+        document, mapping, report = outputs
+        page = report['pages'][1]
+        self.assertEqual(page['pdf_page'], 2)
+        self.assertIn(reason, page['second_pass_reasons'])
+        self.assertEqual(page['second_pass'], 'unresolved')
+        self.assertEqual(report['status'], 'partial')
+        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
+        self.assertTrue(any(block['method'] == 'generated' and block['kind'] == 'notice'
+                            and document[slice(*block['byte_range'])].strip() for block in page['blocks']))
+        blocks = [block for block in page['blocks'] if block['method'] == 'native']
+        actual = '\n'.join(document[slice(*block['byte_range'])].decode('utf-8') for block in blocks)
+        positions = [actual.index(value) for value in expected]
+        self.assertEqual(positions, sorted(positions))
+        for value in expected:
+            self.assertTrue(any(item['kind'] == 'text' and any(loc['pdf_page'] == 2 for loc in item['locations'])
+                                and value in document[slice(*item['byte_range'])].decode('utf-8')
+                                for item in mapping['items']))
+
+    def test_positioned_value_matching_opinion_retains_exact_native_ranges(self):
+        import pypdfium2
+
+        lines = [line('Value 150 kB', 20, 160), line('Value 105 kB', 20, 130)]
+        opinion = [('Value 150 kB', (18, 157, 90, 172)), ('Value 105 kB', (18, 127, 90, 142))]
+        document, mapping, report = self.run_positioned_opinion(lines, opinion)
+        page = report['pages'][1]
+        self.assertEqual(page['second_pass'], 'resolved')
+        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'text')
+        with pypdfium2.PdfDocument(self.source) as pdf:
+            textpage = pdf[1].get_textpage()
+            self.assertEqual(textpage.get_text_bounded(18, 157, 90, 172), 'Value 150 kB')
+            self.assertEqual(textpage.get_text_bounded(18, 127, 90, 142), 'Value 105 kB')
+            native = textpage.get_text_bounded().encode('utf-8')
+        blocks = [block for block in page['blocks'] if block['method'] == 'native']
+        self.assertEqual(len(blocks), 2)
+        for block, (value, box) in zip(blocks, opinion, strict=True):
+            self.assertEqual(document[slice(*block['byte_range'])].decode('utf-8'), value)
+            self.assertEqual(block['box'], list(box))
+            encoded = value.encode('utf-8')
+            start = native.index(encoded)
+            ranges = block['native_byte_ranges']
+            self.assertTrue(all(start <= a < b <= start + len(encoded) for a, b in ranges))
+            self.assertEqual(''.join(native[slice(*r)].decode('utf-8') for r in ranges), value.replace(' ', ''))
+            self.assertTrue(any(item['byte_range'] == block['byte_range']
+                                and item['locations'] == [{'pdf_page': 2}] for item in mapping['items']))
+
+    def test_positioned_value_swapped_opinion_remains_unresolved(self):
+        lines = [line('Value 150 kB', 20, 160), line('Value 105 kB', 20, 130)]
+        opinion = [('Value 105 kB', (18, 157, 90, 172)), ('Value 150 kB', (18, 127, 90, 142))]
+        self.assert_unresolved_native(self.run_positioned_opinion(lines, opinion),
+                                      ['Value 150 kB', 'Value 105 kB'], 'page_unaccounted')
+
+    def test_spanning_heading_does_not_validate_interleaved_columns(self):
+        import pypdfium2
+
+        heading = 'A heading spanning both body columns'
+        lines = [line(heading, 20, 180), line('Left top', 20, 150), line('Right top', 120, 150),
+                 line('Left bottom', 20, 120), line('Right bottom', 120, 120)]
+        opinion = [(heading, (18, 177, 190, 192)), ('Left top', (18, 147, 90, 162)),
+                   ('Right top', (118, 147, 190, 162)), ('Left bottom', (18, 117, 90, 132)),
+                   ('Right bottom', (118, 117, 190, 132))]
+        outputs = self.run_positioned_opinion(lines, opinion, omit_first_pass=False)
+        with pypdfium2.PdfDocument(self.source) as pdf:
+            textpage = pdf[1].get_textpage()
+            self.assertTrue(textpage.get_text_bounded(120, 177, 190, 192).strip(), 'heading reaches right column')
+            for value, box in opinion[1:]:
+                self.assertEqual(textpage.get_text_bounded(*box).strip(), value)
+        self.assert_unresolved_native(outputs, [heading, 'Left top', 'Right top', 'Left bottom', 'Right bottom'],
+                                      'reading_order_conflict')
+
     def test_missing_late_first_pass_page_requires_local_docling(self):
         # A real native page exists, but the selected first-pass engine omits it.
         stage_pdf = importlib.import_module('knowflake_convert.conversion').stage_pdf
