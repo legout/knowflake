@@ -366,6 +366,79 @@ class VisualConversionTests(unittest.TestCase):
         self.assertEqual(report['pages'][0]['issues'], ['no_native_text'])
         self.assertEqual(report['status'], 'ok')
 
+    def test_real_ocr_text_free_graphics_are_visual_only_when_preserved(self):
+        for shape in ('rectangle', 'ellipse', 'solid'):
+            with self.subTest(shape=shape):
+                image = Image.new('RGB', (1200, 360), 'blue' if shape == 'solid' else 'white')
+                draw = ImageDraw.Draw(image)
+                if shape == 'rectangle':
+                    draw.rectangle((100, 40, 1100, 320), fill='blue')
+                elif shape == 'ellipse':
+                    draw.ellipse((300, 70, 900, 290), fill='blue')
+                self.source.write_bytes(scanned_pdf(image, b'q 180 0 0 90 10 60 cm /Im1 Do Q'))
+                with pypdfium2.PdfDocument(self.source) as pdf:
+                    page = pdf[0]
+                    text = page.get_textpage()
+                    self.assertFalse(text.get_text_bounded().strip())
+                    rendered = page.render(scale=4).to_pil().convert('RGB')
+                    self.assertEqual(rendered.getpixel((400, 380)), (0, 0, 255))
+                    text.close()
+                    page.close()
+                self.stage = self.root / f'stage-{shape}'
+                self.stage.mkdir()
+                self.convert(images=True)
+                document, mapping, report = self.outputs()
+                self.assertEqual(mapping['coverage']['pages'][0]['status'], 'visual_only')
+                self.assertEqual(report['status'], 'ok')
+                self.assertFalse(any(block['method'] == 'ocr' for block in report['pages'][0]['blocks']))
+                self.assertTrue(any(item['kind'] == 'figure' for item in mapping['items']))
+                embed, = re.findall(rb'!\[[^]]*\]\((images/\d+\.png)\)', document)
+                with Image.open(self.stage / embed.decode()) as crop:
+                    self.assertEqual(crop.convert('RGB').getpixel((crop.width // 2, crop.height // 2)),
+                                     (0, 0, 255))
+
+    def test_real_ocr_omitted_graphic_is_a_gap_without_text_claims(self):
+        image = Image.new('RGB', (1200, 360), 'blue')
+        self.source.write_bytes(scanned_pdf(image))
+        with pypdfium2.PdfDocument(self.source) as pdf:
+            page = pdf[0]
+            text = page.get_textpage()
+            self.assertEqual(text.get_text_bounded().strip(), 'Running header')
+            rendered = page.render(scale=4).to_pil().convert('RGB')
+            self.assertEqual(rendered.getpixel((400, 380)), (0, 0, 255))
+            text.close()
+            page.close()
+        self.convert()
+        document, mapping, report = self.outputs()
+        self.assertIn(b'Running header', document)
+        self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
+        self.assertFalse(any(block['method'] == 'ocr' for block in report['pages'][0]['blocks']))
+        self.assertFalse(list(self.stage.glob('images/*.png')))
+
+    def test_real_ocr_preserves_short_raster_labels(self):
+        font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 160)
+        for label in ('1', 'ON'):
+            with self.subTest(label=label):
+                image = Image.new('RGB', (1200, 360), 'white')
+                ImageDraw.Draw(image).text((400, 100), label, font=font, fill='black')
+                self.source.write_bytes(scanned_pdf(image, b'q 180 0 0 90 10 60 cm /Im1 Do Q'))
+                with pypdfium2.PdfDocument(self.source) as pdf:
+                    page = pdf[0]
+                    text = page.get_textpage()
+                    self.assertFalse(text.get_text_bounded().strip())
+                    rendered = page.render(scale=4).to_pil().convert('L')
+                    self.assertLess(rendered.getextrema()[0], 50)
+                    text.close()
+                    page.close()
+                self.stage = self.root / f'stage-label-{label}'
+                self.stage.mkdir()
+                self.convert(images=True)
+                document, mapping, report = self.outputs()
+                self.assertEqual(mapping['coverage']['pages'][0]['status'], 'text')
+                blocks = [block for block in report['pages'][0]['blocks'] if block['method'] == 'ocr']
+                self.assertTrue(any(document[slice(*block['byte_range'])].decode('utf-8') == label
+                                    for block in blocks))
+
     def test_entirely_unusable_nonblank_input_is_fatal(self):
         from rapidocr import RapidOCR
         from rapidocr.utils.output import RapidOCROutput
