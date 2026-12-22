@@ -9,13 +9,15 @@ from .page_jobs import PageResult
 from .pages import PageBlocker, PagePreview
 from .reader import Bundle, Document, Evidence, PassageEvidence
 from .repair import RepairChain, RepairReport, RepairTwin
+from .retrieval import PassageSearchResult, SearchBuild
 from .write import IngestResult, WriteResult
 
 __all__ = [
     "Bundle", "CaptureInfo", "Contradiction", "Diagnosis", "Diagnostic", "Document", "Duplicate",
     "Edge", "Evaluation", "Evidence", "Finding", "IndexReport", "LintReport", "Orphans", "PassageEvidence",
     "IncompleteBundleError", "IngestResult", "KnowflakeError", "OutdatedIndexError",
-    "PageBlocker", "PagePreview", "PageResult",
+    "PageBlocker", "PagePreview", "PageResult", "PassageSearchResult",
     "RepairChain", "RepairReport", "RepairTwin",
-    "SearchHit", "SearchResult", "ShareIssue", "ShareReport", "SourceInfo", "WriteResult", "check_share",
+    "SearchBuild", "SearchHit", "SearchResult", "ShareIssue", "ShareReport", "SourceInfo", "WriteResult",
+    "check_share",
 ]

@@ -304,11 +304,14 @@ def exact_terms(query: str) -> list[str]:
     return [term.strip(".,;:!?()[]\"'") for term in query.split()
             if not term.isalpha() and re.search(r"\w", term) and re.search(r"[\d_]|\w[^\w\s]+\w", term)]
 
+def literal_pattern(term: str) -> str:
+    return rf"(?<![\w./-]){re.escape(term)}(?![\w/-]|\.\w)"
+
 def literal_match(text: str, term: str) -> bool:
     """The identifier occurs in the text as a whole token, ignoring case: no word character,
     `-`, `.` or `/` directly around it, so `E0257` matches neither `E0257.1` nor `X/E0257`.
     A sentence-ending period after the identifier is still a boundary."""
-    return bool(re.search(rf"(?<![\w./-]){re.escape(term)}(?![\w/-]|\.\w)", text, re.I))
+    return bool(re.search(literal_pattern(term), text, re.I))
 
 def fallback_terms(query: str) -> list[str]:
     """Plain words eligible for the partial-word fallback: letters only, at least four.
@@ -453,11 +456,26 @@ class _SearchCaptures:
         return check.warnings + tuple(table_limits(path.parent, table)) if table is not None else check.warnings
 
 
+def review_state(stale_after: str, verified: str, now: dt.datetime) -> tuple[str, bool]:
+    """(verification, stale) of a hit from its note's review fields."""
+    instant = parse_instant(stale_after) if stale_after else None
+    trust = "human-verified" if "human" in actor_kinds(verified) else "machine-verified" if verified else ""
+    return trust, instant is not None and now >= instant
+
+
 def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
                   raw: bool, personal: bool, passages: bool, source_id: str | None = None,
-                  capture_id: str | None = None, history: bool = False) -> SearchResult:
+                  capture_id: str | None = None, history: bool = False,
+                  backend: str | None = None) -> SearchResult:
     """Passage search uses each source's preferred capture only, unless `history` includes all
-    captures or `capture_id` targets one regardless of preference (D4, D12)."""
+    captures or `capture_id` targets one regardless of preference (D4, D12). An explicit `backend`
+    answers from its own refreshed index, never from this one."""
+    if backend is not None:
+        from .retrieval import check_backend, search_sqlite
+        check_backend(backend)
+        if not passages or raw:
+            raise KnowflakeError("invalid_request", "a backend needs passage search with plain terms, not raw FTS5")
+        return search_sqlite(vault, query, limit, show_all, source_id, capture_id, history)
     require_complete(vault)
     bundle_id(vault)  # An unsupported bundle record is reported, never searched around.
     if limit < 1:
@@ -471,10 +489,9 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
     now = dt.datetime.now(dt.timezone.utc)
 
     def hit(path, kind, snippet, status, stale_after, verified, **fields):
-        instant = parse_instant(stale_after) if stale_after else None
-        trust = "human-verified" if "human" in actor_kinds(verified) else "machine-verified" if verified else ""
+        trust, stale = review_state(stale_after, verified, now)
         file = vault / path
-        return SearchHit(path, kind, snippet, status, trust, instant is not None and now >= instant,
+        return SearchHit(path, kind, snippet, status, trust, stale,
                          file.is_file() and file.stat().st_mtime_ns > indexed, **fields)
 
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
@@ -544,10 +561,11 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
 
 def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
                raw: bool = False, personal: bool = False, passages: bool = False,
-               source_id: str | None = None, capture_id: str | None = None, history: bool = False) -> int:
+               source_id: str | None = None, capture_id: str | None = None, history: bool = False,
+               backend: str | None = None) -> int:
     try:
         result = search_bundle(vault, query, limit, show_all, raw, personal, passages, source_id,
-                               capture_id, history)
+                               capture_id, history, backend)
     except FileNotFoundError:
         print(f"[knowflake] No search index yet; an authorized `index` run creates it. Meanwhile: {grep_hint(vault, query)}")
         return 1
@@ -558,6 +576,8 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
     except sqlite3.OperationalError as exc:
         sys.exit(search_error(exc, vault, raw))
 
+    if backend:
+        print(f"[knowflake] backend {backend}, full text ({vars(result)['analyzer']})")
     if result.fallback_unavailable:
         print("[knowflake] partial-word fallback unavailable: this SQLite or index has no FTS5 trigram; "
               "showing exact word matches only")

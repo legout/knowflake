@@ -180,10 +180,22 @@ def cmd_ingest(vault: Path, args: argparse.Namespace) -> int:
 def cmd_search_json(vault: Path, args: argparse.Namespace) -> int:
     result = Bundle(vault).search(args.query, limit=args.limit, show_all=args.all, raw=args.fts,
                                   personal=args.personal, passages=args.passages, source_id=args.source_id,
-                                  capture_id=args.capture_id, history=args.history)
-    emit({"status": "ok", "hits": [asdict(hit) for hit in result.hits],
-          "fallback_unavailable": result.fallback_unavailable, "missing": list(result.missing),
-          "hidden": result.hidden, "warnings": list(result.warnings)})
+                                  capture_id=args.capture_id, history=args.history,
+                                  backend=args.backend)
+    # An optional backend adds its name, mode and analyzer; the default result keeps its fields.
+    emit({"status": "ok", **asdict(result)})
+    return 0
+
+
+def cmd_index(vault: Path, args: argparse.Namespace) -> int:
+    if not args.backend:
+        return print_index(vault.resolve(), Bundle(vault).index())
+    build = Bundle(vault).refresh_search(backend=args.backend)
+    if args.json:
+        emit({"status": "ok", **asdict(build)})
+    else:
+        print(f"[knowflake] {build.backend} search: {build.targets} passage(s) of {build.captures} capture(s), "
+              f"full text ({build.analyzer}), build {build.build_id}")
     return 0
 
 
@@ -308,7 +320,11 @@ def main() -> int:
                          help="wiki language for a new schema.md, e.g. de; never rewrites an existing one")
     ap_init.add_argument("--search-languages",
                          help="comma-separated languages readers search in, e.g. de,en (alias upkeep)")
-    sub.add_parser("index", help="rebuild Markdown directory indexes and the FTS5 index")
+    ap_index = sub.add_parser("index", help="rebuild Markdown directory indexes and the FTS5 index")
+    ap_index.add_argument("--backend", choices=("sqlite",),
+                          help="refresh only the optional local passage index that `search --backend` reads")
+    ap_index.add_argument("--json", action="store_true",
+                          help="with --backend: one JSON result or error on stdout")
     sp = sub.add_parser("search", help="full-text search; plain terms match any word, best first")
     sp.add_argument("query")
     sp.add_argument("-n", "--limit", type=int, default=5)
@@ -323,6 +339,9 @@ def main() -> int:
     sp.add_argument("--capture-id", help="with --passages: only this capture, whether preferred or not")
     sp.add_argument("--history", action="store_true",
                     help="with --passages: include captures other than each source's preferred one")
+    sp.add_argument("--backend", choices=("sqlite",),
+                    help="with --passages: search the optional index of `index --backend` (structured captures "
+                         "only, plain terms, no partial words); a stale one is an error, never a fallback")
     sp.add_argument("--json", action="store_true",
                     help="one JSON result or error on stdout; exit 0 even for an empty hit list")
     ap_ingest = sub.add_parser("ingest", help="store an original or supplied text under a source ID; "
@@ -473,6 +492,8 @@ def main() -> int:
         writer.add_argument("--stale-after", default="",
                             help="ISO date/time after which the claim needs rechecking")
     args = ap.parse_args()
+    if args.cmd == "index" and args.json and not args.backend:
+        ap.error("index: --json needs --backend")
 
     try:
         vault = Path(args.vault).expanduser() if args.vault else vault_root()
@@ -497,10 +518,11 @@ def main() -> int:
                  f"or create it once with: knowflake --vault {vault} init")
     handler = {
         "init": lambda: cmd_init(vault, args.language, args.search_languages),
-        "index": lambda: print_index(vault.resolve(), Bundle(vault).index()),
+        "index": lambda: cmd_index(vault, args),
         "search": lambda: (cmd_search_json(vault, args) if args.json else
                            cmd_search(vault, args.query, args.limit, args.all, args.fts, args.personal,
-                                      args.passages, args.source_id, args.capture_id, args.history)),
+                                      args.passages, args.source_id, args.capture_id, args.history,
+                                      args.backend)),
         "sources": lambda: cmd_sources(vault, args),
         "source": lambda: cmd_source(vault, args),
         "promote": lambda: cmd_promote(vault, args),
