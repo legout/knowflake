@@ -24,6 +24,7 @@ from .common import (
     LANGUAGE_RE,
     PAGE_FOLDERS,
     RESERVED,
+    SQLITE_SEARCH_DB,
     SHA256_RE,
     SOURCE_ID_RE,
     TEXT_ORIGINALS,
@@ -1525,7 +1526,7 @@ def cmd_retract(vault: Path, value: str, apply: bool) -> int:
         for path in named:
             print(f"    path name, rename by hand: {retract_path(vault, path, value)}")
         if texts:
-            print("    index.db will be rebuilt on --apply")
+            print(f"    index.db will be rebuilt and {SQLITE_SEARCH_DB} removed on --apply")
         return 0
     for path, data in rewritten.items():
         atomic_write_bytes(path, data)
@@ -1535,6 +1536,7 @@ def cmd_retract(vault: Path, value: str, apply: bool) -> int:
                   f"{len(rewritten)} file(s) rewritten ({shown}); {len(untouched)} binary and "
                   f"{len(named)} path name(s) reported, not modified — {now_utc()}")
         cmd_index(vault)
+        (vault / SQLITE_SEARCH_DB).unlink(missing_ok=True)  # It still holds the old text.
     texts, _, untouched, named = retract_scan(vault, value)
     for path in list(texts) + untouched + named:
         print(f"    remains: {retract_path(vault, path, value)}")

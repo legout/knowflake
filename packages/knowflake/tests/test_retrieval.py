@@ -152,3 +152,82 @@ class SQLiteRetrievalTest(unittest.TestCase):
         with self.assertRaises(KnowflakeError) as stale:
             self.search("Memory", capture_id=a.capture_id)
         self.assertEqual(stale.exception.code, "stale_index")
+
+
+class SQLiteRetrievalRulesTest(unittest.TestCase):
+    """Contract rules next to the independent journeys above."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.vault = self.root / "bundle"
+        self.bundle = cast(Any, Bundle.init(self.vault))
+
+    def search(self, query, **kwargs):
+        return self.bundle.search(query, passages=True, backend="sqlite", **kwargs)
+
+    def texts(self, query, **kwargs):
+        return [self.bundle.resolve(h.citation).text for h in self.search(query, **kwargs).hits]
+
+    def test_literal_priority_ties_and_snippets(self):
+        folded = "\n\n".join(["102_IN_38"] * 40)
+        exact = "A much longer remark which names 102_IN_38 before the part 102-IN-38 itself"
+        self.bundle.ingest(text=f"{folded}\n\n{exact}\n\nMemory module", title="Parts", source_id="parts")
+        self.bundle.refresh_search(backend="sqlite")
+        hit, = self.search("102-IN-38", limit=1).hits
+        self.assertEqual(self.bundle.resolve(hit.citation).text, exact)
+        self.assertIn(">>102-IN-38<<", hit.snippet)
+        self.assertNotIn(">>102_IN_38<<", hit.snippet)
+        self.assertEqual(self.texts("102-IN-38", limit=100), [exact])
+        self.assertEqual(self.texts("102-IN-38 Memory", limit=100), [exact, "Memory module"])
+        tied = [h.citation for h in self.search("IN", limit=7).hits]
+        self.assertEqual((len(tied), tied), (7, sorted(tied)))
+        self.assertEqual(self.texts('Memory" OR (NEAR'), ["Memory module"])
+
+    def test_preferred_scope_applies_before_the_limit(self):
+        old = self.bundle.ingest(text="\n\n".join(["Limit Limit Limit"] * 40), title="M", source_id="m", edition="A")
+        new = self.bundle.ingest(text="The limit is stated once in this rather long sentence", title="M",
+                                 source_id="m", edition="B")
+        self.bundle.promote(new.capture_id)
+        self.bundle.refresh_search(backend="sqlite")
+        hit, = self.search("Limit", limit=1).hits
+        self.assertEqual((hit.capture_id, hit.preferred), (new.capture_id, True))
+        hit, = self.search("Limit", limit=1, history=True).hits
+        self.assertEqual((hit.capture_id, hit.preferred), (old.capture_id, False))
+
+    def test_review_keeps_the_build_but_damage_and_retraction_do_not(self):
+        inputs = self.root / "in"
+        inputs.mkdir()
+        (inputs / "o.txt").write_text("Original", encoding="utf-8")
+        (inputs / "r.md").write_text("See table.", encoding="utf-8")
+        (inputs / "t.csv").write_text("code,limit\n0012,12\n", encoding="utf-8")
+        (inputs / "m.json").write_text(json.dumps({"schema_version": 1, "items": [
+            {"kind": "table", "path": "t.csv", "locations": [{"pdf_page": 1}],
+             "rows": [{"row": 1, "locations": [{"pdf_page": 1}]}]}]}), encoding="utf-8")
+        capture = self.bundle.ingest(inputs / "o.txt", reading_copy=inputs / "r.md", metadata=inputs / "m.json",
+                                     assets=["t.csv"], title="T", source_id="t")
+        with self.assertRaises(KnowflakeError) as missing:
+            self.search("0012")
+        self.assertEqual(missing.exception.code, "index_unavailable")
+        first = self.bundle.refresh_search(backend="sqlite")
+        self.assertEqual(self.bundle.refresh_search(backend="sqlite"), first)
+        self.assertEqual(self.texts("0012"), ["0012,12"])
+        self.bundle.verify(capture.path, by="human:reader")
+        self.assertEqual([h.verification for h in self.search("0012").hits], ["human-verified"])
+        table = (self.vault / capture.path).with_name("t.csv")
+        table.write_text("code,limit\n0012,99\n", encoding="utf-8")
+        for call in (lambda: self.search("0012"), lambda: self.bundle.refresh_search(backend="sqlite")):
+            with self.assertRaises(KnowflakeError) as damaged:
+                call()
+            self.assertEqual(damaged.exception.code, "damaged_capture")
+        table.write_text("code,limit\n0012,12\n", encoding="utf-8")
+        self.assertEqual(self.texts("0012"), ["0012,12"])
+        for options in ({"raw": True}, {"passages": False}, {"backend": "other"}):
+            with self.assertRaises(KnowflakeError) as invalid:
+                self.bundle.search("0012", **{"passages": True, "backend": "sqlite", **options})
+            self.assertEqual(invalid.exception.code, "invalid_request")
+        self.bundle.add("Note", "Secret-Marker")
+        subprocess.run(["knowflake", "--vault", str(self.vault), "retract", "--apply"], input="Secret-Marker",
+                       capture_output=True, text=True, check=True)
+        self.assertEqual([p.name for p in self.vault.glob("*.db")], ["index.db"])
