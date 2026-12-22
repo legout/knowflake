@@ -181,21 +181,25 @@ def cmd_search_json(vault: Path, args: argparse.Namespace) -> int:
     result = Bundle(vault).search(args.query, limit=args.limit, show_all=args.all, raw=args.fts,
                                   personal=args.personal, passages=args.passages, source_id=args.source_id,
                                   capture_id=args.capture_id, history=args.history,
-                                  backend=args.backend)
+                                  backend=args.backend, mode=args.mode, model=model_path(args))
     # An optional backend adds its name, mode and analyzer; the default result keeps its fields.
     emit({"status": "ok", **asdict(result)})
     return 0
 
 
+def model_path(args: argparse.Namespace) -> Path | None:
+    return Path(args.model).expanduser() if args.model else None
+
+
 def cmd_index(vault: Path, args: argparse.Namespace) -> int:
     if not args.backend:
         return print_index(vault.resolve(), Bundle(vault).index())
-    build = Bundle(vault).refresh_search(backend=args.backend)
+    build = Bundle(vault).refresh_search(backend=args.backend, model=model_path(args))
     if args.json:
         emit({"status": "ok", **asdict(build)})
     else:
         print(f"[knowflake] {build.backend} search: {build.targets} passage(s) of {build.captures} capture(s), "
-              f"full text ({build.analyzer}), build {build.build_id}")
+              f"{'full text and vectors' if 'hybrid' in build.modes else 'full text'} ({build.analyzer}), build {build.build_id}")
     return 0
 
 
@@ -323,6 +327,9 @@ def main() -> int:
     ap_index = sub.add_parser("index", help="rebuild Markdown directory indexes and the FTS5 index")
     ap_index.add_argument("--backend", choices=("sqlite",),
                           help="refresh only the optional local passage index that `search --backend` reads")
+    ap_index.add_argument("--model", metavar="DIR",
+                          help="with --backend: also store vectors of this local E5-small directory for "
+                               "`search --mode hybrid`; never downloaded")
     ap_index.add_argument("--json", action="store_true",
                           help="with --backend: one JSON result or error on stdout")
     sp = sub.add_parser("search", help="full-text search; plain terms match any word, best first")
@@ -342,6 +349,9 @@ def main() -> int:
     sp.add_argument("--backend", choices=("sqlite",),
                     help="with --passages: search the optional index of `index --backend` (structured captures "
                          "only, plain terms, no partial words); a stale one is an error, never a fallback")
+    sp.add_argument("--mode", choices=("text", "hybrid"),
+                    help="with --backend: full text (default), or full text and vectors combined")
+    sp.add_argument("--model", metavar="DIR", help="with --mode hybrid: the local E5-small directory")
     sp.add_argument("--json", action="store_true",
                     help="one JSON result or error on stdout; exit 0 even for an empty hit list")
     ap_ingest = sub.add_parser("ingest", help="store an original or supplied text under a source ID; "
@@ -492,8 +502,8 @@ def main() -> int:
         writer.add_argument("--stale-after", default="",
                             help="ISO date/time after which the claim needs rechecking")
     args = ap.parse_args()
-    if args.cmd == "index" and args.json and not args.backend:
-        ap.error("index: --json needs --backend")
+    if args.cmd == "index" and (args.json or args.model is not None) and not args.backend:
+        ap.error("index: --json and --model need --backend")
 
     try:
         vault = Path(args.vault).expanduser() if args.vault else vault_root()
@@ -522,7 +532,7 @@ def main() -> int:
         "search": lambda: (cmd_search_json(vault, args) if args.json else
                            cmd_search(vault, args.query, args.limit, args.all, args.fts, args.personal,
                                       args.passages, args.source_id, args.capture_id, args.history,
-                                      args.backend)),
+                                      args.backend, args.mode, model_path(args))),
         "sources": lambda: cmd_sources(vault, args),
         "source": lambda: cmd_source(vault, args),
         "promote": lambda: cmd_promote(vault, args),

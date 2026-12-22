@@ -32,6 +32,7 @@ from .common import (
     twin_digest,
     visible_source,
 )
+from .embedding import DIMENSIONS, RECIPE, LocalE5
 from .index import (
     SearchHit,
     SearchResult,
@@ -54,6 +55,16 @@ SEARCH = (
     " FROM passages p CROSS JOIN targets t ON t.id = p.rowid"
     " WHERE passages MATCH ? AND t.path IN (SELECT value FROM json_each(?))"
     " ORDER BY p.rank, t.citation LIMIT ?")
+BRANCH = 25  # Fewest candidates each hybrid branch may contribute.
+KNN_LIMIT = 4096  # The largest k that vec0 accepts.
+NEAREST = (
+    "SELECT t.citation, v.distance FROM (SELECT rowid AS id, distance FROM vectors"
+    " WHERE embedding MATCH ? AND k = ? AND rowid IN"
+    " (SELECT id FROM targets WHERE path IN (SELECT value FROM json_each(?)))) v JOIN targets t ON t.id = v.id"
+    " ORDER BY v.distance, t.citation")
+NEAREST_SCAN = (
+    "SELECT t.citation FROM targets t CROSS JOIN vectors v ON v.rowid = t.id"
+    " WHERE t.path IN (SELECT value FROM json_each(?)) ORDER BY vec_distance_cosine(v.embedding, ?), t.citation LIMIT ?")
 
 
 @dataclass(frozen=True)
@@ -78,6 +89,33 @@ class PassageSearchResult(SearchResult):
 def check_backend(backend: str) -> None:
     if backend != "sqlite":
         raise KnowflakeError("invalid_request", "backend must be sqlite")
+
+
+def check_mode(mode: str, model: str | Path | None) -> None:
+    if mode not in ("text", "hybrid"):
+        raise KnowflakeError("invalid_request", "mode must be text or hybrid")
+    if mode == "text" and model is not None:
+        raise KnowflakeError("invalid_request", "a model needs mode hybrid")
+    if mode == "hybrid" and model is None:
+        raise KnowflakeError("model_unavailable", "hybrid search needs the directory of the local model")
+
+
+def _load_vec0(con: sqlite3.Connection) -> None:
+    """Load only the packaged extension, on this connection; loading is off again either way."""
+    try:
+        import sqlite_vec
+    except ImportError:
+        raise KnowflakeError("index_unavailable", "vectors need the optional packages of "
+                             "knowflake[sqlite-hybrid]") from None
+    try:
+        con.enable_load_extension(True)
+        try:
+            sqlite_vec.load(con)
+        finally:
+            con.enable_load_extension(False)
+    except (AttributeError, sqlite3.Error) as exc:  # Python may be built without extension loading.
+        raise KnowflakeError("index_unavailable",
+                             f"the packaged sqlite-vec extension cannot be loaded ({type(exc).__name__})") from None
 
 
 def _capture_paths(vault: Path) -> dict[str, Path]:
@@ -113,8 +151,10 @@ def _digests(path: Path, data: bytes, tables: list[str]) -> dict:
             "tables": {table: file_sha256(path.parent / table) for table in tables}}
 
 
-def refresh_sqlite(vault: Path) -> SearchBuild:
-    """Build from the portable captures and replace the index whole, within the caller's write lock."""
+def refresh_sqlite(vault: Path, model: str | Path | None = None) -> SearchBuild:
+    """Build from the portable captures and replace the index whole, within the caller's write lock.
+    With a `model` the same file also holds one vector per passage."""
+    encoder = None if model is None else LocalE5(model)
     identity = bundle_id(vault)
     inputs: dict[str, dict] = {}
     seen: set[str] = set()
@@ -135,7 +175,8 @@ def refresh_sqlite(vault: Path) -> SearchBuild:
         inputs[name] = {"capture_id": stored.capture_id, "source_id": stored.source_id,
                         "status": meta["status"], **_digests(path, data, tables)}
     binding = json.dumps({"format": FORMAT, "backend": "sqlite", "analyzer": ANALYZER,
-                          "bundle_id": identity, "inputs": inputs}, sort_keys=True)
+                          "bundle_id": identity, "inputs": inputs,
+                          **({"vectors": RECIPE} if encoder else {})}, sort_keys=True)
     entries = passage_entries(vault, metas)
     # One fixed name: a killed refresh leaves at most this file, which the next one replaces.
     temp = vault / ".index.db.sqlite.tmp"
@@ -144,23 +185,31 @@ def refresh_sqlite(vault: Path) -> SearchBuild:
         temp.touch(mode=0o600, exist_ok=False)
         with closing(sqlite3.connect(temp)) as con:
             con.execute("PRAGMA journal_mode = OFF")  # Never repaired, only rebuilt.
+            if encoder:
+                _load_vec0(con)
             with con:
                 con.execute(f"CREATE VIRTUAL TABLE passages USING fts5(heading, body, aliases, tokenize='{ANALYZER}')")
                 con.execute("CREATE TABLE targets(id INTEGER PRIMARY KEY, citation TEXT NOT NULL UNIQUE, "
                             "path TEXT NOT NULL)")
                 con.execute("CREATE TABLE build(binding TEXT NOT NULL)")
+                if encoder:
+                    con.execute("CREATE VIRTUAL TABLE vectors USING "
+                                f"vec0(embedding float[{DIMENSIONS}] distance_metric=cosine)")
                 for number, (row, target) in enumerate(entries, 1):
                     con.execute("INSERT INTO targets VALUES(?, ?, ?)", (number, target[0], row[0]))
                     con.execute("INSERT INTO passages(rowid, heading, body, aliases) VALUES(?, ?, ?, ?)",
                                 (number, *row[-3:]))
+                    if encoder:
+                        con.execute("INSERT INTO vectors(rowid, embedding) VALUES(?, ?)",
+                                    (number, encoder.passage(*row[-3:-1])))
                 con.execute("INSERT INTO build VALUES(?)", (binding,))
         os.replace(temp, vault / SQLITE_SEARCH_DB)
     except sqlite3.Error as exc:
         raise KnowflakeError("index_unavailable", f"the sqlite search index could not be built: {exc}") from None
     finally:
         temp.unlink(missing_ok=True)
-    return SearchBuild(hashlib.sha256(binding.encode()).hexdigest(), "sqlite", ("text",), ANALYZER,
-                       len(inputs), len(entries))
+    return SearchBuild(hashlib.sha256(binding.encode()).hexdigest(), "sqlite",
+                       ("text", "hybrid") if encoder else ("text",), ANALYZER, len(inputs), len(entries))
 
 
 def _valid_input(name: str, item: object) -> bool:
@@ -174,8 +223,8 @@ def _valid_input(name: str, item: object) -> bool:
             and all(TABLE_PATH_RE.fullmatch(table) for table in item["tables"]))
 
 
-def _stored_inputs(con: sqlite3.Connection, identity: str | None) -> dict[str, dict]:
-    """The inputs the index is bound to. A damaged record is unavailable; an intact one of another
+def _stored_binding(con: sqlite3.Connection, identity: str | None) -> dict:
+    """What the index is bound to, with checked inputs. A damaged record is unavailable; an intact one of another
     format, backend, analyzer or bundle is stale."""
     damaged = KnowflakeError("index_unavailable", f"the sqlite search index has damaged build metadata; {REFRESH}")
     stale = KnowflakeError("stale_index", f"the sqlite search index is incompatible; {REFRESH}")
@@ -197,7 +246,17 @@ def _stored_inputs(con: sqlite3.Connection, identity: str | None) -> dict[str, d
         raise damaged
     if (binding["backend"], binding["analyzer"], bundle) != ("sqlite", ANALYZER, identity):
         raise stale
-    return inputs
+    return binding
+
+
+def _check_vectors(binding: dict) -> None:
+    """Only a hybrid search depends on the vectors; full text ignores them."""
+    if "vectors" not in binding:
+        raise KnowflakeError("index_unavailable", "the sqlite search index holds full text only; "
+                             "refresh it with the local model")
+    if binding["vectors"] != RECIPE:
+        raise KnowflakeError("stale_index", "the vectors were made with another model or preprocessing; "
+                             "refresh the sqlite search index with the local model")
 
 
 def _check_current(vault: Path, inputs: dict[str, dict]) -> None:
@@ -246,9 +305,58 @@ def _ranked(con: sqlite3.Connection, query: str, eligible: list[str], limit: int
     return rows[:limit]
 
 
+def _nearest(con: sqlite3.Connection, vector: bytes, scope: str, budget: int) -> list[str]:
+    """Citations by exact cosine distance over the eligible rows, ties by citation. vec0 cuts a tie
+    arbitrarily, so its answer counts only if it reaches past the last distance that is kept."""
+    for k in (min(budget + 1, KNN_LIMIT), KNN_LIMIT):
+        rows = con.execute(NEAREST, (vector, k, scope)).fetchall()
+        if len(rows) < k or len(rows) > budget and rows[-1][1] > rows[budget - 1][1]:
+            return [citation for citation, _ in rows[:budget]]
+    # A tie or limit beyond KNN_LIMIT: compare every eligible row, slower but still inside SQLite.
+    return [citation for citation, in con.execute(NEAREST_SCAN, (scope, vector, budget))]
+
+
+def fuse(lexical: list[str], vector: list[str]) -> list[str]:
+    """Reciprocal rank fusion of the whole union; ties by lexical rank, then citation."""
+    ranks = [{citation: rank for rank, citation in enumerate(branch, 1)} for branch in (lexical, vector)]
+    return sorted(ranks[0].keys() | ranks[1].keys(), key=lambda citation: (
+        -sum(1 / (60 + branch[citation]) for branch in ranks if citation in branch),
+        ranks[0].get(citation, float("inf")), citation))
+
+
+def _hybrid(con: sqlite3.Connection, query: str, vector: bytes, eligible: list[str], limit: int) -> list[tuple]:
+    """Rows as in `_ranked`. Literal identifiers are put first after fusion, before the limit."""
+    scope, budget = json.dumps(eligible), max(BRANCH, limit)
+    found = {row[0]: row[1:] for row in con.execute(SEARCH, (fts_query(query, False), scope, budget))}
+    lexical, nearest = list(found), _nearest(con, vector, scope, budget)
+    for citation in nearest:
+        if citation not in found:  # Nothing matched, so the snippet is the start of the passage.
+            found[citation] = con.execute(
+                "SELECT t.path, p.heading, p.body, p.aliases, substr(p.body, 1, 140) FROM targets t"
+                " JOIN passages p ON p.rowid = t.id WHERE t.citation = ?", (citation,)).fetchone()
+    order = fuse(lexical, nearest)
+    snippets = {citation: row[-1] for citation, row in found.items()}
+    if codes := exact_terms(query):
+        literal = [c for c in order if any(literal_match("\n".join(found[c][1:4]), code) for code in codes)]
+        words = " ".join(term for term in query.split() if re.search(r"\w", term) and not exact_terms(term))
+        # Another spelling of an identifier is neither a match nor marked as one.
+        worded = dict(con.execute(
+            "SELECT t.citation, snippet(passages, 1, '>>', '<<', '…', 16) FROM passages p"
+            " CROSS JOIN targets t ON t.id = p.rowid WHERE passages MATCH ?"
+            " AND t.citation IN (SELECT value FROM json_each(?))", (fts_query(words, False), json.dumps(order))))
+        snippets = {c: found[c][2][:140] for c in order} | worded
+        snippets |= {c: _literal_snippet(found[c][2], codes) for c in literal}
+        others = worded.keys() | set(nearest) if words else set()
+        order = literal + [c for c in order if c in others and c not in literal]
+    return [(c, *found[c][:2], snippets[c]) for c in order[:limit]]
+
+
 def search_sqlite(vault: Path, query: str, limit: int, show_all: bool, source_id: str | None,
-                  capture_id: str | None, history: bool) -> PassageSearchResult:
-    """Read-only full-text search over the refreshed index, scoped by the live source records."""
+                  capture_id: str | None, history: bool, mode: str = "text",
+                  model: str | Path | None = None) -> PassageSearchResult:
+    """Read-only search over the refreshed index, scoped by the live source records. Only `hybrid`
+    loads the model and the vector extension."""
+    check_mode(mode, model)
     require_complete(vault)
     identity = bundle_id(vault)
     if limit < 1:
@@ -262,7 +370,8 @@ def search_sqlite(vault: Path, query: str, limit: int, show_all: bool, source_id
         raise KnowflakeError("index_unavailable", f"no sqlite search index yet; {REFRESH}")
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            inputs = _stored_inputs(con, identity)
+            binding = _stored_binding(con, identity)
+            inputs = binding["inputs"]
             _check_current(vault, inputs)
             eligible = [
                 path for path, item in inputs.items()
@@ -270,7 +379,13 @@ def search_sqlite(vault: Path, query: str, limit: int, show_all: bool, source_id
                 and source_id in (None, item["source_id"])
                 and (item["capture_id"] == capture_id if capture_id is not None else
                      history or preferences.get(item["source_id"], item["capture_id"]) == item["capture_id"])]
-            rows = _ranked(con, query, eligible, limit)
+            if model is None:
+                rows = _ranked(con, query, eligible, limit)
+            else:
+                _check_vectors(binding)
+                vector = LocalE5(model).query(query)
+                _load_vec0(con)
+                rows = _hybrid(con, query, vector, eligible, limit)
     except sqlite3.Error as exc:
         raise KnowflakeError("index_unavailable", f"the sqlite search index is unreadable ({exc}); {REFRESH}") from None
     now = dt.datetime.now(dt.timezone.utc)
@@ -286,4 +401,4 @@ def search_sqlite(vault: Path, query: str, limit: int, show_all: bool, source_id
     warnings: tuple[str, ...] = ()
     if not hits and (source_id is not None or capture_id is not None):
         warnings = tuple(dict.fromkeys(w for path in eligible for w in captures.limits(vault / path)))
-    return PassageSearchResult(hits, warnings=warnings, backend="sqlite", mode="text", analyzer=ANALYZER)
+    return PassageSearchResult(hits, warnings=warnings, backend="sqlite", mode=mode, analyzer=ANALYZER)

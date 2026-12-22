@@ -19,6 +19,14 @@ classifiers = [
   "Topic :: Text Processing :: Markup :: Markdown",
 ]
 
+[project.optional-dependencies]
+sqlite-hybrid = [
+  "sqlite-vec==0.1.9",
+  "onnxruntime==1.32.0",
+  "tokenizers==0.23.3",
+  "numpy==2.5.5",
+]
+
 [project.urls]
 Homepage = "https://github.com/legout/knowflake"
 Changelog = "https://github.com/legout/knowflake/blob/main/CHANGELOG.md"

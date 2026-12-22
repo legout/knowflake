@@ -12,8 +12,8 @@ and constraints.
 | Command | Purpose |
 | --- | --- |
 | `init` | Create a bundle; optionally set `--language` and `--search-languages`. |
-| `index` | Rebuild Markdown directory indexes and the SQLite FTS5 index. `--backend sqlite` instead refreshes only the [optional passage index](#optional-sqlite-passage-search); `--json` needs `--backend`. |
-| `search` | Search the index; `--passages` returns sections, `--source-id ID` (with `--passages`) restricts hits to one source, `--capture-id ID` targets one capture whether preferred or not, `--history` includes every capture rather than each source's preferred one, `--json` emits one result, `--personal` includes personal notes, `--fts` uses raw FTS5 syntax, `--backend sqlite` (with `--passages`) searches the [optional passage index](#optional-sqlite-passage-search). |
+| `index` | Rebuild Markdown directory indexes and the SQLite FTS5 index. `--backend sqlite` instead refreshes only the [optional passage index](#optional-sqlite-passage-search), with `--model DIR` including vectors for [hybrid search](#hybrid-search); `--json` and `--model` need `--backend`. |
+| `search` | Search the index; `--passages` returns sections, `--source-id ID` (with `--passages`) restricts hits to one source, `--capture-id ID` targets one capture whether preferred or not, `--history` includes every capture rather than each source's preferred one, `--json` emits one result, `--personal` includes personal notes, `--fts` uses raw FTS5 syntax, `--backend sqlite` (with `--passages`) searches the [optional passage index](#optional-sqlite-passage-search), with `--mode hybrid --model DIR` also by [meaning](#hybrid-search). |
 | `eval` | Evaluate search ranking against a JSONL file of `q` and `gold` paths. |
 | `add`, `idea` | Create a dated note or draft idea. |
 | `capture` | Record a repeat-safe source snapshot. |
@@ -79,7 +79,7 @@ matches its binding. Leave a file of that name alone if it is not your
 Knowflake index.
 
 The search accepts the same source, capture, history, limit and `--all`
-options and adds `backend`, `mode` (`text`) and `analyzer` to the JSON result.
+options and adds `backend`, `mode` (`text` or `hybrid`) and `analyzer` to the JSON result.
 It covers structured captures only, never notes, pages, legacy captures or
 personal material, even with `--personal`. It treats the query as plain words:
 `--fts` is rejected, and there is no partial-word fallback. An identifier such as `102-IN-38`
@@ -88,13 +88,47 @@ Every search compares the indexed captures with their files.
 
 | Code | Meaning |
 | --- | --- |
-| `index_unavailable` | There is no readable index, its build metadata is damaged, or it could not be built. |
-| `stale_index` | A capture was added, changed or removed, or the index is incompatible. Refresh it. |
+| `index_unavailable` | There is no readable index, its build metadata is damaged, or it could not be built. For hybrid search also: the index has no vectors, or the packaged SQLite extension is missing or cannot be loaded. |
+| `stale_index` | A capture was added, changed or removed, or the index or its vectors are incompatible. Refresh it. |
+| `model_unavailable` | Hybrid only: no model directory was given, a model file is missing, the optional packages are not installed, or inference failed. |
+| `model_mismatch` | Hybrid only: a model file is not the supported one. |
 | `damaged_capture` | A capture no longer matches its binding. Repair the capture; a refresh fails too and keeps the previous index. |
 | `broken_preference` | As in the default passage search; a refresh does not help. |
 | `invalid_request` | The options cannot be combined, for example `--backend` without `--passages`. |
 
-Errors exit 1, without falling back to the default index.
+Errors exit 1, without falling back to the default index or to another mode.
+
+### Hybrid search
+
+```sh
+pip install "knowflake[sqlite-hybrid]"
+knowflake index --backend sqlite --model DIR
+knowflake search "how warm may it get in storage" --passages --backend sqlite --mode hybrid --model DIR
+```
+
+Hybrid search combines the full-text ranking with the exact cosine similarity
+of local multilingual E5-small embeddings. Both parts are in
+`search-sqlite.db`. Knowflake never downloads the model. Supply these two files of
+[`intfloat/multilingual-e5-small`](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3)
+at revision `614241f622f53c4eeff9890bdc4f31cfecc418b3` in `DIR`; their SHA-256 is checked
+on every use:
+
+- `tokenizer.json`
+- `onnx/model_qint8_avx512_vnni.onnx`
+
+The refresh encodes each passage on its own, so a large bundle takes a while.
+Repeat `--model DIR` on every refresh: one without it builds a full-text-only
+index. Only the first 192 tokens of a passage with its heading count for the
+similarity. Searching without `--mode hybrid` needs neither the model nor the
+optional packages, on either kind of index.
+
+Each search takes the best 25 eligible passages by text and by similarity, or
+as many as `--limit` if that is higher, and ranks them together. Passages that
+literally contain a requested identifier come first. A query of identifiers
+alone returns only those, and nothing if none is among the candidates; use the
+default `text` mode for an exhaustive identifier lookup. Similar passages
+appear for almost any other query, so a hit does not mean that the question
+is answered.
 
 ## Sharing check
 

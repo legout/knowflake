@@ -466,7 +466,8 @@ def review_state(stale_after: str, verified: str, now: dt.datetime) -> tuple[str
 def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
                   raw: bool, personal: bool, passages: bool, source_id: str | None = None,
                   capture_id: str | None = None, history: bool = False,
-                  backend: str | None = None) -> SearchResult:
+                  backend: str | None = None, mode: str | None = None,
+                  model: str | Path | None = None) -> SearchResult:
     """Passage search uses each source's preferred capture only, unless `history` includes all
     captures or `capture_id` targets one regardless of preference (D4, D12). An explicit `backend`
     answers from its own refreshed index, never from this one."""
@@ -475,7 +476,9 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
         check_backend(backend)
         if not passages or raw:
             raise KnowflakeError("invalid_request", "a backend needs passage search with plain terms, not raw FTS5")
-        return search_sqlite(vault, query, limit, show_all, source_id, capture_id, history)
+        return search_sqlite(vault, query, limit, show_all, source_id, capture_id, history, mode or "text", model)
+    if mode is not None or model is not None:
+        raise KnowflakeError("invalid_request", "mode and model need a backend")
     require_complete(vault)
     bundle_id(vault)  # An unsupported bundle record is reported, never searched around.
     if limit < 1:
@@ -562,10 +565,10 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
 def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
                raw: bool = False, personal: bool = False, passages: bool = False,
                source_id: str | None = None, capture_id: str | None = None, history: bool = False,
-               backend: str | None = None) -> int:
+               backend: str | None = None, mode: str | None = None, model: str | Path | None = None) -> int:
     try:
         result = search_bundle(vault, query, limit, show_all, raw, personal, passages, source_id,
-                               capture_id, history, backend)
+                               capture_id, history, backend, mode, model)
     except FileNotFoundError:
         print(f"[knowflake] No search index yet; an authorized `index` run creates it. Meanwhile: {grep_hint(vault, query)}")
         return 1
@@ -577,7 +580,7 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
         sys.exit(search_error(exc, vault, raw))
 
     if backend:
-        print(f"[knowflake] backend {backend}, full text ({vars(result)['analyzer']})")
+        print(f"[knowflake] backend {backend}, {'hybrid' if mode == 'hybrid' else 'full text'} ({vars(result)['analyzer']})")
     if result.fallback_unavailable:
         print("[knowflake] partial-word fallback unavailable: this SQLite or index has no FTS5 trigram; "
               "showing exact word matches only")
