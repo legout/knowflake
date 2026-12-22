@@ -398,7 +398,8 @@ uses only the models in its wheel; a missing or unusable model stops the
 conversion with `ocr_unavailable` instead of downloading. Recognized text is
 marked as OCR and never becomes a CSV or table row. Text that repeats the
 native text at the same place is dropped; a differing value is kept beside it
-and needs a second opinion. A letter or digit read into a plain solid shape
+and the page stays `partial`. Docling does not review such a page, so compare
+both readings with the original. A letter or digit read into a plain solid shape
 that cannot be one (a filled box or ellipse) is not given as text; a slim bar,
 which may be an `I` or a dash, is kept and reported as uncertain, and so is a
 reading where the pixels differ only faintly. Known limitation: a shape stored
