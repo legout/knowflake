@@ -1,10 +1,12 @@
 # knowflake-convert
 
-Inspect and analyse a local PDF offline before choosing how to convert it for
-[Knowflake](https://github.com/legout/knowflake). The report accounts for
-every physical page and states what could be observed on it. It does not
-write Markdown, render pages, run OCR or certify that a page is blank or
-fully transcribed. This package does not depend on Knowflake Core.
+Inspect, analyse, extract and convert a local PDF offline for
+[Knowflake](https://github.com/legout/knowflake). The inspection report
+accounts for every physical page and states what could be observed on it. It
+does not write Markdown, render pages, run OCR or certify that a page is blank
+or fully transcribed. [`convert`](#conversion) is a separate operation that
+needs the [`[cpu]` extra](#cpu-extra-cpu) and writes a Markdown reading copy.
+This package does not depend on Knowflake Core.
 
 Requires Python 3.12+. The only runtime dependency of the base install is
 [`pypdfium2`](https://github.com/pypdfium2-team/pypdfium2) (BSD-3-Clause and
@@ -21,8 +23,8 @@ from knowflake_convert import InspectionError, inspect_pdf
 report = inspect_pdf("manual.pdf")
 ```
 
-Only a local regular file is read. Neither interface creates files, follows
-links or uses the network. The report contains no path and no page text, but
+Only a local regular file is read. Inspection creates no files, follows no
+links and does not use the network. The report contains no path and no page text, but
 bookmark titles may be sensitive: keep reports with the input's audience.
 
 ## Report
@@ -252,16 +254,109 @@ whitespace-only bounded text; that does not prove the page has no text layer
 or no visible content (it may show scanned images, for example), and a
 completed stream does not certify that all visible content was captured.
 
+## Conversion
+
+`convert` turns one whole PDF into a new folder with a Markdown reading copy,
+on the local CPU and without network access. Install the
+[`[cpu]` extra](#cpu-extra-cpu) first; without it conversion stops with
+`cpu_unavailable`.
+
+```sh
+export ORT_DISABLE_TELEMETRY=1                       # see Telemetry below
+export DOCLING_ARTIFACTS_PATH=/path/to/docling-models  # only disputed pages need it
+knowflake-convert convert manual.pdf --output reading            # human summary
+knowflake-convert convert manual.pdf --output reading-2 --json   # the report as JSON
+knowflake-convert convert manual.pdf --output reading-3 --images # keep image regions
+```
+
+```python
+import os
+
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"  # before anything imports onnxruntime
+os.environ["DOCLING_ARTIFACTS_PATH"] = "/path/to/docling-models"
+
+from knowflake_convert import convert_pdf
+
+report = convert_pdf("manual.pdf", output="reading", images=False)
+```
+
+**Models.** Most pages need no Docling model. A page with a disputed table,
+reading order or value needs a second opinion from the layout and table models
+you [staged yourself](#cpu-extra-cpu). `DOCLING_ARTIFACTS_PATH`, Docling's own
+setting, names their directory (`$MODELS` below) and is read on each
+conversion. If it is unset, empty or names unusable models, such a page stops
+the whole conversion with `docling_unavailable`. The converter never searches
+a model cache or downloads anything. Stage the models, set the variable and
+run the same command again.
+
+**Output.** `output` must not exist yet, not even as an empty folder or a
+dangling link, and its parent must be an existing writable directory. The
+folder holds:
+
+| File | Content |
+| --- | --- |
+| `document.md` | reading copy with page markers; notices mark every known gap |
+| `mapping.json` | page coverage and locations in Knowflake Core's intake format |
+| `report.json` | status, engines, per-page issues, provenance and asset hashes |
+| `tables/NNNN.csv` | tables whose every cell could be verified |
+| `images/NNNN.png` | visible image regions, only with `--images` / `images=True` |
+
+Work happens in a private `.knowflake-convert-*` folder beside `output`. The
+finished folder is checked and moved into place in one step that never
+replaces an existing target, so `output` is either absent or complete. After a
+handled error or Ctrl-C the private folder is removed and the same path can be
+used again. A killed process can leave the private folder behind; delete it.
+The filesystem must support exclusive renames; one that does not (some network
+mounts) gives `output_unavailable`. Publication is tested on Linux only.
+
+**Results.** `ok` (exit 0) means every page is accounted for. `partial`
+(exit 1) still publishes the complete folder, but some content is unresolved
+or omitted: check the listed pages against the original. Neither status
+certifies the transcription. A fatal error (exit 1, `InspectionError` in
+Python) publishes nothing. Invalid CLI usage exits 2 and invalid Python
+arguments raise `ValueError`. Besides the input codes in [Results](#results),
+the error codes are:
+
+| Code | Meaning |
+| --- | --- |
+| `unsupported_input` | an attachment was reported, or that check could not complete |
+| `cpu_unavailable` | the `[cpu]` extra is missing or incomplete |
+| `ocr_unavailable` | RapidOCR's local models are missing or unusable |
+| `docling_unavailable` | a page needs Docling models that are not available |
+| `docling_failed` | a required second opinion returned no result |
+| `no_usable_content` | no page has usable text or requested image content |
+| `output_unavailable` | the target exists or cannot be created there |
+| `conversion_failed` | anything else, including a failed write |
+
+With `--json` stdout holds one object: the report, or
+`{"schema_version": 1, "kind": "pdf_conversion", "status": "error", "code": "…"}`.
+Otherwise it shows the status, page counts and the pages with each issue;
+errors go to stderr. If the result cannot be printed after publication, the
+command exits 1 and the folder stays valid; read `report.json` instead.
+
+**Sensitivity.** The folder holds the document's text and, on request, its
+images. Give it, including the report, the same access restrictions as the
+original; it is created with your normal file permissions. `--images`
+authorizes only pictures of what the pages show, no other files. The CLI's own
+messages contain no paths or page text. In Python, the engines' log records can
+contain both: they are not printed by default, but reach any logging handlers
+your application configures.
+
+**Intake into Knowflake.** Conversion never writes to a knowledge base.
+Install Core separately and pass it the original PDF, `document.md`,
+`mapping.json` and an explicit list of the assets you authorize. Core needs
+neither this package, the models nor `report.json`.
+
 ## CPU extra (`[cpu]`)
 
 The optional `cpu` extra installs the engines for local CPU conversion:
 LiteParse, pdfplumber, RapidOCR, ONNX Runtime (CPU) and Docling, plus, on
 Linux only, the CPU builds `torch==2.16.0+cpu` and `torchvision==0.29.2+cpu`
 so that no NVIDIA/CUDA wheels are pulled in. The base install above does not
-change. The extra only provides the engines: no `convert` command exists yet.
+change. Only [conversion](#conversion) uses these engines.
 
-**Attachments (staged conversion).** Before any other parser sees the
-snapshot, the staged digital conversion asks PDFium for the document's
+**Attachments.** Before any other parser sees the
+snapshot, the conversion asks PDFium for the document's
 attachment count and every page's annotation subtypes. It refuses with
 `unsupported_input`, writing nothing, when PDFium reports an attachment or a
 `FileAttachment` annotation, or when either check cannot complete (including
@@ -274,7 +369,7 @@ a sanitizer or isolation boundary; do not use it where policy requires proof
 of attachment absence or forbids such internal reads. A report describes page
 coverage only and does not certify the input.
 
-**Visible image content (staged conversion).** RapidOCR reads the rendered
+**Visible image content.** RapidOCR reads the rendered
 image regions of a page, or the whole page when it has no native text. It
 uses only the models in its wheel; a missing or unusable model stops the
 conversion with `ocr_unavailable` instead of downloading. Recognized text is
@@ -342,8 +437,15 @@ hf download docling-project/docling-models \
   --local-dir "$MODELS/docling-project--docling-models"
 ```
 
-`hf` is installed by the extra (huggingface-hub). Use the staged models with
-this tested configuration (Docling 2.159.1):
+`hf` is installed by the extra (huggingface-hub). For conversion, set
+`DOCLING_ARTIFACTS_PATH` to that directory:
+
+```sh
+export DOCLING_ARTIFACTS_PATH="$MODELS"
+```
+
+To check the staged models with Docling directly, use this tested
+configuration (Docling 2.159.1):
 
 ```python
 from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions

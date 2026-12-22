@@ -1,14 +1,17 @@
-"""Command line: ``knowflake-convert {inspect,analyze} FILE [--json]`` and
-``knowflake-convert extract FILE [--pages LIST] [--characters] [--json | --jsonl]``."""
+"""Command line: ``knowflake-convert {inspect,analyze} FILE [--json]``,
+``knowflake-convert extract FILE [--pages LIST] [--characters] [--json | --jsonl]`` and
+``knowflake-convert convert FILE --output DIR [--images] [--json]``."""
 
 import argparse
 import json
 import os
 import re
 import sys
+import warnings
 from typing import NoReturn
 
 from .analysis import analyze_pdf
+from .conversion import convert_pdf
 from .extraction import extract_pdf
 from .inspection import REMEDIES, InspectionError, inspect_pdf
 
@@ -18,7 +21,7 @@ _HEADER = ("schema_version", "kind", "source_sha256", "page_count", "selected_pa
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="knowflake-convert", description="Inspect local PDFs offline.")
+    parser = argparse.ArgumentParser(prog="knowflake-convert", description="Inspect, extract and convert local PDFs offline.")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="report physical pages and observations of one local PDF")
     inspect.add_argument("file", help="local PDF file")
@@ -35,11 +38,18 @@ def main(argv=None):
     modes = extract.add_mutually_exclusive_group()
     modes.add_argument("--json", action="store_true", help="print the result as one JSON object")
     modes.add_argument("--jsonl", action="store_true", help="print header, page and summary records, one per line")
+    convert = commands.add_parser("convert", help="write a portable reading copy of one local PDF to a new folder")
+    convert.add_argument("file", help="local PDF file")
+    convert.error = lambda message: _usage_error(convert, message)
+    convert.add_argument("--output", required=True, metavar="DIR", help="new folder in an existing directory")
+    convert.add_argument("--images", action="store_true", help="keep PNG renderings of visible image regions")
+    convert.add_argument("--json", action="store_true", help="print the report as one JSON object")
     args, extra = parser.parse_known_args(argv)
-    if args.command == "extract":
+    if args.command in ("extract", "convert"):
+        command, run = (extract, _extract) if args.command == "extract" else (convert, _convert)
         if extra:  # e.g. a shell glob matching two files; never echo the strings
-            extract.error("unrecognized arguments")
-        return _extract(args, extract)
+            command.error("unrecognized arguments")
+        return run(args, command)
     if extra:
         parser.error("unrecognized arguments: " + " ".join(extra))
 
@@ -124,9 +134,37 @@ def _extract(args, parser):
     return 1
 
 
+def _convert(args, _):
+    warnings.simplefilter("ignore")  # engine warnings would print install paths
+    report = None
+    try:
+        try:
+            report = convert_pdf(args.file, output=args.output, images=args.images)
+        except InspectionError as error:
+            if args.json:
+                _write(json.dumps({"schema_version": 1, "kind": "pdf_conversion", "status": "error",
+                                   "code": error.code}) + "\n")
+            else:
+                print(f"error: {error.code}: {REMEDIES[error.code]}", file=sys.stderr)
+            return 1
+        _write((json.dumps(report) if args.json else conversion_summary(report)) + "\n")
+    except KeyboardInterrupt:
+        _discard_stdout()
+        print("error: interrupted: conversion stopped; if the output folder exists it is complete, otherwise re-run",
+              file=sys.stderr)
+        return 1
+    except _OutputFailed:
+        _discard_stdout()
+        print("error: output_failed: the result could not be printed"
+              + ("; the output folder is complete" if report else ""), file=sys.stderr)
+        return 1
+    return 0 if report["status"] == "ok" else 1
+
+
 def _discard_stdout():
     """Pending buffered bytes go to the null device when Python flushes stdout at shutdown."""
-    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    if sys.stdout is not None:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def _stream(args, parser, stream):
@@ -174,7 +212,7 @@ def _write(text):
     try:
         sys.stdout.write(text)
         sys.stdout.flush()
-    except OSError as error:
+    except (OSError, AttributeError) as error:  # sys.stdout is None when the caller closed it
         raise _OutputFailed from error
 
 
@@ -187,6 +225,25 @@ def extraction_summary(document, result):
         f"no native text: {result['no_native_text_count']}",
         "issues: " + (", ".join(result["issues"]) or "none"),
     ])
+
+
+def conversion_summary(report):
+    pages = report["pages"]
+    statuses = [p["status"] for p in pages]
+    lines = [
+        f"status: {report['status']}",
+        f"pages: {report['page_count']} physical, "
+        + ", ".join(f"{statuses.count(status)} {status}" for status in dict.fromkeys(statuses)),
+    ]
+    issues = sorted({issue for p in pages for issue in p["issues"]})
+    lines.append(f"issues: {len(issues) or 'none'}")
+    for issue in issues:
+        lines.append(f"  {issue}: {_ranges([p['pdf_page'] for p in pages if issue in p['issues']])}")
+    if report["status"] != "ok":
+        lines.append("remedy: compare the listed pages with the original; notices in document.md mark each gap")
+        if "visual_content_omitted" in issues:
+            lines.append("remedy: convert to a new folder with --images to keep the omitted image content")
+    return "\n".join(lines)
 
 
 def summary(report):

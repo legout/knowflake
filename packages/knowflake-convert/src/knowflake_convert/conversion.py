@@ -1,4 +1,4 @@
-"""Reading copy of one PDF snapshot in private staging (Spec 0006 C1-C6, Plan steps 2-5).
+"""Reading copy of one PDF snapshot, staged privately and published as one folder (Spec 0006 C1-C6).
 
 PDFium supplies the page inventory and the native text of record; LiteParse (OCR off) supplies layout
 blocks. Its blocks are used only after their page identity, text and order are checked against PDFium;
@@ -8,10 +8,15 @@ images is recognized locally and kept apart from native text; crops are written 
 
 import contextlib
 import csv
+import ctypes
 import hashlib
 import io
 import json
+import logging
+import os
 import re
+import sys
+import tempfile
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -46,13 +51,106 @@ _ORDER_SLACK = 0.5  # points a following block's top may sit above the previous 
 _INLINE = re.compile(r"([\\`*_\[\]<>&|~])")
 _LINE_START = re.compile(r"[#>+=-]")
 _ORDERED = re.compile(r"\d+(?=[.)](?:\s|$))")  # digits of an ordered-list marker, not of a decimal value
+_ENGINE_LOGGERS = ("docling", "docling_core", "docling_ibm_models", "docling_parse", "pdfminer", "pdfplumber")
+_SILENT = logging.NullHandler()
+
+
+def convert_pdf(source, *, output, images=False):
+    """Convert a local PDF into the new folder ``output`` and return its report dictionary.
+
+    The folder appears only when it is complete; an existing target is never replaced. ``images`` also keeps
+    PNG renderings of the visible image regions. Docling models come only from DOCLING_ARTIFACTS_PATH."""
+    if not isinstance(images, bool):
+        raise ValueError("images must be a boolean")
+    try:
+        os.fspath(source)
+        target = Path(output)
+    except TypeError:
+        raise ValueError("source and output must be paths") from None
+    for name in _ENGINE_LOGGERS:  # without logging set up, Python would print their records (text, paths) to stderr
+        logging.getLogger(name).addHandler(_SILENT)
+    try:
+        _require_free(target)
+        with tempfile.TemporaryDirectory(prefix=".knowflake-convert-", dir=target.parent,
+                                         ignore_cleanup_errors=True) as private:
+            staging = Path(private) / "output"  # its own folder: published with ordinary permissions
+            staging.mkdir()
+            # Read here, not from Docling's settings: those are fixed at import and turn "" into the current directory.
+            stage_pdf(source, staging, artifacts_path=os.environ.get("DOCLING_ARTIFACTS_PATH") or None, images=images)
+            report = _validated(staging)
+            _publish(staging, target)
+        return report
+    except InspectionError:
+        raise
+    except OSError:
+        raise InspectionError("output_unavailable") from None
+    except Exception:
+        raise InspectionError("conversion_failed") from None
+
+
+def _require_free(target):
+    try:
+        target.lstat()  # a dangling link is an existing target too
+    except FileNotFoundError:
+        return
+    except ValueError:  # a name the OS cannot represent, e.g. with NUL
+        pass
+    raise InspectionError("output_unavailable")
+
+
+def _validated(staging):
+    """The report as written, once all staged files, byte ranges, pages and references agree."""
+    document = (staging / "document.md").read_bytes()
+    mapping, report = (json.loads((staging / name).read_bytes()) for name in ("mapping.json", "report.json"))
+    items, coverage, assets = mapping["items"], mapping["coverage"], report["assets"]
+    numbers = list(range(1, report["page_count"] + 1))
+    paths = [asset["path"] for asset in assets]
+    files = sorted(p.relative_to(staging).as_posix() for p in staging.rglob("*") if not p.is_dir())
+    located = [(item["byte_range"], item["locations"][0]["pdf_page"]) for item in items if "byte_range" in item]
+    if (files != sorted(["document.md", "mapping.json", "report.json", *paths])
+            or [item["path"] for item in items if "path" in item] != paths
+            or any(hashlib.sha256((staging / a["path"]).read_bytes()).hexdigest() != a["sha256"] for a in assets)
+            or mapping["original_sha256"] != report["source_sha256"]
+            or coverage["page_count"] != report["page_count"]
+            or any([p["pdf_page"] for p in pages] != numbers for pages in (coverage["pages"], report["pages"]))
+            or located != [(b["byte_range"], p["pdf_page"]) for p in report["pages"] for b in p["blocks"]]):
+        raise ValueError("inconsistent conversion output")
+    previous = 0
+    for (start, end), _ in located:
+        if not previous <= start < end <= len(document):
+            raise ValueError("invalid byte range")
+        document[start:end].decode("utf-8")
+        previous = end
+    for item in items:
+        if item["kind"] == "figure" and f"]({item['path']})".encode() not in document[slice(*item["byte_range"])]:
+            raise ValueError("figure without its embed")
+        if item["kind"] == "table":
+            with (staging / item["path"]).open(encoding="utf-8", newline="") as table:
+                if [row["row"] for row in item["rows"]] != list(range(1, sum(1 for _ in csv.reader(table)))):
+                    raise ValueError("table rows do not match its file")
+    return report
+
+
+def _publish(staging, target):
+    """Move the folder in one step that fails if ``target`` exists; POSIX rename would replace an empty directory."""
+    if os.name == "nt":
+        os.rename(staging, target)  # never replaces on Windows
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(staging), os.fsencode(target)
+    if sys.platform == "darwin":
+        failed = libc.renamex_np(old, new, 4)  # RENAME_EXCL
+    else:
+        failed = libc.renameat2(-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    if failed:  # also where the filesystem has no exclusive rename: refuse rather than risk replacing
+        raise OSError(ctypes.get_errno(), "not published")
 
 
 def stage_pdf(source, staging_directory, *, artifacts_path=None, images=False):
     """Write document.md, mapping.json and report.json for ``source`` into an existing private directory.
 
     ``artifacts_path`` is the local directory of staged Docling layout and table models; it is read only
-    when a page needs a second opinion (internal, not a public setting). ``images`` also writes and embeds
+    when a page needs a second opinion. ``images`` also writes and embeds
     PNG renderings of the visible image regions."""
     if not isinstance(images, bool):
         raise ValueError("images must be a boolean")

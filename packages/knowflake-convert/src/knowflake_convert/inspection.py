@@ -20,8 +20,9 @@ REMEDIES = {
     "conversion_failed": "the conversion could not complete; re-run on the intended original",
     "no_usable_content": "no page holds usable text or requested visual evidence; nothing could be converted",
     "ocr_unavailable": "a page needs OCR; reinstall knowflake-convert[cpu] with the local RapidOCR models and re-run",
-    "docling_unavailable": "a page needs a second opinion; stage the local Docling layout and table models and re-run",
+    "docling_unavailable": "a page needs a second opinion; stage the local Docling layout and table models, point DOCLING_ARTIFACTS_PATH at them and re-run",
     "docling_failed": "the local Docling second opinion returned no result; re-run on the intended original",
+    "output_unavailable": "name a new folder in an existing, writable directory on a local filesystem; existing targets are never replaced",
 }
 
 _OBSERVATIONS = ("native_chars", "images", "paths", "widgets", "rotation", "page_label")

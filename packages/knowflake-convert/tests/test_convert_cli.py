@@ -1,0 +1,244 @@
+"""Real command-line conversion, diagnostics and atomic publication."""
+
+import json
+import os
+import resource
+import selectors
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+from test_conversion import line, make_pdf
+from test_conversion_tables import grid
+from test_conversion_visual import scanned_pdf
+
+# Inject only public third-party boundaries; the command and filesystem stay real.
+INJECT = r'''
+import builtins
+import sys
+mode = sys.argv.pop(1)
+if mode == 'missing_extra':
+    original = builtins.__import__
+    def importing(name, *args, **kwargs):
+        if name == 'liteparse' or name.startswith('liteparse.'):
+            raise ImportError('PRIVATE_BACKEND_MARKER')
+        return original(name, *args, **kwargs)
+    builtins.__import__ = importing
+elif mode == 'partial':
+    from rapidocr import RapidOCR
+    from rapidocr.utils.output import RapidOCROutput
+    RapidOCR.__init__ = lambda *args, **kwargs: None
+    RapidOCR.__call__ = lambda *args, **kwargs: RapidOCROutput()
+elif mode == 'interrupt':
+    from liteparse import LiteParse
+    original_parse = LiteParse.parse_batches
+    def pause(self, *args, **kwargs):
+        sys.stderr.write('READY\n')
+        sys.stderr.flush()
+        sys.stdin.buffer.read(1)
+        yield from original_parse(self, *args, **kwargs)
+    LiteParse.parse_batches = pause
+from knowflake_convert.cli import main
+sys.exit(main())
+'''
+
+
+class ConvertCliTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / 'PRIVATE_SOURCE.pdf'
+        self.output = self.root / 'reading'
+        self.source.write_bytes(make_pdf([line(r'Ma\337: 10 \265m repeat repeat', 20, 160)]))
+
+    def command(self, *args, inject=None):
+        prefix = ['knowflake-convert'] if inject is None else [sys.executable, '-c', INJECT, inject]
+        return [*prefix, 'convert', str(self.source), '--output', str(self.output), *args]
+
+    def cli(self, *args, inject=None, stdout=subprocess.PIPE, preexec_fn=None):
+        return subprocess.run(self.command(*args, inject=inject), cwd=self.root, stdout=stdout,
+                              stderr=subprocess.PIPE, text=True, timeout=60, preexec_fn=preexec_fn)
+
+    @staticmethod
+    def close_process(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+
+    def assert_private(self, text):
+        for secret in (str(self.root), 'PRIVATE_SOURCE', 'PRIVATE_BACKEND_MARKER', 'Maß', 'repeat repeat'):
+            self.assertNotIn(secret, text)
+        self.assertNotIn('Traceback', text)
+
+    def assert_report(self, report, status):
+        persisted = json.loads((self.output / 'report.json').read_text(encoding='utf-8'))
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(report, persisted)
+        self.assertEqual((report['schema_version'], report['kind'], report['status']), (1, 'pdf_conversion', status))
+        self.assertEqual(mapping['coverage']['page_count'], 1)
+        self.assertTrue(document)
+        self.assertNotIn(str(self.root), json.dumps(report))
+        return document, mapping
+
+    def test_baseline_inspect_command_accepts_fixture(self):
+        result = subprocess.run(['knowflake-convert', 'inspect', str(self.source), '--json'], cwd=self.root,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['page_count'], 1)
+        self.assertFalse(self.output.exists())
+
+    def test_json_success_and_human_summary(self):
+        result = self.cli('--json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        document, _ = self.assert_report(report, 'ok')
+        self.assertIn('Maß', document)
+        self.assertIn('10 µm', document)
+        self.assertIn('repeat repeat', document)
+        self.assert_private(result.stderr)
+        self.output.rename(self.root / 'first')
+        human = self.cli()
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertIn('ok', human.stdout.lower())
+        self.assertIn('1', human.stdout)
+        self.assert_private(human.stdout + human.stderr)
+        self.assertTrue((self.output / 'report.json').is_file())
+
+    def test_partial_graphic_is_published_and_visible_as_gap(self):
+        image = Image.new('RGB', (1200, 360), 'white')
+        ImageDraw.Draw(image).rectangle((100, 40, 1100, 320), fill='blue')
+        self.source.write_bytes(scanned_pdf(image))
+        result = self.cli('--json', inject='partial')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        document, mapping = self.assert_report(report, 'partial')
+        self.assertIn('Running header', document)
+        self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
+        self.assertTrue(report['pages'][0]['issues'])
+        self.assertNotRegex(document, r'!\[[^]]*\]\(')
+        self.assertFalse((self.output / 'images').exists())
+        self.assert_private(result.stderr)
+        self.output.rename(self.root / 'partial-json')
+        human = self.cli(inject='partial')
+        self.assertEqual(human.returncode, 1, human.stderr)
+        self.assertIn('partial', human.stdout.lower())
+        self.assert_private(human.stdout + human.stderr)
+
+    def test_images_flag_authorizes_a_portable_graphic(self):
+        image = Image.new('RGB', (1200, 360), 'white')
+        ImageDraw.Draw(image).rectangle((100, 40, 1100, 320), fill='blue')
+        self.source.write_bytes(scanned_pdf(image, b'q 180 0 0 90 10 60 cm /Im1 Do Q'))
+        result = self.cli('--images', '--json', inject='partial')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        document, mapping = self.assert_report(report, 'ok')
+        self.assertEqual(mapping['coverage']['pages'][0]['status'], 'visual_only')
+        self.assertIn('images/0001.png', document)
+        self.assertTrue((self.output / 'images/0001.png').is_file())
+
+    def test_invalid_source_and_missing_extra_error_envelopes(self):
+        for mode, code in (('invalid_source', 'invalid_pdf'), ('missing_extra', 'cpu_unavailable')):
+            with self.subTest(mode=mode):
+                original = self.source.read_bytes()
+                if mode == 'invalid_source':
+                    self.source.write_bytes(b'not a PDF')
+                before = set(self.root.iterdir())
+                result = self.cli('--json', inject='missing_extra' if mode == 'missing_extra' else None)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stdout), {'schema_version': 1, 'kind': 'pdf_conversion',
+                                                             'status': 'error', 'code': code})
+                self.assert_private(result.stderr)
+                self.assertEqual(set(self.root.iterdir()), before)
+                self.assertFalse(self.output.exists())
+                self.source.write_bytes(original)
+
+    def test_required_late_model_missing_then_easy_retry(self):
+        self.source.write_bytes(make_pdf([line('First easy page', 20, 160),
+                                          line('Second easy page', 20, 160),
+                                          grid(variant='missing_parent')]))
+        before = set(self.root.iterdir())
+        result = self.cli('--json')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), {'schema_version': 1, 'kind': 'pdf_conversion',
+                                                     'status': 'error', 'code': 'docling_unavailable'})
+        self.assert_private(result.stderr)
+        self.assertEqual(set(self.root.iterdir()), before)
+        self.assertFalse(self.output.exists())
+        self.source.write_bytes(make_pdf([line('Easy retry page', 20, 160)]))
+        retry = self.cli('--json')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        document, _ = self.assert_report(json.loads(retry.stdout), 'ok')
+        self.assertIn('Easy retry page', document)
+
+    def test_invalid_usage_is_not_an_unknown_command(self):
+        for args in (('--unknown-option',), ('--images=bad',), ('extra-argument',)):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('usage:', result.stderr.lower())
+                self.assertNotIn('invalid choice', result.stderr.lower())
+                self.assert_private(result.stdout + result.stderr)
+                self.assertFalse(self.output.exists())
+
+    def test_interruption_during_processing_and_retry_same_path(self):
+        before = set(self.root.iterdir())
+        proc = subprocess.Popen(self.command('--json', inject='interrupt'), cwd=self.root,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.close_process, proc)
+        self.assertIsNotNone(proc.stderr)
+        assert proc.stderr is not None
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stderr, selectors.EVENT_READ)
+            self.assertTrue(selector.select(timeout=30), 'conversion did not reach the paused parser')
+            self.assertEqual(proc.stderr.readline(), b'READY\n')
+        self.assertFalse(self.output.exists())
+        proc.send_signal(signal.SIGINT)
+        _, stderr = proc.communicate(timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assert_private(stderr.decode())
+        self.assertFalse(self.output.exists())
+        self.assertEqual(set(self.root.iterdir()), before)
+        retry = self.cli('--json')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assert_report(json.loads(retry.stdout), 'ok')
+
+    def test_broken_stdout_does_not_remove_published_folder(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = self.cli('--json', stdout=write_fd)
+        finally:
+            os.close(write_fd)
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_private(result.stderr)
+        self.assertTrue((self.output / 'report.json').is_file(), 'published report is missing')
+        report = json.loads((self.output / 'report.json').read_text(encoding='utf-8'))
+        self.assert_report(report, 'ok')
+
+    def test_write_failure_cleans_staging_and_allows_retry(self):
+        def limit_writes():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1, 1))
+
+        before = set(self.root.iterdir())
+        failed = self.cli('--json', preexec_fn=limit_writes)
+        self.assertEqual(failed.returncode, 1)
+        error = json.loads(failed.stdout)
+        self.assertIn(error['code'], ('conversion_failed', 'output_unavailable'))
+        self.assertEqual(set(error), {'schema_version', 'kind', 'status', 'code'})
+        self.assert_private(failed.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(set(self.root.iterdir()), before)
+        retry = self.cli('--json')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assert_report(json.loads(retry.stdout), 'ok')
+
+
+if __name__ == '__main__':
+    unittest.main()
