@@ -211,12 +211,14 @@ class Bundle:
         with write_lock(self._root):
             return rebuild_index(self._root)
 
-    def refresh_search(self, *, backend: str) -> SearchBuild:
+    def refresh_search(self, *, backend: str, model: str | Path | None = None) -> SearchBuild:
         """Build or replace the optional local passage index from the completed structured captures.
+        `model` names the local E5-small directory and adds vectors for hybrid search; without it the
+        new index is full text only. Nothing is downloaded.
         A failed refresh keeps the previous one; `search(..., passages=True, backend=...)` reads it."""
         check_backend(backend)
         with write_lock(self._root):
-            return refresh_sqlite(self._root)
+            return refresh_sqlite(self._root, model)
 
     @staticmethod
     def _source_path(source: str) -> Path:
@@ -309,14 +311,16 @@ class Bundle:
     def search(self, query: str, *, limit: int = 5, show_all: bool = False,
                raw: bool = False, personal: bool = False, passages: bool = False,
                source_id: str | None = None, capture_id: str | None = None,
-               history: bool = False, backend: str | None = None) -> SearchResult:
+               history: bool = False, backend: str | None = None, mode: str | None = None,
+               model: str | Path | None = None) -> SearchResult:
         """`source_id` restricts passage hits to one source and requires `passages=True`. Passage
         search covers each source's preferred capture only; `history=True` includes all captures and
         `capture_id` targets one regardless of preference. Neither widens private scope or `show_all`.
         `backend="sqlite"` searches the index of `refresh_search` instead, structured captures only, and
-        raises `stale_index` once those captures changed; a promotion alone needs no refresh."""
+        raises `stale_index` once those captures changed; a promotion alone needs no refresh.
+        `mode` is "text" by default; "hybrid" also ranks by the vectors and needs the local `model` directory."""
         return search_bundle(self._root, query, limit, show_all, raw, personal, passages, source_id,
-                             capture_id, history, backend)
+                             capture_id, history, backend, mode, model)
 
     def sources(self) -> list[SourceInfo]:
         """Every visible source with its captures, edition labels, coverage, archive state and preference."""
