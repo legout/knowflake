@@ -196,8 +196,9 @@ class VisualConversionTests(unittest.TestCase):
         from rapidocr import RapidOCR
 
         self.coincident_source('-6')
-        with mock.patch.object(RapidOCR, '__call__', autospec=True,
-                               side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])) as recognize:
+        with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+              mock.patch.object(RapidOCR, '__call__', autospec=True,
+                                side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])) as recognize):
             self.convert(check_review=1)
         self.assertTrue(recognize.called)
         document, mapping, report = self.outputs()
@@ -206,6 +207,42 @@ class VisualConversionTests(unittest.TestCase):
         self.assertEqual(page['second_pass'], 'unresolved')
         self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
         self.assertTrue(page['second_pass_reasons'])
+
+        image = Image.new('RGB', (1200, 360), 'white')
+        font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 74)
+        ImageDraw.Draw(image).text((40, 35), 'State: OFF', font=font, fill='black')
+        content = (b'q 180 0 0 90 10 60 cm /Im1 Do Q '
+                   b'BT /F1 11.1 Tf 3 Tr 16 124 Td (State: ON) Tj ET')
+        self.source.write_bytes(scanned_pdf(image, content))
+        with pypdfium2.PdfDocument(self.source) as pdf:
+            page = pdf[0]
+            textpage = page.get_textpage()
+            self.assertEqual(textpage.get_text_bounded().strip(), 'State: ON')
+            native_box = textpage.get_charbox(0)
+            rendered = page.render(scale=4).to_pil().convert('RGB')
+            boxes = controlled_lines(['State: OFF'])(None, rendered).boxes
+            assert boxes is not None
+            ocr_box = boxes[0]
+            self.assertLess(ocr_box[0][0], native_box[2] * 4)
+            self.assertGreater(ocr_box[2][0], native_box[0] * 4)
+            self.assertLess(ocr_box[0][1], (200 - native_box[1]) * 4)
+            self.assertGreater(ocr_box[2][1], (200 - native_box[3]) * 4)
+            textpage.close()
+            page.close()
+        self.stage = self.root / 'second-stage'
+        self.stage.mkdir()
+        with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+              mock.patch.object(RapidOCR, '__call__', autospec=True,
+                                side_effect=controlled_lines(['State: OFF']))):
+            self.convert(check_review=1)
+        document, mapping, report = self.outputs()
+        self.assertIn('State: ON', document.decode('utf-8'))
+        self.assertIn('State: OFF', document.decode('utf-8'))
+        self.assertEqual(report['pages'][0]['second_pass'], 'unresolved')
+        self.assertTrue(report['pages'][0]['second_pass_reasons'])
+        self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
+        self.assertEqual(report['status'], 'partial')
+        self.assertIn('differs from the native text', document.decode('utf-8'))
 
     def test_ocr_only_table_has_no_csv_or_row_claims(self):
         from rapidocr import RapidOCR
@@ -316,7 +353,8 @@ class VisualConversionTests(unittest.TestCase):
         image = Image.new('RGB', (1200, 360), 'white')
         ImageDraw.Draw(image).rectangle((100, 40, 1100, 320), fill='blue')
         self.source.write_bytes(scanned_pdf(image, b'q 180 0 0 90 10 60 cm /Im1 Do Q'))
-        with mock.patch.object(RapidOCR, '__call__', return_value=RapidOCROutput()):
+        with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+              mock.patch.object(RapidOCR, '__call__', return_value=RapidOCROutput())):
             self.convert(images=True)
         document, mapping, report = self.outputs()
         self.assertEqual(mapping['coverage']['pages'][0]['status'], 'visual_only')
@@ -325,6 +363,8 @@ class VisualConversionTests(unittest.TestCase):
         self.assertEqual(figures[0]['locations'], [{'pdf_page': 1}])
         self.assertIn(b'images/', document[slice(*figures[0]['byte_range'])])
         self.assertTrue(report['assets'])
+        self.assertEqual(report['pages'][0]['issues'], ['no_native_text'])
+        self.assertEqual(report['status'], 'ok')
 
     def test_entirely_unusable_nonblank_input_is_fatal(self):
         from rapidocr import RapidOCR
