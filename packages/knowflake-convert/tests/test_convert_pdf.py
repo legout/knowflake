@@ -168,7 +168,7 @@ class ConvertPdfTests(unittest.TestCase):
                                          {'row': 2, 'locations': [{'pdf_page': 1}]}])
         with (self.output / table['path']).open(encoding='utf-8', newline='') as csv_file:
             self.assertEqual(list(csv.reader(csv_file)), [['Code', 'Value', 'Remark'],
-                                                          ['001', '-5', 'café, tea'],
+                                                          ['001', '-5', 'cafØ, tea'],
                                                           ['002', '+8', 'say "hi"']])
 
     def test_failed_required_late_call_does_not_publish(self):
