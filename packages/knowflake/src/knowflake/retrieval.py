@@ -15,8 +15,10 @@ from pathlib import Path
 
 from .common import (
     INTAKE_MARKER,
+    SHA256_RE,
     SQLITE_SEARCH_DB,
     STRUCTURED_HEAD_RE,
+    UUID_RE,
     KnowflakeError,
     StructuredCapture,
     bundle_id,
@@ -44,6 +46,8 @@ from .index import (
 FORMAT = 1  # Raise when stored targets or their search representation change.
 ANALYZER = "porter unicode61"
 REFRESH = 'run `index --backend sqlite` or Bundle.refresh_search(backend="sqlite")'
+# Bundle-local table names as `stored_table` accepts them, and openable: no NUL or lone surrogate.
+TABLE_PATH_RE = re.compile(r"(?!\.)[^/\\\0\ud800-\udfff]+(?:/(?!\.)[^/\\\0\ud800-\udfff]+)*")
 # The FTS index drives the join; eligibility applies before the limit, ties follow the citation.
 SEARCH = (
     "SELECT t.citation, t.path, p.heading, p.body, p.aliases, snippet(passages, 1, '>>', '<<', '…', 16)"
@@ -159,6 +163,43 @@ def refresh_sqlite(vault: Path) -> SearchBuild:
                        len(inputs), len(entries))
 
 
+def _valid_input(name: str, item: object) -> bool:
+    """The fields `refresh_sqlite` records per capture; freshness and eligibility rely on them."""
+    if not isinstance(item, dict) or not isinstance(item.get("tables"), dict):
+        return False
+    digests = (item.get("capture"), item.get("companion"), *item["tables"].values())
+    return (all(isinstance(item.get(key), str) for key in ("capture_id", "source_id", "status"))
+            and item["capture_id"] == Path(name).parent.name
+            and all(isinstance(digest, str) and SHA256_RE.fullmatch(digest) for digest in digests)
+            and all(TABLE_PATH_RE.fullmatch(table) for table in item["tables"]))
+
+
+def _stored_inputs(con: sqlite3.Connection, identity: str | None) -> dict[str, dict]:
+    """The inputs the index is bound to. A damaged record is unavailable; an intact one of another
+    format, backend, analyzer or bundle is stale."""
+    damaged = KnowflakeError("index_unavailable", f"the sqlite search index has damaged build metadata; {REFRESH}")
+    stale = KnowflakeError("stale_index", f"the sqlite search index is incompatible; {REFRESH}")
+    records = con.execute("SELECT binding FROM build LIMIT 2").fetchall()
+    if len(records) != 1 or not isinstance(records[0][0], str):
+        raise damaged
+    try:
+        binding = json.loads(records[0][0])
+    except (ValueError, RecursionError):
+        raise damaged from None
+    if not isinstance(binding, dict) or type(binding.get("format")) is not int:
+        raise damaged
+    if binding["format"] != FORMAT:
+        raise stale  # Another format may record the rest differently.
+    bundle, inputs = binding.get("bundle_id", ""), binding.get("inputs")
+    if (not isinstance(binding.get("backend"), str) or not isinstance(binding.get("analyzer"), str)
+            or not (bundle is None or isinstance(bundle, str) and UUID_RE.fullmatch(bundle))
+            or not isinstance(inputs, dict) or not all(_valid_input(*entry) for entry in inputs.items())):
+        raise damaged
+    if (binding["backend"], binding["analyzer"], bundle) != ("sqlite", ANALYZER, identity):
+        raise stale
+    return inputs
+
+
 def _check_current(vault: Path, inputs: dict[str, dict]) -> None:
     """Compare content, not timestamps. A damaged capture is reported as such, not as stale."""
     paths = _capture_paths(vault)
@@ -221,10 +262,7 @@ def search_sqlite(vault: Path, query: str, limit: int, show_all: bool, source_id
         raise KnowflakeError("index_unavailable", f"no sqlite search index yet; {REFRESH}")
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            binding = json.loads(con.execute("SELECT binding FROM build").fetchone()[0])
-            if (binding["format"], binding["analyzer"], binding["bundle_id"]) != (FORMAT, ANALYZER, identity):
-                raise KnowflakeError("stale_index", f"the sqlite search index is incompatible; {REFRESH}")
-            inputs = binding["inputs"]
+            inputs = _stored_inputs(con, identity)
             _check_current(vault, inputs)
             eligible = [
                 path for path, item in inputs.items()

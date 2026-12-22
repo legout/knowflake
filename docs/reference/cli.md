@@ -67,8 +67,16 @@ knowflake search "memory limit" --passages --backend sqlite --source-id manual
 The first command builds `search-sqlite.db` in the bundle from the completed
 structured captures and prints the build ID, analyzer, and capture and passage
 counts. The file is replaced only when the new build is complete. It contains
-source text: keep it out of Git, as with `index.db`. An applied `retract` that
-rewrites files deletes it. Nothing else creates or refreshes it.
+source text: keep it out of Git, as with `index.db`. Nothing else creates or
+refreshes it.
+
+`retract` neither updates nor removes this index, so it can still hold the
+retracted text even if `retract` does not list it. If you built it with the
+command above, delete `search-sqlite.db` yourself after `retract --apply`, and
+`.index.db.sqlite.tmp` if an interrupted refresh left one. Do not rely on a
+refresh for this: it keeps the previous index when a retracted capture no longer
+matches its binding. Leave a file of that name alone if it is not your
+Knowflake index.
 
 The search accepts the same source, capture, history, limit and `--all`
 options and adds `backend`, `mode` (`text`) and `analyzer` to the JSON result.
@@ -80,7 +88,7 @@ Every search compares the indexed captures with their files.
 
 | Code | Meaning |
 | --- | --- |
-| `index_unavailable` | There is no readable index, or it could not be built. |
+| `index_unavailable` | There is no readable index, its build metadata is damaged, or it could not be built. |
 | `stale_index` | A capture was added, changed or removed, or the index is incompatible. Refresh it. |
 | `damaged_capture` | A capture no longer matches its binding. Repair the capture; a refresh fails too and keeps the previous index. |
 | `broken_preference` | As in the default passage search; a refresh does not help. |

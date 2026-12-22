@@ -11,7 +11,7 @@ working directory. Opening a bundle never creates it or rebuilds an index.
 | `Bundle(path, *, project_root=None)` | Open an existing bundle. The default project root is the bundle's parent. |
 | `Bundle.init(path, *, language=None, search_languages=None, project_root=None)` | Explicitly initialize a bundle and return it. |
 | `index()` | Rebuild generated directory and search indexes. |
-| `refresh_search(*, backend)` | Build or replace the optional passage index; `backend` must be `"sqlite"`. Return a `SearchBuild` with `build_id`, `backend`, `modes` (`("text",)`), `analyzer`, `captures` and `targets`. A failed refresh keeps the previous index. |
+| `refresh_search(*, backend)` | Build or replace the optional passage index; `backend` must be `"sqlite"`. Return a `SearchBuild` with `build_id`, `backend`, `modes` (`("text",)`), `analyzer`, `captures` and `targets`. A failed refresh keeps the previous index. The index holds source text and `retract` does not remove it; see the [cleanup steps](cli.md#optional-sqlite-passage-search). |
 
 ## Read and inspect
 
