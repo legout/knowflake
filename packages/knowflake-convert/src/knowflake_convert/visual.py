@@ -9,6 +9,7 @@ solid shape that cannot be one is no text; the shape itself stays a figure or a 
 
 import ctypes
 import io
+import math
 import os
 import unicodedata
 from importlib.metadata import version
@@ -27,7 +28,7 @@ _SCALE = 4  # pixels per PDF unit (288 dpi)
 _MAX_SIDE = 5000  # pixels; larger pages render at a lower scale so one page raster stays bounded
 _MIN_TEXT = 3  # PDF units; a thinner region cannot hold readable text
 _MIN_SCORE = 0.5  # RapidOCR's own default text score
-_FLAT = 8  # of 255 per channel; pixels this close show no visible difference
+_FLAT = 8  # of 255 per channel; pixels this close count as one shade, but only equal ones prove nothing is there
 _CONVEX = 0.95  # filled share of the convex hull; letters and digits other than a plain I or l stay below 0.8
 _BAR = 3  # length to thickness; a plain I or l is slimmer even in bold type (3.8 and up)
 _DASH = 2  # length to thickness; even a bold hyphen is slimmer (2.1 and up)
@@ -142,7 +143,7 @@ def _read_area(area, raster, place, text, spans, recognizer, found):
             solid = only or _solid(pixels[max(int(y0), 0):int(y1) + 1, max(int(x0), 0):int(x1) + 1])
             if solid and solid < (_BAR if score >= _MIN_SCORE else _DASH):
                 continue  # visibly neither a letter nor a digit
-            uncertain |= solid is not None  # a slim bar may be an I, l, 1, dash or rule: kept, but reported
+            uncertain |= solid is not None  # a slim bar or faint ink may be real text: kept, but reported
         if score < _MIN_SCORE:
             uncertain = True
             continue
@@ -163,7 +164,8 @@ def _read_area(area, raster, place, text, spans, recognizer, found):
 
 def _solid(pixels):
     """Length to thickness of the one flat, convex, hole-free shape that is all ``pixels`` show on a plain
-    ground (1 when they show nothing); None when anything else is visible or it cannot be told."""
+    ground (1 when all are equal); infinite when fainter differences leave room for a label, None when anything
+    else is visible or it cannot be told."""
     import cv2  # RapidOCR's own image library
     if not pixels.size:
         return None
@@ -171,14 +173,18 @@ def _solid(pixels):
     ink = cv2.bitwise_not(cv2.inRange(pixels, tuple(v - _FLAT for v in ground), tuple(v + _FLAT for v in ground)))
     if ink[0].any() or ink[-1].any() or ink[:, 0].any() or ink[:, -1].any():
         return None  # cut off, or no plain ground
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))  # spans the smoothed edge
+    faint = ((pixels != pixels[0, 0]).any(axis=2) & (cv2.dilate(ink, kernel) == 0)).any()
     if not ink.any():
-        return 1
+        return math.inf if faint else 1
     outlines, _ = cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-    inner = pixels[cv2.erode(ink, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))) > 0]  # without the smoothed edge
+    inner = pixels[cv2.erode(ink, kernel) > 0]
     if len(outlines) != 1 or not len(inner) or (inner.max(axis=0) - inner.min(axis=0)).max() > _FLAT:
         return None
     if cv2.contourArea(outlines[0]) < _CONVEX * cv2.contourArea(cv2.convexHull(outlines[0])):
         return None
+    if faint or (inner != inner[0]).any():
+        return math.inf
     sides = cv2.minAreaRect(outlines[0])[1]
     return (max(sides) + 1) / (min(sides) + 1)
 

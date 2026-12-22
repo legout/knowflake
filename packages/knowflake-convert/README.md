@@ -282,8 +282,11 @@ marked as OCR and never becomes a CSV or table row. Text that repeats the
 native text at the same place is dropped; a differing value is kept beside it
 and needs a second opinion. A letter or digit read into a plain solid shape
 that cannot be one (a filled box or ellipse) is not given as text; a slim bar,
-which may be an `I` or a dash, is kept and reported as uncertain. Compressed or
-shaded shapes can still be misread as a character. Without requested images the page stays
+which may be an `I` or a dash, is kept and reported as uncertain, and so is a
+reading where the pixels differ only faintly. Known limitation: a shape stored
+with JPEG compression (seen at quality 75 and 95) is not recognized as plain, so
+a false character such as `1` can appear as OCR text without an uncertainty
+notice; shaded shapes may behave the same way. Without requested images the page stays
 `partial`, because recognized text alone cannot account for a picture. With
 them, each visible region is written as a PNG of what the page shows. Vector
 drawings on a page with native text are not detected as visual content.
