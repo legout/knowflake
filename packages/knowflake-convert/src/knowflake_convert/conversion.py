@@ -6,7 +6,9 @@ anything that does not check out keeps native order and becomes a visible, intak
 """
 
 import contextlib
+import csv
 import hashlib
+import io
 import json
 import re
 from collections import Counter
@@ -34,6 +36,7 @@ from .inspection import (
     _words,
 )
 from .review import Reviewer
+from .tables import DISPUTE, RuledTables, find_tables
 
 _KNOWN_ANNOT, _LAST_ANNOT = pdfium_c.FPDF_ANNOT_TEXT, pdfium_c.FPDF_ANNOT_REDACT  # PDFium's named subtypes
 _BATCH = 16  # pages LiteParse materializes at once
@@ -51,17 +54,21 @@ def stage_pdf(source, staging_directory, *, artifacts_path=None):
     data = _read_snapshot(source)
     staging = Path(staging_directory)
     created = []
+    ruled = RuledTables(data)
     try:
-        return _stage(data, staging, created, Reviewer(data, artifacts_path))
+        return _stage(data, staging, created, Reviewer(data, artifacts_path), ruled)
     except BaseException as error:
-        for path in created:
-            path.unlink(missing_ok=True)
+        for path in reversed(created):  # files before the directories this conversion created
+            with contextlib.suppress(OSError):
+                path.rmdir() if path.is_dir() else path.unlink(missing_ok=True)
         if isinstance(error, (InspectionError, KeyboardInterrupt, SystemExit)):
             raise
         raise InspectionError("conversion_failed") from None
+    finally:
+        ruled.close()
 
 
-def _stage(data, staging, created, reviewer):
+def _stage(data, staging, created, reviewer, ruled):
     document = _open_document(data)
     try:
         page_count = len(document)
@@ -77,7 +84,7 @@ def _stage(data, staging, created, reviewer):
         target = staging / "document.md"
         with target.open("xb") as out:
             created.append(target)
-            writer = _Writer(out)
+            writer = _Writer(out, staging, created)
             pages = []
             try:
                 for start, results in _batches(parser, data, page_count):
@@ -85,18 +92,19 @@ def _stage(data, staging, created, reviewer):
                         index = start - 1 + offset
                         pages.append(_convert_page(document, index, parsed, inventory[index],
                                                    [b for b in bookmarks if b["page"] == index], writer,
-                                                   reviewer))
+                                                   reviewer, ruled))
             except ParseError:
                 raise InspectionError("conversion_failed") from None
     finally:
         document.close()
     if not any(block["method"] == "native" for page in pages for block in page["blocks"]):
         raise InspectionError("no_usable_content")
-    return _finish(data, staging, created, pages, writer.items, reviewer.engine)
+    engines = [e for e in (ruled.engine, reviewer.engine) if e]
+    return _finish(data, staging, created, pages, writer.items, engines, writer.assets)
 
 
 def _inventory(document, page_count):
-    """Per page (images, widgets, objects) or None where unknown; any attachment, or doubt about one, refuses."""
+    """Per page (images, widgets, objects, paths) or None where unknown; any attachment, or doubt about one, refuses."""
     if pdfium_c.FPDFDoc_GetAttachmentCount(document) != 0:
         raise InspectionError("unsupported_input")
     inventory = []
@@ -124,7 +132,8 @@ def _inventory(document, page_count):
             try:
                 objects = list(page.get_objects(max_depth=_FORM_DEPTH))
                 images = sum(obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE for obj in objects)
-                inventory.append((images, widgets, len(objects)))
+                paths = sum(obj.type == pdfium_c.FPDF_PAGEOBJ_PATH for obj in objects)
+                inventory.append((images, widgets, len(objects), paths))
             except Exception:
                 inventory.append(None)
         finally:
@@ -185,8 +194,9 @@ def _batches(parser, data, page_count):
 class _Writer:
     """Appends blocks to the reading copy and records their final UTF-8 byte ranges."""
 
-    def __init__(self, out):
+    def __init__(self, out, staging, created):
         self.out, self.offset, self.items = out, 0, []
+        self.staging, self.created, self.assets = staging, created, []
 
     def block(self, text, pdf_page, kind, method, box=None, native=None):
         encoded = text.encode("utf-8")
@@ -196,8 +206,30 @@ class _Writer:
         self.items.append({"kind": "text", "byte_range": [start, end], "locations": [{"pdf_page": pdf_page}]})
         return {"kind": kind, "method": method, "byte_range": [start, end], "box": box, "native_byte_ranges": native}
 
+    def table(self, table, pdf_page):
+        """A verified table as a Markdown table and tables/NNNN.csv (reading-order ordinal) with its rows."""
+        rows = table["rows"]
+        cells = ["| " + " | ".join(_INLINE.sub(r"\\\1", v) for v in row) + " |" for row in rows]
+        cells.insert(1, "|" + " --- |" * len(rows[0]))
+        block = self.block("\n".join(cells), pdf_page, "table", "native", table["box"], table["spans"])
+        folder = self.staging / "tables"
+        if not self.assets:
+            folder.mkdir()
+            self.created.append(folder)
+        path = f"tables/{len(self.assets) + 1:04d}.csv"
+        buffer = io.StringIO()
+        csv.writer(buffer, lineterminator="\n").writerows(rows)
+        data = buffer.getvalue().encode("utf-8")
+        with (self.staging / path).open("xb") as out:
+            self.created.append(self.staging / path)
+            out.write(data)
+        self.assets.append({"path": path, "type": "table", "sha256": hashlib.sha256(data).hexdigest()})
+        self.items.append({"kind": "table", "path": path, "locations": [{"pdf_page": pdf_page}],
+                           "rows": [{"row": r, "locations": [{"pdf_page": pdf_page}]} for r in range(1, len(rows))]})
+        return block
 
-def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewer):
+
+def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewer, ruled):
     number = index + 1
     native = extract_page(document, index)
     issues, reasons, outcome = set(), set(), None
@@ -212,7 +244,7 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
     if inventory is None:
         issues.add("unknown_observation")
     else:
-        images, widgets, objects = inventory
+        images, widgets, objects, _ = inventory
         if images:
             issues.add("visual_content_omitted")
         if widgets:
@@ -226,11 +258,25 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
         return _page(number, "partial", "native", issues, reasons, blocks)
 
     frame = _frame(native, parsed)
-    structure, reason = _structure(parsed, text) if parsed is not None else (None, "page_unaccounted")
+    tables, extra = [], []
+    if parsed is not None:
+        candidates = []
+        if inventory is None or inventory[3]:  # pdfplumber only where drawn paths could form a ruled grid
+            candidates = ruled.candidates(index, native.page_box)
+            extra.append("pdfplumber")
+        tables, dispute = find_tables(parsed, frame, native, candidates)
+        if dispute:
+            reasons.add(dispute)
+    structure, reason = _structure(parsed, text, tables) if parsed is not None else (None, "page_unaccounted")
     opinion = None
-    if structure is None:
-        reasons.add(reason)
-        opinion = reviewer.review(number, native)  # one targeted second opinion; no retry
+    if structure is None or reasons:
+        if structure is None and DISPUTE not in reasons:  # an unverified table block also fails the body check
+            reasons.add(reason)
+        structure = None  # reviewed pages claim no table, whatever the outcome
+        opinion = reviewer.review(number, native)  # one targeted second opinion for all triggers; no retry
+        if DISPUTE in reasons:
+            opinion = None  # a validated opinion is text only: it never evidences a cell/header association
+            issues.add("table_unresolved")
         outcome = "unresolved" if opinion is None else "resolved"
     if opinion is not None:
         for value, box, spans in opinion:
@@ -246,6 +292,9 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
         if unresolved:
             issues.add("heading_unresolved")
         for block, groups in structure:
+            if isinstance(block, dict):
+                blocks.append(writer.table(block, number))
+                continue
             heading = grounded.get(id(block))
             for group in groups:
                 box = _union([_pdf_box(item, frame) for item in group])
@@ -257,10 +306,9 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
                 else:
                     body = "\n".join(_escape(item.text) for item in group if item.text.strip())
                     blocks.append(writer.block(body, number, "text", "native", box, spans))
-    for issue in sorted(issues & {"visual_content_omitted", "form_fields_unconverted", "unknown_observation",
-                                  "position_incomplete", "metadata_incomplete", "heading_unresolved"}):
+    for issue in sorted(issues & set(_GAPS)):
         blocks.append(writer.block(_notice(number, _GAPS[issue]), number, "notice", "generated"))
-    return _page(number, "partial" if issues else "text", "native", issues, reasons, blocks, outcome)
+    return _page(number, "partial" if issues else "text", "native", issues, reasons, blocks, outcome, extra)
 
 
 _GAPS = {
@@ -270,6 +318,7 @@ _GAPS = {
     "position_incomplete": "some native text positions are unknown",
     "metadata_incomplete": "some page metadata could not be read",
     "heading_unresolved": "a bookmarked heading could not be confirmed and is kept as plain text",
+    "table_unresolved": "a table's cell structure is unresolved; its text is not given as a table or rows",
 }
 
 
@@ -277,17 +326,20 @@ def _notice(number, what):
     return f"*Conversion notice (PDF page {number}): {what}.*"
 
 
-def _page(number, status, method, issues, reasons, blocks, outcome=None):
+def _page(number, status, method, issues, reasons, blocks, outcome=None, extra=()):
     engines = ["pdfium"] if status in ("failed", "blank") or "no_native_text" in issues else ["pdfium", "liteparse"]
+    engines += extra
     if outcome is not None:
         engines.append("docling")
     return {"pdf_page": number, "status": status, "method": method, "engines": engines, "issues": sorted(issues),
             "second_pass_reasons": sorted(reasons), "second_pass": outcome or "not_needed", "blocks": blocks}
 
 
-def _structure(parsed, text):
+def _structure(parsed, text, tables=()):
     """[(block, column groups)] when LiteParse's blocks account for exactly the native text in a checkable
-    order, else (None, reason)."""
+    order, else (None, reason). A verified table replaces the blocks of its items as (table, None) at its
+    first block; a block mixing table and other items, or a text-free rule elsewhere, stays a dispute."""
+    owner = {k: t for t in tables for k in t["items"]}
     items, blocks = parsed.text_items, parsed.blocks
     if blocks is None or not items:
         return None, "page_unaccounted"
@@ -297,8 +349,24 @@ def _structure(parsed, text):
             or sorted(k for b in blocks for k in b.text_item_indices) != list(range(len(items)))):
         return None, "page_unaccounted"  # dropped, invented or doubly assigned text
     result, previous = [], None
+    placed = set()
     for block in blocks:
         members = [items[k] for k in block.text_item_indices]
+        if tables and block.kind == "rule" and not members:
+            continue  # a drawn rule carries no text; on a page with a verified table it is the table's grid
+        claims = {id(owner.get(k)) for k in block.text_item_indices}
+        if owner and claims != {id(None)}:
+            if len(claims) != 1 or id(None) in claims:
+                return None, DISPUTE  # a block straddling a verified table's edge
+            table = owner[block.text_item_indices[0]]
+            top = min(item.y for item in members)
+            if previous is not None and top < previous - _ORDER_SLACK:
+                return None, "reading_order_conflict"
+            previous = top
+            if id(table) not in placed:
+                placed.add(id(table))
+                result.append((table, None))
+            continue
         if not members or block.text is None:
             return None, "page_unaccounted"
         top = min(item.y for item in members)
@@ -357,6 +425,7 @@ def _grounded_headings(structure, bookmarks, frame):
     bookmark of this page inside its destination band (I4: y - 33 to y + 8); a font-size guess alone is no heading.
     ``unresolved`` is true when an unconfirmed bookmark's title appears on the page as plain text."""
     grounded, unresolved = {}, False
+    structure = [(block, groups) for block, groups in structure if groups is not None]  # tables hold no headings
     for b in bookmarks:
         if b["y"] is None or not b["supported"]:
             title = _words(b["title"])
@@ -393,7 +462,7 @@ def _escape(line):
     return "\\" + line if _LINE_START.match(line) else line
 
 
-def _finish(data, staging, created, pages, items, docling):
+def _finish(data, staging, created, pages, items, engines, assets):
     digest = hashlib.sha256(data).hexdigest()
     tool = version("knowflake-convert")
     mapping = {
@@ -415,9 +484,9 @@ def _finish(data, staging, created, pages, items, docling):
         "page_count": len(pages),
         "engines": [{"name": "pdfium", "version": str(pypdfium2.PDFIUM_INFO.version),
                      "binding": "pypdfium2", "binding_version": version("pypdfium2")},
-                    {"name": "liteparse", "version": version("liteparse")}] + ([docling] if docling else []),
+                    {"name": "liteparse", "version": version("liteparse")}] + engines,
         "pages": pages,
-        "assets": [],
+        "assets": assets,
     }
     for name, record in (("mapping.json", mapping), ("report.json", report)):
         path = staging / name
