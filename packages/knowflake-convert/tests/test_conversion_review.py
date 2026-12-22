@@ -13,6 +13,7 @@ from unittest import mock
 
 from knowflake_convert import InspectionError
 from test_conversion import line, make_pdf
+from test_conversion_tables import grid
 
 CPU_AVAILABLE = importlib.util.find_spec('liteparse') is not None
 
@@ -238,6 +239,14 @@ class SelectiveReviewTests(unittest.TestCase):
         from docling_core.types.doc.document import DoclingDocument
 
         stage_pdf = importlib.import_module('knowflake_convert.conversion').stage_pdf
+        self.source.write_bytes(make_pdf([
+            line('Easy first page 10 V', 20, 160),
+            line('Easy second page 20 V', 20, 160),
+            ' '.join((line('Late native value 150 kB', 20, 160), line('Native lower text', 20, 130))),
+            grid(variant='missing_parent'),
+            ' '.join((line('CPU 200 kB', 20, 160), line('Last lower text', 20, 130),
+                      line('Right upper', 110, 160), line('Right lower', 110, 130))),
+        ]))
         input_document = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
         self.assertTrue(input_document.valid)
         signature = inspect.signature(DocumentConverter.convert)
@@ -247,8 +256,6 @@ class SelectiveReviewTests(unittest.TestCase):
             parameters = signature.bind(converter, *args, **kwargs)
             parameters.apply_defaults()
             start, end = parameters.arguments['page_range']
-            if (start, end) not in ((3, 3), (5, 5)):
-                raise AssertionError('Docling received an unaffected page')
             options = converter.format_to_options[InputFormat.PDF].pipeline_options
             calls.append((converter, (start, end), options))
             document = DoclingDocument(name='inconclusive')
@@ -262,8 +269,7 @@ class SelectiveReviewTests(unittest.TestCase):
               self.offline()):
             stage_pdf(self.source, self.stage, artifacts_path=self.models)
 
-        self.assertEqual([call[1] for call in calls], [(3, 3), (5, 5)])
-        self.assertIs(calls[0][0], calls[1][0], 'the loaded engine must be reused')
+        self.assertTrue(all(call[0] is calls[0][0] for call in calls), 'the loaded engine must be reused')
         for _, _, options in calls:
             self.assertEqual(Path(options.artifacts_path), self.models)
             self.assertFalse(options.do_ocr)
@@ -307,4 +313,9 @@ class SelectiveReviewTests(unittest.TestCase):
                     if block['box'] is not None:
                         x0, y0, x1, y1 = block['box']
                         self.assertTrue(0 <= x0 < x1 <= 200 and 0 <= y0 < y1 <= 200)
+        self.assertEqual([call[1] for call in calls], [(3, 3), (5, 5)])
         self.assertEqual([report['pages'][i]['second_pass'] for i in (0, 1, 3)], ['not_needed'] * 3)
+        excluded = report['pages'][3]
+        self.assertIn('table_structure_unresolved', excluded['second_pass_reasons'])
+        self.assertNotIn('docling', excluded['engines'])
+        self.assertEqual(mapping['coverage']['pages'][3]['status'], 'partial')

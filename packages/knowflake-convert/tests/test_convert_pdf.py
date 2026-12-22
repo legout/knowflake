@@ -148,22 +148,84 @@ class ConvertPdfTests(unittest.TestCase):
         self.source.write_bytes(original)
         self.assert_published(self.convert())
 
+    def test_excluded_table_publishes_partial_report_without_models(self):
+        import csv
+
+        self.source.write_bytes(make_pdf([grid(), grid(variant='missing_parent')]))
+        result = self.convert()
+        persisted = json.loads((self.output / 'report.json').read_text(encoding='utf-8'))
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(result, persisted)
+        self.assertEqual((persisted['schema_version'], persisted['status']), (1, 'partial'))
+        page = persisted['pages'][1]
+        self.assertEqual(page['second_pass'], 'not_needed')
+        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+        self.assertNotIn('docling', page['engines'])
+        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
+        table, = [item for item in mapping['items'] if item['kind'] == 'table']
+        self.assertEqual(table['locations'], [{'pdf_page': 1}])
+        self.assertEqual(table['rows'], [{'row': 1, 'locations': [{'pdf_page': 1}]},
+                                         {'row': 2, 'locations': [{'pdf_page': 1}]}])
+        with (self.output / table['path']).open(encoding='utf-8', newline='') as csv_file:
+            self.assertEqual(list(csv.reader(csv_file)), [['Code', 'Value', 'Remark'],
+                                                          ['001', '-5', 'café, tea'],
+                                                          ['002', '+8', 'say "hi"']])
+
+    def test_failed_required_late_call_does_not_publish(self):
+        from docling.document_converter import DocumentConverter
+
+        self.source.write_bytes(make_pdf([
+            grid(variant='missing_parent'),
+            ' '.join((line('CPU 200 kB', 20, 160), line('Last lower text', 20, 130),
+                      line('Right upper', 110, 160), line('Right lower', 110, 130))),
+        ]))
+        with (mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
+              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
+              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=None) as review,
+              self.assertRaises(InspectionError) as caught):
+            self.convert()
+        self.assertEqual(caught.exception.code, 'docling_failed')
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(review.call_args.kwargs['page_range'], (2, 2))
+        self.assertFalse(self.output.exists())
+
     def test_missing_required_model_late_leaves_no_destination(self):
         self.source.write_bytes(make_pdf([line('First easy page', 20, 160),
-                                          line('Second easy page', 20, 160),
-                                          grid(variant='missing_parent')]))
+                                          grid(variant='missing_parent'),
+                                          ' '.join((line('CPU 200 kB', 20, 160),
+                                                    line('Last lower text', 20, 130),
+                                                    line('Right upper', 110, 160),
+                                                    line('Right lower', 110, 130)))]))
         before = set(self.root.iterdir())
         with self.assertRaises(InspectionError) as caught:
             self.convert()
         self.assertEqual(caught.exception.code, 'docling_unavailable')
         self.assertEqual(set(self.root.iterdir()), before)
         self.assertFalse(self.output.exists())
-        self.source.write_bytes(make_pdf([line('Easy retry page', 20, 160)]))
-        result = self.convert()
+        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
+        from docling.datamodel.base_models import ConversionStatus, InputFormat
+        from docling.datamodel.document import ConversionResult, InputDocument
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import Size
+        from docling_core.types.doc.document import DoclingDocument
+
+        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
+        opinion = DoclingDocument(name='inconclusive')
+        opinion.add_page(page_no=3, size=Size(width=200, height=200))
+        response = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
+        with (mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
+              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
+              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=response) as review):
+            result = self.convert()
         self.assertIsInstance(result, dict)
         assert isinstance(result, dict)
-        self.assertEqual(result['status'], 'ok')
-        self.assertIn('Easy retry page', (self.output / 'document.md').read_text(encoding='utf-8'))
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(review.call_args.kwargs['page_range'], (3, 3))
+        persisted = json.loads((self.output / 'report.json').read_text(encoding='utf-8'))
+        self.assertEqual(result, persisted)
+        self.assertEqual(persisted['status'], 'partial')
+        self.assertEqual(persisted['pages'][1]['second_pass'], 'not_needed')
+        self.assertEqual(persisted['pages'][2]['second_pass'], 'unresolved')
 
 
 if __name__ == '__main__':

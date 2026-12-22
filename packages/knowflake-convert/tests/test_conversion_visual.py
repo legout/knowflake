@@ -10,10 +10,11 @@ from pathlib import Path
 from unittest import mock
 
 import pypdfium2
-from PIL import Image, ImageDraw, ImageFont
-
 from knowflake_convert import InspectionError
 from knowflake_convert.conversion import stage_pdf
+from PIL import Image, ImageDraw, ImageFont
+from test_conversion import line
+from test_conversion_tables import grid
 
 
 def raster():
@@ -112,12 +113,12 @@ class VisualConversionTests(unittest.TestCase):
         models.mkdir(exist_ok=True)
         with (mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
               mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=response) as review):
-            result = stage_pdf(self.source, self.stage, artifacts_path=models, **kwargs)
+            stage_pdf(self.source, self.stage, artifacts_path=models, **kwargs)
             if check_review is not None:
                 self.assertEqual(review.call_count, check_review)
                 if check_review:
                     self.assertEqual(review.call_args.kwargs['page_range'], (1, 1))
-            return result
+            return review
 
     def outputs(self):
         document = (self.stage / 'document.md').read_bytes()
@@ -192,21 +193,22 @@ class VisualConversionTests(unittest.TestCase):
         document, _, _ = self.outputs()
         self.assertEqual(document.decode('utf-8').count('Limit: -5 to +8 mm'), 1)
 
-    def test_coincident_conflict_reaches_targeted_review(self):
+    def test_coincident_conflict_is_excluded_from_review(self):
         from rapidocr import RapidOCR
 
         self.coincident_source('-6')
         with (mock.patch.object(RapidOCR, '__init__', return_value=None),
               mock.patch.object(RapidOCR, '__call__', autospec=True,
                                 side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])) as recognize):
-            self.convert(check_review=1)
+            self.convert(check_review=0)
         self.assertTrue(recognize.called)
         document, mapping, report = self.outputs()
         self.assertIn('Limit: -6 to +8 mm', document.decode('utf-8'))
         page = report['pages'][0]
-        self.assertEqual(page['second_pass'], 'unresolved')
+        self.assertEqual(page['second_pass'], 'not_needed')
         self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
-        self.assertTrue(page['second_pass_reasons'])
+        self.assertIn('ocr_value_conflict', page['second_pass_reasons'])
+        self.assertNotIn('docling', page['engines'])
 
         image = Image.new('RGB', (1200, 360), 'white')
         font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 74)
@@ -234,15 +236,47 @@ class VisualConversionTests(unittest.TestCase):
         with (mock.patch.object(RapidOCR, '__init__', return_value=None),
               mock.patch.object(RapidOCR, '__call__', autospec=True,
                                 side_effect=controlled_lines(['State: OFF']))):
-            self.convert(check_review=1)
+            self.convert(check_review=0)
         document, mapping, report = self.outputs()
         self.assertIn('State: ON', document.decode('utf-8'))
         self.assertIn('State: OFF', document.decode('utf-8'))
-        self.assertEqual(report['pages'][0]['second_pass'], 'unresolved')
-        self.assertTrue(report['pages'][0]['second_pass_reasons'])
+        self.assertEqual(report['pages'][0]['second_pass'], 'not_needed')
+        self.assertIn('ocr_value_conflict', report['pages'][0]['second_pass_reasons'])
+        self.assertNotIn('docling', report['pages'][0]['engines'])
         self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
         self.assertEqual(report['status'], 'partial')
         self.assertIn('differs from the native text', document.decode('utf-8'))
+
+    def test_ocr_conflict_with_order_or_table_dispute_preserves_all_reasons(self):
+        from rapidocr import RapidOCR
+
+        conflict = (b'q 180 0 0 90 10 60 cm /Im1 Do Q '
+                    b'BT /F1 11.1 Tf 3 Tr 16 124 Td (Limit: -6 to +8 mm) Tj ET ')
+        order = ' '.join((line('Left top', 20, 190), line('Left bottom', 20, 170),
+                          line('Right top', 110, 190), line('Right bottom', 110, 170)))
+        for name, extra, reason in (('order', order, 'reading_order_conflict'),
+                                    ('table', grid(variant='missing_parent'), 'table_structure_unresolved')):
+            with self.subTest(name=name):
+                positioned = b'q 1 0 0 1 0 -60 cm ' + conflict + b'Q ' if name == 'table' else conflict
+                self.source.write_bytes(scanned_pdf(raster(), positioned + b'q ' + extra.encode() + b' Q'))
+                self.stage = self.root / name
+                self.stage.mkdir()
+                with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+                      mock.patch.object(RapidOCR, '__call__', autospec=True,
+                                        side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm']))):
+                    review = self.convert()
+                document, mapping, report = self.outputs()
+                page = report['pages'][0]
+                self.assertIn('ocr_value_conflict', page['second_pass_reasons'])
+                self.assertIn(reason, page['second_pass_reasons'])
+                self.assertEqual(page['second_pass_reasons'], sorted(set(page['second_pass_reasons'])))
+                self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
+                self.assertIn(b'Limit: -6 to +8 mm', document)
+                self.assertIn(b'Limit: -5 to +8 mm', document)
+                self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(page['second_pass'], 'not_needed')
+                self.assertNotIn('docling', page['engines'])
 
     def test_ocr_only_table_has_no_csv_or_row_claims(self):
         from rapidocr import RapidOCR

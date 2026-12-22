@@ -158,10 +158,29 @@ class ConvertCliTests(unittest.TestCase):
                 self.assertFalse(self.output.exists())
                 self.source.write_bytes(original)
 
+    def test_excluded_table_publishes_partial_json_without_models(self):
+        self.source.write_bytes(make_pdf([line('Easy page', 20, 160), grid(variant='missing_parent')]))
+        result = self.cli('--json')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report['schema_version'], report['status']), (1, 'partial'))
+        self.assertEqual(report, json.loads((self.output / 'report.json').read_text(encoding='utf-8')))
+        page = report['pages'][1]
+        self.assertEqual(page['second_pass'], 'not_needed')
+        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+        self.assertNotIn('docling', page['engines'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
+        self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
+        self.assert_private(result.stderr)
+
     def test_required_late_model_missing_then_easy_retry(self):
         self.source.write_bytes(make_pdf([line('First easy page', 20, 160),
-                                          line('Second easy page', 20, 160),
-                                          grid(variant='missing_parent')]))
+                                          grid(variant='missing_parent'),
+                                          ' '.join((line('CPU 200 kB', 20, 160),
+                                                    line('Last lower text', 20, 130),
+                                                    line('Right upper', 110, 160),
+                                                    line('Right lower', 110, 130)))]))
         before = set(self.root.iterdir())
         result = self.cli('--json')
         self.assertEqual(result.returncode, 1)
