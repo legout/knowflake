@@ -13,7 +13,6 @@ from pathlib import Path
 from unittest import mock
 
 import pypdfium2
-from knowflake_convert import InspectionError
 from test_conversion import line, make_pdf, outlined_pdf
 
 CPU_AVAILABLE = importlib.util.find_spec('liteparse') is not None
@@ -154,7 +153,8 @@ class TableConversionTests(unittest.TestCase):
     def test_headed_grid_has_exact_cells_csv_locations_and_ranges(self):
         self.write_source(grid())
         self.assert_source_grid()
-        self.stage_with_opinion(table=True)
+        convert = self.stage_with_opinion(table=True)
+        self.assertEqual(convert.call_count, 0)
         self.assert_exported_table()
 
     def test_bookmarked_grid_retains_heading_and_table(self):
@@ -236,7 +236,7 @@ class TableConversionTests(unittest.TestCase):
         self.assertFalse(list(self.stage.glob('tables/*.csv')))
         self.assertFalse([asset for asset in report['assets'] if asset['path'].endswith('.csv')])
 
-    def test_disputed_structure_gets_second_opinion_and_no_row_claims(self):
+    def test_disputed_structure_skips_review_and_has_no_row_claims(self):
         self.stage = self.root / 'baseline'
         self.stage.mkdir()
         self.write_source(grid())
@@ -249,12 +249,13 @@ class TableConversionTests(unittest.TestCase):
                 self.stage.mkdir()
                 self.write_source(grid(variant=variant))
                 convert = self.stage_with_opinion()
-                self.assertEqual(convert.call_count, 1, 'a structural dispute must reach Docling')
-                self.assertEqual(convert.call_args.kwargs['page_range'], (2, 2))
+                self.assertEqual(convert.call_count, 0, 'a structural dispute excludes Docling')
                 document, mapping, report = self.outputs()
                 self.assertEqual(report['status'], 'partial')
-                self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+                self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
+                self.assertNotIn('docling', report['pages'][1]['engines'])
                 reasons = set(report['pages'][1]['second_pass_reasons'])
+                self.assertIn('table_structure_unresolved', reasons)
                 self.assertTrue(reasons - baseline_reasons,
                                 'the structural dispute must add a trigger beyond the clear grid')
                 self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
@@ -268,6 +269,18 @@ class TableConversionTests(unittest.TestCase):
                 self.assertFalse([asset for asset in report['assets'] if asset['path'].endswith('.csv')])
                 self.assertNotIn(b'| ---', document)
 
+    def test_body_crossing_grid_boundary_excludes_review(self):
+        self.write_source(grid() + ' ' + line('Crossing text', 5, 135, 8))
+        convert = self.stage_with_opinion()
+        document, mapping, report = self.outputs()
+        page = report['pages'][1]
+        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+        self.assertIn(b'Crossing text', document)
+        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
+        self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
+        self.assertEqual(convert.call_count, 0)
+        self.assertEqual(page['second_pass'], 'not_needed')
+
     def test_text_only_opinion_cannot_resolve_missing_parent(self):
         self.write_source(grid(variant='missing_parent'))
         opinion = [('001', (18, 127, 69, 142)), ('002', (18, 102, 69, 117)),
@@ -280,10 +293,10 @@ class TableConversionTests(unittest.TestCase):
             for value, box in opinion:
                 self.assertEqual(text.get_text_bounded(*box).strip(), value)
         convert = self.stage_with_opinion(text_items=opinion)
-        self.assertEqual(convert.call_count, 1)
-        self.assertEqual(convert.call_args.kwargs['page_range'], (2, 2))
+        self.assertEqual(convert.call_count, 0)
         document, mapping, report = self.outputs()
-        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
+        self.assertIn('table_structure_unresolved', report['pages'][1]['second_pass_reasons'])
         self.assertEqual(report['status'], 'partial')
         self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
         self.assertTrue(any(block['method'] == 'generated' and block['kind'] == 'notice'
@@ -314,10 +327,10 @@ class TableConversionTests(unittest.TestCase):
                 table, = [block for block in page.blocks if block.kind == 'table']
                 self.assertFalse(table.header)
                 convert = self.stage_with_opinion()
-                self.assertEqual(convert.call_count, 1, 'ambiguous header must reach Docling')
-                self.assertEqual(convert.call_args.kwargs['page_range'], (2, 2))
+                self.assertEqual(convert.call_count, 0, 'ambiguous header excludes Docling')
                 document, mapping, report = self.outputs()
-                self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+                self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
+                self.assertIn('table_structure_unresolved', report['pages'][1]['second_pass_reasons'])
                 self.assertEqual(report['status'], 'partial')
                 self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
                 self.assertTrue(any(block['method'] == 'generated' and block['kind'] == 'notice'
@@ -331,12 +344,18 @@ class TableConversionTests(unittest.TestCase):
                 self.assertFalse(list(self.stage.glob('tables/*.csv')))
                 self.assertFalse([asset for asset in report['assets'] if asset['path'].endswith('.csv')])
 
-    def test_missing_required_models_for_disputed_table_is_fatal(self):
+    def test_disputed_table_does_not_access_missing_models(self):
+        from docling.document_converter import DocumentConverter
+
         from knowflake_convert.conversion import stage_pdf
         self.write_source(grid(variant='missing_parent'))
-        with (mock.patch('socket.getaddrinfo', side_effect=AssertionError('DNS forbidden')),
-              mock.patch('socket.socket.connect', side_effect=AssertionError('network forbidden')),
-              self.assertRaises(InspectionError) as caught):
+        with (mock.patch.object(DocumentConverter, '__init__', side_effect=AssertionError('Docling accessed')),
+              mock.patch('socket.getaddrinfo', side_effect=AssertionError('DNS forbidden')),
+              mock.patch('socket.socket.connect', side_effect=AssertionError('network forbidden'))):
             stage_pdf(self.source, self.stage, artifacts_path=self.models)
-        self.assertEqual(caught.exception.code, 'docling_unavailable')
-        self.assertEqual(list(self.stage.iterdir()), [])
+        _, mapping, report = self.outputs()
+        self.assertEqual(report['status'], 'partial')
+        self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
+        self.assertIn('table_structure_unresolved', report['pages'][1]['second_pass_reasons'])
+        self.assertNotIn('docling', report['pages'][1]['engines'])
+        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')

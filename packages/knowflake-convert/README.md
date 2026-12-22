@@ -263,7 +263,7 @@ on the local CPU and without network access. Install the
 
 ```sh
 export ORT_DISABLE_TELEMETRY=1                       # see Telemetry below
-export DOCLING_ARTIFACTS_PATH=/path/to/docling-models  # only disputed pages need it
+export DOCLING_ARTIFACTS_PATH=/path/to/docling-models  # only reviewed pages need it
 knowflake-convert convert manual.pdf --output reading            # human summary
 knowflake-convert convert manual.pdf --output reading-2 --json   # the report as JSON
 knowflake-convert convert manual.pdf --output reading-3 --images # keep image regions
@@ -280,14 +280,22 @@ from knowflake_convert import convert_pdf
 report = convert_pdf("manual.pdf", output="reading", images=False)
 ```
 
-**Models.** Most pages need no Docling model. A page with a disputed table,
-reading order or value needs a second opinion from the layout and table models
-you [staged yourself](#cpu-extra-cpu). `DOCLING_ARTIFACTS_PATH`, Docling's own
-setting, names their directory (`$MODELS` below) and is read on each
-conversion. If it is unset, empty or names unusable models, such a page stops
-the whole conversion with `docling_unavailable`. The converter never searches
-a model cache or downloads anything. Stage the models, set the variable and
-run the same command again.
+**Models.** Most pages need no Docling model. A page whose reading order is in
+dispute, or whose text the first pass could not account for, needs one second
+opinion from the layout and table models you [staged yourself](#cpu-extra-cpu).
+`DOCLING_ARTIFACTS_PATH`, Docling's own setting, names their directory
+(`$MODELS` below) and is read on each conversion. If it is unset, empty or
+names unusable models, such a page stops the whole conversion with
+`docling_unavailable`. The converter never searches a model cache or downloads
+anything. Stage the models, set the variable and run the same command again.
+
+A page with an unverified table structure, or with recognized text that differs
+from the native text at the same place, is never sent to Docling, even if its
+reading order is also in dispute: the converter can check an opinion on text
+order, but not on cells or on which value is right. Such a page needs no
+models. It keeps its text and a visible notice, makes no table or row claim and
+is `partial`. Staging models and retrying does not resolve it; check it against
+the original.
 
 **Output.** `output` must not exist yet, not even as an empty folder or a
 dangling link, and its parent must be an existing writable directory. The
@@ -334,6 +342,21 @@ Otherwise it shows the status, page counts and the pages with each issue;
 errors go to stderr. If the result cannot be printed after publication, the
 command exits 1 and the folder stays valid; read `report.json` instead.
 
+**Second opinions in the report.** Each page has `second_pass_reasons`, what
+the first pass could not settle, and `second_pass`, what came of it:
+
+| `second_pass` | Reasons | Meaning |
+| --- | --- | --- |
+| `not_needed` | empty | nothing needed a review; the page can still have other gaps |
+| `not_needed` | present | not requested, because an opinion cannot settle this page; always a gap |
+| `resolved` | present | Docling ran and its opinion checked out against the native text |
+| `unresolved` | present | Docling ran, but its opinion did not settle the page; a gap |
+
+To count reviews, count `resolved` and `unresolved`, not pages with reasons.
+`docling` appears in a page's `engines` only if that page was reviewed, and in
+the document's list only if at least one page was. In reports from earlier
+versions, `unresolved` always means that Docling ran.
+
 **Sensitivity.** The folder holds the document's text and, on request, its
 images. Give it, including the report, the same access restrictions as the
 original; it is created with your normal file permissions. `--images`
@@ -375,7 +398,8 @@ uses only the models in its wheel; a missing or unusable model stops the
 conversion with `ocr_unavailable` instead of downloading. Recognized text is
 marked as OCR and never becomes a CSV or table row. Text that repeats the
 native text at the same place is dropped; a differing value is kept beside it
-and needs a second opinion. A letter or digit read into a plain solid shape
+and the page stays `partial`. Docling does not review such a page, so compare
+both readings with the original. A letter or digit read into a plain solid shape
 that cannot be one (a filled box or ellipse) is not given as text; a slim bar,
 which may be an `I` or a dash, is kept and reported as uncertain, and so is a
 reading where the pixels differ only faintly. Known limitation: a shape stored

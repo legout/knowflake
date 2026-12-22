@@ -396,15 +396,14 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
     if structure is None or reasons:
         if structure is None and DISPUTE not in reasons:  # an unverified table block also fails the body check
             reasons.add(reason)
-        structure = None  # reviewed pages claim no table, whatever the outcome
-        opinion = reviewer.review(number, native)  # one targeted second opinion for all triggers; no retry
+        structure = None  # disputed pages claim no table, whatever the outcome
         if DISPUTE in reasons:
             issues.add("table_unresolved")
-        if reasons & {DISPUTE, CONFLICT}:
-            # A validated opinion is native text only: it never evidences a cell/header association, nor
-            # which of the native and the visible value is right.
-            opinion = None
-        outcome = "unresolved" if opinion is None else "resolved"
+        # A validated opinion is native text only: it never evidences a cell/header association, nor which of
+        # the native and the visible value is right. Such a page is not reviewed, whatever else it disputes.
+        if not reasons & {DISPUTE, CONFLICT}:
+            opinion = reviewer.review(number, native)  # one targeted second opinion for all triggers; no retry
+            outcome = "unresolved" if opinion is None else "resolved"
     if opinion is not None:
         for value, box, spans in opinion:
             blocks.append(writer.block(_escape(" ".join(value.split())), number, "text", "native", box, spans))
