@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -196,7 +197,7 @@ class SQLiteRetrievalRulesTest(unittest.TestCase):
         hit, = self.search("Limit", limit=1, history=True).hits
         self.assertEqual((hit.capture_id, hit.preferred), (old.capture_id, False))
 
-    def test_review_keeps_the_build_but_damage_and_retraction_do_not(self):
+    def test_review_damage_availability_and_core_retraction(self):
         inputs = self.root / "in"
         inputs.mkdir()
         (inputs / "o.txt").write_text("Original", encoding="utf-8")
@@ -223,11 +224,43 @@ class SQLiteRetrievalRulesTest(unittest.TestCase):
             self.assertEqual(damaged.exception.code, "damaged_capture")
         table.write_text("code,limit\n0012,12\n", encoding="utf-8")
         self.assertEqual(self.texts("0012"), ["0012,12"])
+        index = self.vault / "search-sqlite.db"
+        intact = index.read_bytes()
+        for damage in ("missing row", "missing binding field"):
+            for surface in ("python", "cli"):
+                with self.subTest(damage=damage, surface=surface):
+                    index.write_bytes(intact)
+                    with sqlite3.connect(index) as con:
+                        if damage == "missing row":
+                            con.execute("DELETE FROM build")
+                        else:
+                            binding = json.loads(con.execute("SELECT binding FROM build").fetchone()[0])
+                            del binding["inputs"]
+                            con.execute("UPDATE build SET binding = ?", (json.dumps(binding),))
+                    if surface == "python":
+                        with self.assertRaises(KnowflakeError) as unavailable:
+                            self.search("0012")
+                        self.assertEqual(unavailable.exception.code, "index_unavailable")
+                    else:
+                        failed = subprocess.run(
+                            ["knowflake", "--vault", str(self.vault), "search", "0012", "--passages",
+                             "--backend", "sqlite", "--json"], capture_output=True, text=True)
+                        self.assertEqual(failed.returncode, 1)
+                        self.assertEqual(json.loads(failed.stdout)["code"], "index_unavailable")
+        index.write_bytes(intact)
         for options in ({"raw": True}, {"passages": False}, {"backend": "other"}):
             with self.assertRaises(KnowflakeError) as invalid:
                 self.bundle.search("0012", **{"passages": True, "backend": "sqlite", **options})
             self.assertEqual(invalid.exception.code, "invalid_request")
-        self.bundle.add("Note", "Secret-Marker")
-        subprocess.run(["knowflake", "--vault", str(self.vault), "retract", "--apply"], input="Secret-Marker",
+        core_vault = self.root / "core-bundle"
+        core = cast(Any, Bundle.init(core_vault))
+        unrelated_index = core_vault / "search-sqlite.db"
+        with sqlite3.connect(unrelated_index) as con:
+            con.execute("CREATE TABLE unrelated (value TEXT)")
+            con.execute("INSERT INTO unrelated VALUES ('keep this data')")
+        unrelated = unrelated_index.read_bytes()
+        core.add("Note", "Secret-Marker")
+        subprocess.run(["knowflake", "--vault", str(core_vault), "retract", "--apply"], input="Secret-Marker",
                        capture_output=True, text=True, check=True)
-        self.assertEqual([p.name for p in self.vault.glob("*.db")], ["index.db"])
+        self.assertTrue(unrelated_index.is_file(), "Core retraction deleted an unrelated database")
+        self.assertEqual(unrelated_index.read_bytes(), unrelated)
