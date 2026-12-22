@@ -291,7 +291,7 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
         if dispute:
             reasons.add(dispute)
     extra += ["rapidocr"] if visuals.ran else []
-    if visuals.conflict:
+    if "ocr_native_conflict" in visuals.issues:
         reasons.add(CONFLICT)
     structure, reason = _structure(parsed, text, tables) if parsed is not None else (None, "page_unaccounted")
     opinion = None
@@ -529,7 +529,7 @@ def _finish(data, staging, created, pages, items, engines, assets):
             for p in pages]},
         "items": items,
     }
-    complete = all(p["status"] in ("text", "blank") for p in pages)
+    complete = all(p["status"] in ("text", "visual_only", "blank") for p in pages)
     report = {
         "schema_version": 1,
         "kind": "pdf_conversion",

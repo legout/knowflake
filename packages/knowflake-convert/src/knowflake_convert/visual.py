@@ -80,7 +80,7 @@ class Recognizer:
 
 
 def no_visuals():
-    return SimpleNamespace(figures=[], texts=[], issues=set(), conflict=False, ran=False)
+    return SimpleNamespace(figures=[], texts=[], issues=set(), ran=False)
 
 
 def read_visuals(document, index, native, recognizer, keep):
@@ -140,7 +140,6 @@ def _read_area(area, raster, place, text, spans, recognizer, found):
             continue  # the same content at the same place
         if under:
             found.issues.add("ocr_native_conflict")
-            found.conflict = found.conflict or any(c.isdigit() for c in under + value)
         kept.append((value, box, (x0, y0, x1, y1)))
     if uncertain:
         found.issues.add("ocr_uncertain")
