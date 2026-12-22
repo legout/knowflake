@@ -52,7 +52,7 @@ def scanned_pdf(image, contents=None):
     return bytes(out)
 
 
-def controlled_lines(values):
+def controlled_lines(values, threshold=100):
     """Return OCR's public result type, locating authored ink in the supplied rendering."""
     def recognize(_engine, image, *args, **kwargs):
         import numpy as np
@@ -62,7 +62,7 @@ def controlled_lines(values):
             image = Image.open(image)
         gray = np.asarray(Image.fromarray(image).convert('L') if isinstance(image, np.ndarray)
                           else image.convert('L'))
-        ink = gray < 100
+        ink = gray < threshold
         counts = ink.sum(axis=1)
         rows = np.flatnonzero(counts > 2)
         groups = []
@@ -438,6 +438,40 @@ class VisualConversionTests(unittest.TestCase):
                 blocks = [block for block in report['pages'][0]['blocks'] if block['method'] == 'ocr']
                 self.assertTrue(any(document[slice(*block['byte_range'])].decode('utf-8') == label
                                     for block in blocks))
+
+    def test_faint_short_raster_label_is_retained_with_uncertainty(self):
+        from rapidocr import RapidOCR
+
+        image = Image.new('RGB', (1200, 360), 'white')
+        font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 160)
+        ImageDraw.Draw(image).text((400, 100), '1', font=font, fill=(248, 248, 248))
+        self.source.write_bytes(scanned_pdf(image, b'q 180 0 0 90 10 60 cm /Im1 Do Q'))
+        with pypdfium2.PdfDocument(self.source) as pdf:
+            page = pdf[0]
+            text = page.get_textpage()
+            self.assertFalse(text.get_text_bounded().strip())
+            rendered = page.render(scale=4).to_pil().convert('L')
+            low, high = rendered.getextrema()
+            self.assertGreaterEqual(low, 247)
+            self.assertLess(low, high)
+            self.assertEqual(high, 255)
+            text.close()
+            page.close()
+        with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+              mock.patch.object(RapidOCR, '__call__', autospec=True,
+                                side_effect=controlled_lines(['1'], threshold=255)) as recognize):
+            self.convert(images=True)
+        self.assertTrue(recognize.called)
+        document, mapping, report = self.outputs()
+        blocks = [block for block in report['pages'][0]['blocks'] if block['method'] == 'ocr']
+        self.assertTrue(any(document[slice(*block['byte_range'])].decode('utf-8') == '1'
+                            for block in blocks))
+        self.assertIn('ocr_uncertain', report['pages'][0]['issues'])
+        self.assertIn('could not be recognized reliably', document.decode('utf-8'))
+        self.assertTrue(any(block['method'] == 'generated' and block['kind'] == 'notice'
+                            for block in report['pages'][0]['blocks']))
+        self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
+        self.assertEqual(report['status'], 'partial')
 
     def test_entirely_unusable_nonblank_input_is_fatal(self):
         from rapidocr import RapidOCR
