@@ -175,14 +175,21 @@ class TableConversionTests(unittest.TestCase):
         self.assert_exported_table()
 
     def test_borderless_liteparse_simple_header_needs_no_review(self):
-        from knowflake_convert.conversion import stage_pdf
+        self.check_liteparse_simple_header(ruled=False)
 
+    def test_ruled_liteparse_simple_header_needs_no_review(self):
+        self.check_liteparse_simple_header(ruled=True)
+
+    def check_liteparse_simple_header(self, *, ruled):
         LiteParse = importlib.import_module('liteparse').LiteParse
         lines = []
         for row, y in zip(ROWS, (155, 143, 131), strict=True):
             for value, x in zip(row, (20, 75, 125), strict=True):
                 item = line(value.replace('Ø', r'\351'), x, y, 8)
                 lines.append(item.replace('/F1', '/F2') if y == 155 else item)
+        if ruled:
+            lines.extend(f'15 {y} m 190 {y} l S' for y in (170, 151, 139, 125))
+            lines.extend(f'{x} 125 m {x} 170 l S' for x in (15, 70, 120, 190))
         data = make_pdf([line('Easy page', 20, 160), ' '.join(lines)])
         previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
         match = re.search(rb'8 0 obj\n(.*?)\nendobj', data, re.DOTALL)
@@ -210,9 +217,12 @@ class TableConversionTests(unittest.TestCase):
         table, = [block for block in page.blocks if block.kind == 'table']
         self.assertEqual([cell.text for cell in table.header], ROWS[0])
         self.assertEqual([[cell.text for cell in row] for row in table.rows], ROWS[1:])
-        with (mock.patch('socket.getaddrinfo', side_effect=AssertionError('DNS forbidden')),
-              mock.patch('socket.socket.connect', side_effect=AssertionError('network forbidden'))):
-            stage_pdf(self.source, self.stage)
+        if ruled:
+            import pdfplumber
+            with pdfplumber.open(self.source) as pdf:
+                self.assertEqual(pdf.pages[1].extract_table(), ROWS)
+        convert = self.stage_with_opinion()
+        self.assertEqual(convert.call_count, 0, 'a supported explicit header needs no review')
         self.assert_exported_table()
 
     def test_drawing_rules_alone_are_not_a_table(self):
