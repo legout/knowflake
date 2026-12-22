@@ -24,8 +24,8 @@ def grid(*, ruled=True, variant=None):
     cells = [row[:] for row in ROWS]
     if variant == 'missing_parent':
         cells[0] = ['', 'Min', 'Max']
-    elif variant == 'headerless':
-        cells[0] = ['000', '-7', 'first record']
+    elif variant in ('headerless', 'headerless_dash'):
+        cells[0] = ['000', '-' if variant == 'headerless_dash' else '-7', 'first record']
     elif variant == 'fused_key':
         cells[1][0], cells[2][0] = '', ''
     elif variant == 'clipped_number':
@@ -286,34 +286,40 @@ class TableConversionTests(unittest.TestCase):
         self.assertFalse([asset for asset in report['assets'] if asset['path'].endswith('.csv')])
 
     def test_headerless_grid_requires_review_without_row_claims(self):
-        self.write_source(grid(variant='headerless'))
-        with pypdfium2.PdfDocument(self.source) as pdf:
-            text = pdf[1].get_textpage()
-            for expected, box in zip(('000', '-7', 'first record'),
-                                     ((15, 145, 70, 170), (70, 145, 120, 170), (120, 145, 190, 170)), strict=True):
-                self.assertEqual(text.get_text_bounded(*box).strip(), expected)
-        LiteParse = importlib.import_module('liteparse').LiteParse
-        parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
-                           keep_headers_footers=True, preserve_very_small_text=True)
-        batches = list(parser.parse_batches(self.source.read_bytes(), batch_size=16))
-        page = next(page for batch in batches for page in batch.result.pages if page.page_num == 2)
-        table, = [block for block in page.blocks if block.kind == 'table']
-        self.assertFalse(table.header)
-        convert = self.stage_with_opinion()
-        self.assertEqual(convert.call_count, 1, 'ambiguous header must reach Docling')
-        self.assertEqual(convert.call_args.kwargs['page_range'], (2, 2))
-        document, mapping, report = self.outputs()
-        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
-        self.assertEqual(report['status'], 'partial')
-        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
-        self.assertTrue(any(block['method'] == 'generated' and block['kind'] == 'notice'
-                            and document[slice(*block['byte_range'])].strip()
-                            for block in report['pages'][1]['blocks']))
-        for value in ('000', '-7', 'first record', '001', '-5', 'cafØ, tea', '002', '+8', 'say "hi"'):
-            self.assertIn(value.encode(), document)
-        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
-        self.assertFalse(list(self.stage.glob('tables/*.csv')))
-        self.assertFalse([asset for asset in report['assets'] if asset['path'].endswith('.csv')])
+        for variant, first_value in (('headerless', '-7'), ('headerless_dash', '-')):
+            with self.subTest(first_value=first_value):
+                self.stage = self.root / variant
+                self.stage.mkdir()
+                self.write_source(grid(variant=variant))
+                with pypdfium2.PdfDocument(self.source) as pdf:
+                    text = pdf[1].get_textpage()
+                    for expected, box in zip(('000', first_value, 'first record'),
+                                             ((15, 145, 70, 170), (70, 145, 120, 170), (120, 145, 190, 170)), strict=True):
+                        self.assertEqual(text.get_text_bounded(*box).strip(), expected)
+                LiteParse = importlib.import_module('liteparse').LiteParse
+                parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
+                                   keep_headers_footers=True, preserve_very_small_text=True)
+                batches = list(parser.parse_batches(self.source.read_bytes(), batch_size=16))
+                page = next(page for batch in batches for page in batch.result.pages if page.page_num == 2)
+                table, = [block for block in page.blocks if block.kind == 'table']
+                self.assertFalse(table.header)
+                convert = self.stage_with_opinion()
+                self.assertEqual(convert.call_count, 1, 'ambiguous header must reach Docling')
+                self.assertEqual(convert.call_args.kwargs['page_range'], (2, 2))
+                document, mapping, report = self.outputs()
+                self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+                self.assertEqual(report['status'], 'partial')
+                self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
+                self.assertTrue(any(block['method'] == 'generated' and block['kind'] == 'notice'
+                                    and document[slice(*block['byte_range'])].strip()
+                                    for block in report['pages'][1]['blocks']))
+                for value in ('000', first_value, 'first record', '001', '-5', 'cafØ, tea', '002', '+8', 'say "hi"'):
+                    self.assertIn(value.encode(), document)
+                if first_value == '-':
+                    self.assertRegex(document.decode('utf-8'), r'000\s+\\?-\s+first record')
+                self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+                self.assertFalse(list(self.stage.glob('tables/*.csv')))
+                self.assertFalse([asset for asset in report['assets'] if asset['path'].endswith('.csv')])
 
     def test_missing_required_models_for_disputed_table_is_fatal(self):
         from knowflake_convert.conversion import stage_pdf
