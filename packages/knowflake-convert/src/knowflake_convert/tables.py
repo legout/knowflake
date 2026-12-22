@@ -74,10 +74,19 @@ def find_tables(parsed, frame, native, ruled):
     for rects, texts, box in ruled:
         corroboration = [(c, t) for row_r, row_t in zip(rects, texts, strict=True)
                          for c, t in zip(row_r, row_t, strict=True)]
-        for block in proposed:
-            if _overlaps(_block_box(block, frame), box):
+        header = None
+        for i, block in enumerate(blocks):
+            if block.kind == "table" and _overlaps(_block_box(block, frame), box):
                 corroboration += [(_cell_box(cell, frame), cell.text) for row in block.rows or () for cell in row]
-        tables.append(_verify(rects, box, native, corroboration))
+                body = _body(block, items, frame)
+                if body is not None and len(body) == len(rects) - 1 and all(  # the same split as the ruled bands
+                        len(row) == len(rects[r + 1]) and all(
+                            rects[r + 1][j] and _inside(_centre(c), rects[r + 1][j]) for j, c in enumerate(row))
+                        for r, row in enumerate(body)):
+                    header = _header_line(blocks, i, items, frame, body)
+        if header:
+            corroboration += [(b, items[k].text) for b, k in header]
+        tables.append(_verify(rects, box, native, corroboration, header and [b for b, _ in header]))
     for i, block in enumerate(blocks):
         if block.kind == "table" and not any(_overlaps(_block_box(block, frame), box) for _, _, box in ruled):
             tables.append(_borderless(blocks, i, items, frame, native))
@@ -103,28 +112,26 @@ def _borderless(blocks, i, items, frame, native):
     """A LiteParse table block with its header: LiteParse's own positioned ``header`` cells, else the line
     directly above when it puts exactly one item over each column. Otherwise the header is ambiguous."""
     block = blocks[i]
-    rows = block.rows or []
-    if (not rows or len({len(r) for r in rows}) != 1 or len(rows[0]) < 2
-            or any(c.colspan not in (None, 1) or c.rowspan not in (None, 1) for r in rows for c in r)):
+    grid = _body(block, items, frame)
+    if grid is None:
         return None
-    found = [[_union([_item_box(items[k], frame) for k in c.text_item_indices]) for c in r] for r in rows]
-    grid = [[c for c in r if c is not None] for r in found]
-    if any(len(r) != len(rows[0]) for r in grid):
-        return None  # an empty cell: no inferred key or fill-down
-    cells = [c for r in rows for c in r]
+    corroboration = [(_cell_box(c, frame), c.text) for r in block.rows for c in r]
     if block.header:  # LiteParse's simple-table header, kept apart from the body rows
-        if len(block.header) != len(rows[0]) or any(c.colspan not in (None, 1) or c.rowspan not in (None, 1)
+        if len(block.header) != len(grid[0]) or any(c.colspan not in (None, 1) or c.rowspan not in (None, 1)
                                                     for c in block.header):
             return None
         found = [_union([_item_box(items[k], frame) for k in c.text_item_indices]) for c in block.header]
         header = [c for c in found if c is not None]
         if len(header) != len(found):
             return None  # a header cell without positioned text
-        cells += block.header
+        corroboration += [(_cell_box(c, frame), c.text) for c in block.header]
+        evidence = True
     else:
-        header = _header_line(blocks[i - 1] if i else None, items, frame, grid)
-        if header is None:
+        line = _header_line(blocks, i, items, frame, grid)
+        if line is None:
             return None
+        header = evidence = [b for b, _ in line]
+        corroboration += [(b, items[k].text) for b, k in line]
     grid.insert(0, header)
     columns = [[min(r[j][0] for r in grid), max(r[j][2] for r in grid)] for j in range(len(grid[0]))]
     bands = [[min(c[1] for c in r), max(c[3] for c in r)] for r in grid]
@@ -133,13 +140,30 @@ def _borderless(blocks, i, items, frame, native):
         return None  # columns or rows overlap: no unambiguous association
     rects = [[[col[0], band[0], col[1], band[1]] for col in columns] for band in bands]
     box = [columns[0][0], bands[-1][0], columns[-1][1], bands[0][1]]
-    return _verify(rects, box, native, [(_cell_box(c, frame), c.text) for c in cells], bool(block.header))
+    return _verify(rects, box, native, corroboration, evidence)
 
 
-def _header_line(previous, items, frame, grid):
+def _body(block, items, frame):
+    """Positioned boxes of a LiteParse table block's rectangular, unspanned, fully filled body rows, or None."""
+    rows = block.rows or []
+    if (not rows or len({len(r) for r in rows}) != 1 or len(rows[0]) < 2
+            or any(c.colspan not in (None, 1) or c.rowspan not in (None, 1) for r in rows for c in r)):
+        return None
+    found = [[_union([_item_box(items[k], frame) for k in c.text_item_indices]) for c in r] for r in rows]
+    grid = [[c for c in r if c is not None] for r in found]
+    if any(len(r) != len(rows[0]) for r in grid):
+        return None  # an empty cell: no inferred key or fill-down
+    return grid
+
+
+def _header_line(blocks, i, items, frame, grid):
+    """[(box, item index)] of the separate positioned line directly above body ``grid``, one item over each
+    column, or None. Rules between them carry no text and are skipped."""
+    previous = next((b for b in reversed(blocks[:i]) if b.text_item_indices or b.kind != "rule"), None)
     if previous is None or not previous.text_item_indices:
         return None
-    boxes = sorted((_item_box(items[k], frame) for k in previous.text_item_indices), key=lambda b: b[0])
+    line = sorted(((_item_box(items[k], frame), k) for k in previous.text_item_indices), key=lambda e: e[0][0])
+    boxes = [b for b, _ in line]
     if len(boxes) != len(grid[0]) or max(b[1] for b in boxes) - min(b[1] for b in boxes) > _ALIGN:
         return None
     columns = [(min(r[j][0] for r in grid), max(r[j][2] for r in grid)) for j in range(len(grid[0]))]
@@ -149,13 +173,14 @@ def _header_line(previous, items, frame, grid):
     pitch = grid[0][0][1] - grid[1][0][1] if len(grid) > 1 else 2 * (grid[0][0][3] - grid[0][0][1])
     if boxes[0][1] - grid[0][0][1] > pitch + _SLACK:
         return None  # not directly above the first row
-    return boxes
+    return line
 
 
-def _verify(rects, box, native, corroboration, headed=False):
+def _verify(rects, box, native, corroboration, header=None):
     """Rows of literal cell text, or None unless the grid is rectangular, every native span touching the table
     lies in exactly one cell, each cell is one non-empty contiguous native run, parsers agree, and the first
-    row is evidenced as a header (``headed``: LiteParse detected it; otherwise by its column contents)."""
+    row is evidenced as a header: ``True`` when LiteParse detected it, else the boxes of a separate positioned
+    line that falls one item per first-row cell and reads as labels over the body (``_labels``)."""
     if (box is None or len(rects) < 2 or len(rects[0]) < 2
             or any(len(row) != len(rects[0]) or None in row for row in rects)):
         return None
@@ -190,16 +215,21 @@ def _verify(rects, box, native, corroboration, headed=False):
         hits = [(r, j) for r, row in enumerate(rects) for j, c in enumerate(row) if _inside(_centre(cell_box), c)]
         if len(hits) != 1 or _words(value or "") != rows[hits[0][0]][hits[0][1]]:
             return None  # a proposing parser reads that cell differently
-    if not headed and not _header_evidence(rows):
-        return None  # a filled first row alone is not a header: its scope is ambiguous
+    if header is not True and not (
+            header and len(header) == len(rects[0])
+            and all(_inside(_centre(b), rects[0][j]) for j, b in enumerate(header)) and _labels(rows)):
+        return None  # a filled first row or a type change alone is not a header: its scope is ambiguous
     return {"rows": rows, "box": list(box), "spans": ranges}
 
 
-def _header_evidence(rows):
-    """True when some column holds numbers in every body row under a first-row cell that is not a number:
-    a label over values, not one more record."""
-    return any(not _NUMBER.fullmatch(rows[0][j]) and all(_NUMBER.fullmatch(r[j]) for r in rows[1:])
-               for j in range(len(rows[0])))
+def _labels(rows):
+    """Label contrast in both the key column and a value column: a letter-bearing, non-numeric first-row cell
+    over numbers in every body row. A continued key or a missing-value marker carries no letter."""
+    def label(j):
+        head = rows[0][j]
+        return (any(ch.isalpha() for ch in head) and not _NUMBER.fullmatch(head)
+                and all(_NUMBER.fullmatch(r[j]) for r in rows[1:]))
+    return label(0) and any(label(j) for j in range(1, len(rows[0])))
 
 
 def _item_box(item, frame):
