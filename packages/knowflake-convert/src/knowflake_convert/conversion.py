@@ -363,7 +363,7 @@ _GAPS = {
     "no_native_text": "the page has no native text and no text was recognized; it is not known to be blank",
     "visual_content_omitted": "image content on this page is not preserved; at most text recognized in it is given",
     "ocr_native_conflict": "text recognized in an image differs from the native text at the same place; both are kept",
-    "ocr_uncertain": "some text in image content could not be recognized reliably and is not given",
+    "ocr_uncertain": "some text in image content could not be recognized reliably; it is missing or may be wrong",
     "ocr_layout_unresolved": "text recognized side by side may be a table or columns; no cell or row is claimed",
     "form_fields_unconverted": "form fields on this page are not converted",
     "unknown_observation": "the page content could not be fully inventoried",
