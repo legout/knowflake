@@ -83,10 +83,21 @@ def find_tables(parsed, frame, native, ruled):
                         len(row) == len(rects[r + 1]) and all(
                             rects[r + 1][j] and _inside(_centre(c), rects[r + 1][j]) for j, c in enumerate(row))
                         for r, row in enumerate(body)):
-                    header = _header_line(blocks, i, items, frame, body)
-        if header:
-            corroboration += [(b, items[k].text) for b, k in header]
-        tables.append(_verify(rects, box, native, corroboration, header and [b for b, _ in header]))
+                    if block.header:  # LiteParse's own header: it must sit unspanned in the first ruled band
+                        found = [_union([_item_box(items[k], frame) for k in c.text_item_indices])
+                                 for c in block.header]
+                        if (len(found) == len(rects[0]) and None not in found
+                                and all(c.colspan in (None, 1) and c.rowspan in (None, 1) for c in block.header)
+                                and all(rects[0][j] and _inside(_centre(b), rects[0][j])
+                                        for j, b in enumerate(found))):
+                            corroboration += [(b, c.text) for b, c in zip(found, block.header, strict=True)]
+                            header = True
+                    else:
+                        line = _header_line(blocks, i, items, frame, body)
+                        if line:
+                            corroboration += [(b, items[k].text) for b, k in line]
+                            header = [b for b, _ in line]
+        tables.append(_verify(rects, box, native, corroboration, header))
     for i, block in enumerate(blocks):
         if block.kind == "table" and not any(_overlaps(_block_box(block, frame), box) for _, _, box in ruled):
             tables.append(_borderless(blocks, i, items, frame, native))
