@@ -274,6 +274,17 @@ a sanitizer or isolation boundary; do not use it where policy requires proof
 of attachment absence or forbids such internal reads. A report describes page
 coverage only and does not certify the input.
 
+**Visible image content (staged conversion).** RapidOCR reads the rendered
+image regions of a page, or the whole page when it has no native text. It
+uses only the models in its wheel; a missing or unusable model stops the
+conversion with `ocr_unavailable` instead of downloading. Recognized text is
+marked as OCR and never becomes a CSV or table row. Text that repeats the
+native text at the same place is dropped; a differing value is kept beside it
+and needs a second opinion. Without requested images the page stays
+`partial`, because recognized text alone cannot account for a picture. With
+them, each visible region is written as a PNG of what the page shows. Vector
+drawings on a page with native text are not detected as visual content.
+
 Tested on CPython 3.12, Linux aarch64: liteparse 2.26.0, pdfplumber
 0.11.11, rapidocr 3.10.1, onnxruntime 1.32.0 (`CPUExecutionProvider`),
 docling 2.159.1, docling-ibm-models 4.0.6, torch 2.16.0+cpu and

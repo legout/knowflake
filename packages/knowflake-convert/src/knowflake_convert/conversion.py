@@ -1,8 +1,9 @@
-"""Digital reading copy of one PDF snapshot in private staging (Spec 0006 C1-C6, Plan step 2).
+"""Reading copy of one PDF snapshot in private staging (Spec 0006 C1-C6, Plan steps 2-5).
 
 PDFium supplies the page inventory and the native text of record; LiteParse (OCR off) supplies layout
 blocks. Its blocks are used only after their page identity, text and order are checked against PDFium;
-anything that does not check out keeps native order and becomes a visible, intake-visible gap.
+anything that does not check out keeps native order and becomes a visible, intake-visible gap. Text in visible
+images is recognized locally and kept apart from native text; crops are written only on request.
 """
 
 import contextlib
@@ -37,6 +38,7 @@ from .inspection import (
 )
 from .review import Reviewer
 from .tables import DISPUTE, RuledTables, find_tables
+from .visual import CONFLICT, Recognizer, no_visuals, read_visuals
 
 _KNOWN_ANNOT, _LAST_ANNOT = pdfium_c.FPDF_ANNOT_TEXT, pdfium_c.FPDF_ANNOT_REDACT  # PDFium's named subtypes
 _BATCH = 16  # pages LiteParse materializes at once
@@ -46,17 +48,20 @@ _LINE_START = re.compile(r"[#>+=-]")
 _ORDERED = re.compile(r"\d+(?=[.)](?:\s|$))")  # digits of an ordered-list marker, not of a decimal value
 
 
-def stage_pdf(source, staging_directory, *, artifacts_path=None):
+def stage_pdf(source, staging_directory, *, artifacts_path=None, images=False):
     """Write document.md, mapping.json and report.json for ``source`` into an existing private directory.
 
     ``artifacts_path`` is the local directory of staged Docling layout and table models; it is read only
-    when a page needs a second opinion (internal, not a public setting)."""
+    when a page needs a second opinion (internal, not a public setting). ``images`` also writes and embeds
+    PNG renderings of the visible image regions."""
+    if not isinstance(images, bool):
+        raise ValueError("images must be a boolean")
     data = _read_snapshot(source)
     staging = Path(staging_directory)
     created = []
     ruled = RuledTables(data)
     try:
-        return _stage(data, staging, created, Reviewer(data, artifacts_path), ruled)
+        return _stage(data, staging, created, Reviewer(data, artifacts_path), ruled, Recognizer(), images)
     except BaseException as error:
         for path in reversed(created):  # files before the directories this conversion created
             with contextlib.suppress(OSError):
@@ -68,7 +73,7 @@ def stage_pdf(source, staging_directory, *, artifacts_path=None):
         ruled.close()
 
 
-def _stage(data, staging, created, reviewer, ruled):
+def _stage(data, staging, created, reviewer, ruled, recognizer, images):
     document = _open_document(data)
     try:
         page_count = len(document)
@@ -92,19 +97,19 @@ def _stage(data, staging, created, reviewer, ruled):
                         index = start - 1 + offset
                         pages.append(_convert_page(document, index, parsed, inventory[index],
                                                    [b for b in bookmarks if b["page"] == index], writer,
-                                                   reviewer, ruled))
+                                                   reviewer, ruled, recognizer, images))
             except ParseError:
                 raise InspectionError("conversion_failed") from None
     finally:
         document.close()
-    if not any(block["method"] == "native" for page in pages for block in page["blocks"]):
+    if all(block["method"] == "generated" for page in pages for block in page["blocks"]):
         raise InspectionError("no_usable_content")
-    engines = [e for e in (ruled.engine, reviewer.engine) if e]
+    engines = [e for e in (ruled.engine, recognizer.engine, reviewer.engine) if e]
     return _finish(data, staging, created, pages, writer.items, engines, writer.assets)
 
 
 def _inventory(document, page_count):
-    """Per page (images, widgets, objects, paths) or None where unknown; any attachment, or doubt about one, refuses."""
+    """Per page (images, widgets, objects and annotations, paths) or None where unknown; any attachment, or doubt about one, refuses."""
     if pdfium_c.FPDFDoc_GetAttachmentCount(document) != 0:
         raise InspectionError("unsupported_input")
     inventory = []
@@ -133,7 +138,7 @@ def _inventory(document, page_count):
                 objects = list(page.get_objects(max_depth=_FORM_DEPTH))
                 images = sum(obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE for obj in objects)
                 paths = sum(obj.type == pdfium_c.FPDF_PAGEOBJ_PATH for obj in objects)
-                inventory.append((images, widgets, len(objects), paths))
+                inventory.append((images, widgets, len(objects) + count, paths))
             except Exception:
                 inventory.append(None)
         finally:
@@ -198,12 +203,13 @@ class _Writer:
         self.out, self.offset, self.items = out, 0, []
         self.staging, self.created, self.assets = staging, created, []
 
-    def block(self, text, pdf_page, kind, method, box=None, native=None):
+    def block(self, text, pdf_page, kind, method, box=None, native=None, item=None):
         encoded = text.encode("utf-8")
         start, end = self.offset, self.offset + len(encoded)
         self.out.write(encoded + b"\n\n")
         self.offset = end + 2
-        self.items.append({"kind": "text", "byte_range": [start, end], "locations": [{"pdf_page": pdf_page}]})
+        self.items.append({"kind": "text", "byte_range": [start, end], "locations": [{"pdf_page": pdf_page}],
+                           **(item or {})})
         return {"kind": kind, "method": method, "byte_range": [start, end], "box": box, "native_byte_ranges": native}
 
     def table(self, table, pdf_page):
@@ -212,24 +218,34 @@ class _Writer:
         cells = ["| " + " | ".join(_INLINE.sub(r"\\\1", v) for v in row) + " |" for row in rows]
         cells.insert(1, "|" + " --- |" * len(rows[0]))
         block = self.block("\n".join(cells), pdf_page, "table", "native", table["box"], table["spans"])
-        folder = self.staging / "tables"
-        if not self.assets:
-            folder.mkdir()
-            self.created.append(folder)
-        path = f"tables/{len(self.assets) + 1:04d}.csv"
         buffer = io.StringIO()
         csv.writer(buffer, lineterminator="\n").writerows(rows)
-        data = buffer.getvalue().encode("utf-8")
-        with (self.staging / path).open("xb") as out:
-            self.created.append(self.staging / path)
-            out.write(data)
-        self.assets.append({"path": path, "type": "table", "sha256": hashlib.sha256(data).hexdigest()})
+        path = self._asset("tables", "csv", "table", buffer.getvalue().encode("utf-8"))
         self.items.append({"kind": "table", "path": path, "locations": [{"pdf_page": pdf_page}],
                            "rows": [{"row": r, "locations": [{"pdf_page": pdf_page}]} for r in range(1, len(rows))]})
         return block
 
+    def figure(self, png, pdf_page, box, whole):
+        """A PNG crop as images/NNNN.png (reading-copy ordinal) with its embed and page box."""
+        path = self._asset("images", "png", "image", png)
+        what = "page rendering" if whole else "image region"
+        return self.block(f"![PDF page {pdf_page}, {what}]({path})", pdf_page, "figure", "rendered", box,
+                          item={"kind": "figure", "path": path, "crop": {"pdf_page": pdf_page, "box": box}})
 
-def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewer, ruled):
+    def _asset(self, folder, suffix, kind, data):
+        number = sum(asset["type"] == kind for asset in self.assets) + 1
+        if number == 1:
+            (self.staging / folder).mkdir()
+            self.created.append(self.staging / folder)
+        path = f"{folder}/{number:04d}.{suffix}"
+        with (self.staging / path).open("xb") as out:
+            self.created.append(self.staging / path)
+            out.write(data)
+        self.assets.append({"path": path, "type": kind, "sha256": hashlib.sha256(data).hexdigest()})
+        return path
+
+
+def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewer, ruled, recognizer, keep):
     number = index + 1
     native = extract_page(document, index)
     issues, reasons, outcome = set(), set(), None
@@ -244,18 +260,25 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
     if inventory is None:
         issues.add("unknown_observation")
     else:
-        images, widgets, objects, _ = inventory
-        if images:
-            issues.add("visual_content_omitted")
-        if widgets:
+        if inventory[1]:
             issues.add("form_fields_unconverted")
-    if not text.strip():
-        if inventory is not None and inventory[2] == 0 and not inventory[1] and not issues:
+        if not text.strip() and inventory[2] == 0 and not issues:
             return _page(number, "blank", "native", issues, reasons, blocks)
-        issues.add("no_native_text")
-        blocks.append(writer.block(_notice(number, "the page has no native text; its content is not converted"),
-                                   number, "notice", "generated"))
-        return _page(number, "partial", "native", issues, reasons, blocks)
+    visuals = no_visuals()
+    if inventory is None or inventory[0] or not text.strip():
+        visuals = read_visuals(document, index, native, recognizer, keep)
+        issues.update(visuals.issues)
+        if visuals.figures and not keep:
+            issues.add("visual_content_omitted")
+    if not text.strip():
+        _visual_blocks(visuals, number, writer, blocks)
+        if not visuals.texts:
+            issues.add("no_native_text")
+        gaps = issues - {"no_native_text"} if keep else issues  # the page rendering accounts for it
+        _gap_notices(gaps, number, writer, blocks)
+        return _page(number, "partial" if gaps else "text" if visuals.texts else "visual_only",
+                     "ocr" if visuals.texts else "unknown", issues, reasons, blocks,
+                     extra=["rapidocr"] if visuals.ran else [])
 
     frame = _frame(native, parsed)
     tables, extra = [], []
@@ -267,6 +290,9 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
         tables, dispute = find_tables(parsed, frame, native, candidates)
         if dispute:
             reasons.add(dispute)
+    extra += ["rapidocr"] if visuals.ran else []
+    if visuals.conflict:
+        reasons.add(CONFLICT)
     structure, reason = _structure(parsed, text, tables) if parsed is not None else (None, "page_unaccounted")
     opinion = None
     if structure is None or reasons:
@@ -275,8 +301,11 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
         structure = None  # reviewed pages claim no table, whatever the outcome
         opinion = reviewer.review(number, native)  # one targeted second opinion for all triggers; no retry
         if DISPUTE in reasons:
-            opinion = None  # a validated opinion is text only: it never evidences a cell/header association
             issues.add("table_unresolved")
+        if reasons & {DISPUTE, CONFLICT}:
+            # A validated opinion is native text only: it never evidences a cell/header association, nor
+            # which of the native and the visible value is right.
+            opinion = None
         outcome = "unresolved" if opinion is None else "resolved"
     if opinion is not None:
         for value, box, spans in opinion:
@@ -306,13 +335,36 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
                 else:
                     body = "\n".join(_escape(item.text) for item in group if item.text.strip())
                     blocks.append(writer.block(body, number, "text", "native", box, spans))
+    _visual_blocks(visuals, number, writer, blocks)
+    _gap_notices(issues, number, writer, blocks)
+    method = "mixed" if visuals.texts else "native"
+    return _page(number, "partial" if issues else "text", method, issues, reasons, blocks, outcome, extra)
+
+
+def _visual_blocks(visuals, number, writer, blocks):
+    """Requested crops, then recognized text under its own notice; each block keeps its place in the page frame."""
+    for box, whole, png in visuals.figures:
+        if png is not None:
+            blocks.append(writer.figure(png, number, box, whole))
+    if visuals.texts:
+        blocks.append(writer.block(_notice(number, "the next text was recognized in image content (OCR); it is not "
+                                                   "native text and its reading order is not verified"),
+                                   number, "notice", "generated"))
+    for lines, box in visuals.texts:
+        blocks.append(writer.block("\n".join(_escape(line) for line in lines), number, "text", "ocr", box))
+
+
+def _gap_notices(issues, number, writer, blocks):
     for issue in sorted(issues & set(_GAPS)):
         blocks.append(writer.block(_notice(number, _GAPS[issue]), number, "notice", "generated"))
-    return _page(number, "partial" if issues else "text", "native", issues, reasons, blocks, outcome, extra)
 
 
 _GAPS = {
-    "visual_content_omitted": "image content on this page is not converted",
+    "no_native_text": "the page has no native text and no text was recognized; it is not known to be blank",
+    "visual_content_omitted": "image content on this page is not preserved; at most text recognized in it is given",
+    "ocr_native_conflict": "text recognized in an image differs from the native text at the same place; both are kept",
+    "ocr_uncertain": "some text in image content could not be recognized reliably and is not given",
+    "ocr_layout_unresolved": "text recognized side by side may be a table or columns; no cell or row is claimed",
     "form_fields_unconverted": "form fields on this page are not converted",
     "unknown_observation": "the page content could not be fully inventoried",
     "position_incomplete": "some native text positions are unknown",
@@ -327,7 +379,7 @@ def _notice(number, what):
 
 
 def _page(number, status, method, issues, reasons, blocks, outcome=None, extra=()):
-    engines = ["pdfium"] if status in ("failed", "blank") or "no_native_text" in issues else ["pdfium", "liteparse"]
+    engines = ["pdfium"] if status in ("failed", "blank") or method in ("ocr", "unknown") else ["pdfium", "liteparse"]
     engines += extra
     if outcome is not None:
         engines.append("docling")
@@ -354,6 +406,8 @@ def _structure(parsed, text, tables=()):
         members = [items[k] for k in block.text_item_indices]
         if tables and block.kind == "rule" and not members:
             continue  # a drawn rule carries no text; on a page with a verified table it is the table's grid
+        if block.kind == "figure" and not members and not block.text:
+            continue  # an image alone is no dispute: its visible content is read separately
         claims = {id(owner.get(k)) for k in block.text_item_indices}
         if owner and claims != {id(None)}:
             if len(claims) != 1 or id(None) in claims:
