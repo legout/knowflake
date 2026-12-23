@@ -482,6 +482,7 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout)["status"], "ok")
 
 
+SSE_KEY = "c3ludGhldGljLWtleS1mb3ItYW5vdGhlci1idWNrZXQ="  # Synthetic.
 OPTIONAL_PUBLICATION = all(importlib.util.find_spec(name) for name in ("obstore", "lancedb", "moto", "boto3"))
 
 
@@ -575,17 +576,23 @@ class PublicationUploadTest(unittest.TestCase):
         self.assertEqual(self.writes(start), [])
         return error
 
-    def cli(self, expect=None, operation=None, *, json_output=True, target=None, selection=None):
-        self.f.selection_file.write_text(json.dumps(selection or self.selection), encoding="utf-8")
+    def cli(self, expect=None, operation=None, *, json_output=True, target=None, selection=None, raw=None,
+            model=None, env=None):
+        """`raw` replaces the text of the selection file; "" removes the file."""
+        self.f.selection_file.write_text(json.dumps(selection or self.selection) if raw is None else raw, encoding="utf-8")
+        if raw == "":
+            self.f.selection_file.unlink()
         args = ["knowflake", "--vault", str(self.f.vault), "publish", "--to", target or self.target,
                 "--selection", str(self.f.selection_file)]
         if expect is not None:
             args += ["--expect", expect]
         if operation is not None:
             args += ["--operation-id", operation]
+        if model is not None:
+            args += ["--model", model]
         if json_output:
             args.append("--json")
-        return subprocess.run(args, capture_output=True, text=True, timeout=60)
+        return subprocess.run(args, capture_output=True, text=True, timeout=60, env={**os.environ, **(env or {})})
 
     def assert_disclosure(self, *, original=False, model=None, use_cli=False):
         from types import SimpleNamespace
@@ -745,6 +752,13 @@ class PublicationUploadTest(unittest.TestCase):
                 service.fault = None
                 self.assertEqual(self.objects().get("manuals/current.json"), previous)
                 self.assertEqual(self.f.snapshot(), before)
+                # Whatever was left behind names its bundle; only a complete upload has a catalog.
+                staged = [key.rsplit("/", 1)[0] for key in self.objects() if key.endswith("/manifest.json")]
+                folders = {"/".join(key.split("/")[:3]) for key in self.objects() if "/publications/" in key}
+                self.assertEqual(set(staged), folders)
+                self.assertEqual(len(folders), 2 if later else 1)
+                catalogs = [key for key in self.objects() if key.endswith("/catalog.json")]
+                self.assertEqual(len(catalogs), later + (cut_at == "current.json"))
                 result = self.publish(fingerprint, op)
                 self.assertEqual(result.status, "created")
                 catalog = self.objects()[f"manuals/publications/{result.publication_id}/catalog.json"].decode()
@@ -781,8 +795,96 @@ class PublicationUploadTest(unittest.TestCase):
             self.assertEqual(retried.publication_id, first_id)
         self.assertNotEqual(retried.publication_id, next_result.publication_id)
         self.assertIn(retried.publication_id, first_objects["manuals/current.json"].decode())
+        # The receipt needs neither the selection nor the model any more, only a well-formed request.
+        absent = str(self.f.root / "no-model")
+        self.assertEqual(self.f.bundle.publish(self.target, None, absent, expect=fingerprint, operation_id=op), retried)
+        for raw, code in (("", "unreadable_input"), ("{broken", "selection_invalid")):
+            with self.subTest(raw=raw):
+                run = self.cli(fingerprint, op, raw=raw, model=absent)
+                self.assertEqual(json.loads(run.stdout), dataclasses.asdict(retried))
+                self.assertEqual(run.returncode, 0, run.stderr)
+                run = self.cli(fingerprint, self.operation(), raw=raw)
+                self.assertEqual((run.returncode, json.loads(run.stdout)["code"]), (1, code))
+                seen = len(self.service.requests)
+                run = self.cli(fingerprint, "not-a-uuid", raw=raw)
+                self.assertEqual((run.returncode, json.loads(run.stdout)["code"]), (1, "invalid_request"))
+                self.assertEqual(self.service.requests[seen:], [])
+        self.assert_error("selection_invalid", lambda: self.f.bundle.publish(
+            self.target, None, expect=fingerprint, operation_id=self.operation()))
         self.assertEqual(self.writes(start), [])
         self.assertEqual(self.objects()["manuals/current.json"], current)
+
+    def put(self, key, data):
+        self.service.client.put_object(Bucket=self.service.bucket, Key=key, Body=data)
+
+    def assert_first_publication_needs_own_prefix(self, other_bundle, foreign_selection):
+        """Without current.json only an empty prefix or this bundle's own interrupted uploads are usable."""
+        from unittest.mock import patch
+
+        def publish(prefix):
+            target = self.target.replace("/manuals?", f"/{prefix}?")
+            return self.publish(self.fingerprint(target=target), self.operation(), target=target)
+
+        # Another bundle's upload was interrupted. Its own retry works, this bundle is refused.
+        target = self.target.replace("/manuals?", "/staged?")
+        other = {"expect": other_bundle.preview_publication(target, foreign_selection).fingerprint,
+                 "operation_id": self.operation()}
+        self.service.fault = lambda method, path: "fail" if method == "PUT" and "/files/" in path else None
+        self.assert_error("publication_incomplete", lambda: other_bundle.publish(target, foreign_selection, **other))
+        self.service.fault = None
+        self.assert_no_write("destination_conflict", lambda: publish("staged"))
+        self.assertEqual(other_bundle.publish(target, foreign_selection, **other).status, "created")
+
+        folder = f"publications/{self.operation()}"
+        identity = json.loads((self.f.vault / "bundle.json").read_text())["bundle_id"]
+        own = json.dumps({"schema_version": 1, "publication_id": folder.split("/")[1], "bundle_id": identity}).encode()
+        for name, objects in {
+            "stray": {"notes.txt": b"x"},
+            "stray-folder": {"other/": b""},
+            "odd-key": {"a//b": b"x"},
+            "marker-with-content": {"": b"x"},
+            "no-publication-id": {"publications/latest/manifest.json": own},
+            "no-manifest": {f"{folder}/files/a": b"x"},
+            "unreadable": {f"{folder}/manifest.json": b"{broken"},
+            "other-folder": {f"publications/{self.operation()}/manifest.json": own},
+            "stray-beside-own": {f"{folder}/manifest.json": own, "zzz": b"x"},
+        }.items():
+            for key, data in objects.items():
+                self.put(f"{name}/{key}", data)
+            with self.subTest(prefix=name):
+                self.assert_no_write("destination_conflict", lambda name=name: publish(name))
+        self.put("usable/", b"")
+        self.put(f"usable/{folder}/manifest.json", own)
+        self.put("usable-neighbor/notes.txt", b"x")
+        with patch("knowflake.publication_s3.LEFTOVERS", 1):
+            self.assert_no_write("destination_conflict", lambda: publish("usable"))
+        self.assertEqual(publish("usable").status, "created")
+        # The listing is refused although the record is reported as absent.
+        self.service.fault = lambda method, path: "echo" if path.rstrip("/") == f"/{self.service.bucket}" else None
+        self.assert_no_write("access_denied", lambda: publish("unlisted"))
+        self.service.fault = None
+        target = f"s3://missing-bucket/manuals?endpoint={self.service.endpoint}"
+        self.assert_no_write("publication_unavailable", lambda: self.publish(
+            self.fingerprint(target=target), self.operation(), target=target))
+
+    def assert_duplicate_receipts_are_damage(self):
+        target = self.target.replace("/manuals?", "/duplicates?")
+        fingerprint, operations = self.fingerprint(target=target), [self.operation(), self.operation()]
+        latest = [self.publish(fingerprint, operation, target=target).publication_id for operation in operations][-1]
+        name = f"duplicates/publications/{latest}/catalog.json"
+        catalog = json.loads(self.objects()[name])
+        self.assertEqual([entry["operation_id"] for entry in catalog["publications"]], operations)
+        for field in ("operation_id", "publication_id"):
+            first, last = catalog["publications"]
+            data = json.dumps({**catalog, "publications": [{**first, field: last[field]}, last]}).encode()
+            self.put(name, data)
+            self.put("duplicates/current.json", json.dumps({
+                "schema_version": 1, "bundle_id": catalog["bundle_id"], "publication_id": latest,
+                "catalog_sha256": hashlib.sha256(data).hexdigest()}).encode())
+            for operation in (operations[1], self.operation()):
+                with self.subTest(duplicate=field, committed=operation in operations):
+                    self.assert_no_write("destination_conflict",
+                                         lambda operation=operation: self.publish(fingerprint, operation, target=target))
 
     def test_refusals_do_not_write_or_redirect(self):
         from unittest.mock import patch
@@ -804,6 +906,8 @@ class PublicationUploadTest(unittest.TestCase):
         target = self.target.replace("/manuals?", "/foreign?")
         self.assert_no_write("destination_conflict", lambda: self.publish(self.fingerprint(target=target),
                                                                           self.operation(), target=target))
+        self.assert_first_publication_needs_own_prefix(other_bundle, foreign_selection)
+        self.assert_duplicate_receipts_are_damage()
         with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": ""}):
             self.assert_no_write("credentials_unavailable", lambda: self.publish(fingerprint, self.operation()))
         listener = S3Service()
@@ -872,7 +976,20 @@ class PublicationUploadTest(unittest.TestCase):
         for settings in ({"AWS_ENDPOINT": other}, {"aws_endpoint_url": other}, {"TOKEN": "stray-value"},
                          {"AWS_TOKEN": "stray-value"}, {"AWS_SESSION_TOKEN": ""}, {"AWS_PROXY_URL": other},
                          {"PROXY_URL": other}, {"HTTP_PROXY": other}, {"all_proxy": other},
-                         {"HTTP_PROXY": other, "NO_PROXY": "*"}, {"AWS_REGION": "example.org/"}):
+                         {"HTTP_PROXY": other, "NO_PROXY": "*"}, {"AWS_REGION": "example.org/"},
+                         {"AWS_SSE_CUSTOMER_KEY_BASE64": SSE_KEY, "AWS_SERVER_SIDE_ENCRYPTION": "sse-c"},
+                         {"sse_customer_key_base64": SSE_KEY, "server_side_encryption": "sse-c"},
+                         *({prefix + name: "stray-value"} for prefix in ("AWS_", "", "aws_") for name in (
+                             "SERVER_SIDE_ENCRYPTION", "SSE_KMS_KEY_ID", "SSE_BUCKET_KEY_ENABLED",
+                             "SSE_CUSTOMER_KEY_BASE64", "REQUEST_PAYER", "CHECKSUM_ALGORITHM", "USER_AGENT",
+                             "DEFAULT_CONTENT_TYPE", "PROXY_CA_CERTIFICATE", "PROXY_EXCLUDES",
+                             "DISABLE_SYSTEM_CERTIFICATES", "HTTP1_ONLY", "HTTP2_ONLY", "HTTP2_KEEP_ALIVE_INTERVAL",
+                             "HTTP2_KEEP_ALIVE_TIMEOUT", "HTTP2_KEEP_ALIVE_WHILE_IDLE", "HTTP2_MAX_FRAME_SIZE",
+                             "POOL_IDLE_TIMEOUT", "POOL_MAX_IDLE_PER_HOST", "RANDOMIZE_ADDRESSES")),
+                         {"AWS_ALLOW_HTTP": "false"}, {"AZURE_STORAGE_ALLOW_HTTP": "false"},
+                         {"AZURE_STORAGE_USE_HTTP": "false"}, {"OBJECT_STORE_CLIENT_MAX_RETRIES": "77"},
+                         {"OBJECT_STORE_CLIENT_RETRY_TIMEOUT": "77"}, {"LANCE_AIMD_MAX_RETRIES": "77"},
+                         {"AWS_EC2_METADATA_SERVICE_ENDPOINT": other}):
             name, value = next(iter(settings.items()))
             with self.subTest(settings=sorted(settings)), patch.dict(os.environ, settings):
                 start = len(self.service.requests)
@@ -881,6 +998,31 @@ class PublicationUploadTest(unittest.TestCase):
                 self.assertIn(name, str(error))
                 if value:
                     self.assertNotIn(value, str(error))
+        # An https target must not be opened up for unencrypted requests either.
+        target = f"s3://{self.service.bucket}/manuals?endpoint={self.service.endpoint.replace('http:', 'https:')}"
+        for name in ("AWS_ALLOW_HTTP", "AZURE_STORAGE_ALLOW_HTTP", "AZURE_STORAGE_USE_HTTP"):
+            with self.subTest(https=name), patch.dict(os.environ, {name: "true"}):
+                error = self.assert_error("invalid_environment", lambda: self.publish(
+                    self.fingerprint(target=target), self.operation(), target=target))
+                self.assertIn(name, str(error))
+        # An ordinary shell keeps working, with both clients and without a request to any other service.
+        config = self.f.root / "aws-config"
+        config.write_text(f"[profile work]\nregion = eu-west-1\nendpoint_url = {other}\n"
+                          "aws_access_key_id = profile-key\naws_secret_access_key = profile-secret\n")
+        harmless = {"AWS_PROFILE": "work", "AWS_CONFIG_FILE": str(config), "AWS_OUTPUT": "json", "AWS_PAGER": "",
+                    "AWS_REGION": "us-east-1", "AWS_ROLE_ARN": "stray", "AWS_ROLE_SESSION_NAME": "stray",
+                    "AWS_WEB_IDENTITY_TOKEN_FILE": "stray", "AWS_CONTAINER_CREDENTIALS_FULL_URI": other,
+                    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/stray", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": "stray",
+                    "AWS_METADATA_ENDPOINT": other, "AWS_IMDSV1_FALLBACK": "stray", "AWS_ENDPOINT_URL_STS": other,
+                    "AWS_DISABLE_TAGGING": "stray", "AWS_DISABLE_BULK_DELETE": "stray", "AWS_COPY_IF_NOT_EXISTS": "stray",
+                    "AWS_S3_EXPRESS": "stray", "AWS_UNSIGNED_PAYLOAD": "stray", "AWS_CONDITIONAL_PUT": "stray",
+                    "AWS_BUCKET_NAME": "stray", "BUCKET": "stray", "ENDPOINT": other, "REGION": "stray", "TIMEOUT": "stray",
+                    "AWS_CONNECT_TIMEOUT": "stray", "AWS_READ_TIMEOUT": "stray", "DYNAMODB_ENDPOINT": other,
+                    "LANCEDB_API_KEY": "stray"}
+        run = self.cli(fingerprint, self.operation(), env=harmless)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(json.loads(run.stdout)["status"], "created")
+        self.assertEqual(listener.requests, [])
         # Settings without effect: the signed read succeeds, then one conditional write to this bucket is denied.
         key, secret = self.service.enforce_read_only()
         with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret,

@@ -42,8 +42,19 @@ MAX_BYTES = 256 * 1024 * 1024  # One object is one request and is held in memory
 KEY_BYTES = 1024  # The longest key S3 accepts.
 CONNECT, STALL, TOTAL = 10, 60, 1200  # Seconds for one request.
 SMALL = 4 * 1024 * 1024
+LEFTOVERS = 100_000  # Objects a prefix without a current publication may hold; 1000 per list request.
 REGION_RE = re.compile(r"[A-Za-z0-9-]{1,63}")  # It becomes part of the provider's host name.
 RETRY = "repeat the call with the same operation ID"
+# Every setting that obstore 0.12.1 or LanceDB 0.42.1 (object_store 0.14.2, lance-io 15.0.0) reads from the
+# environment, with or without `aws_`, and that no option given to both clients replaces: one of them would
+# apply it to the requests. Compare this with their sources when a pin changes.
+UNAPPROVED = frozenset((
+    "server_side_encryption", "sse_kms_key_id", "sse_bucket_key_enabled", "sse_customer_key_base64",
+    "request_payer", "checksum_algorithm", "default_content_type", "user_agent", "proxy_url", "proxy_ca_certificate",
+    "proxy_excludes", "disable_system_certificates", "http1_only", "http2_only", "http2_keep_alive_interval",
+    "http2_keep_alive_timeout", "http2_keep_alive_while_idle", "http2_max_frame_size", "pool_idle_timeout",
+    "pool_max_idle_per_host", "randomize_addresses",
+    "ec2_metadata_service_endpoint"))  # Read with AWS_PROFILE: where to ask for a region.
 
 
 @dataclass(frozen=True)
@@ -61,9 +72,10 @@ def _incomplete(why: str) -> KnowflakeError:
     return KnowflakeError("publication_incomplete", f"{why}; {RETRY}")
 
 
-def publish(vault: Path, target: str, selection: object, model: str | Path | None, expect: str,
+def publish(vault: Path, target: str, selection: Callable[[], object], model: str | Path | None, expect: str,
             operation_id: str) -> PublicationResult:
-    """Errors leave here without their cause: those of both clients hold paths, settings or responses."""
+    """`selection` is called only once the operation is known to be uncommitted. Errors leave here without
+    their cause: those of both clients hold paths, settings or responses."""
     try:
         return _publish(vault, target, selection, model, expect, operation_id)
     except KnowflakeError as exc:
@@ -74,7 +86,7 @@ def publish(vault: Path, target: str, selection: object, model: str | Path | Non
     raise KnowflakeError(code, message)
 
 
-def _publish(vault: Path, target: str, selection: object, model: str | Path | None, expect: str,
+def _publish(vault: Path, target: str, selection: Callable[[], object], model: str | Path | None, expect: str,
              operation_id: str) -> PublicationResult:
     destination = parse_target(target)
     if not isinstance(expect, str) or not SHA256_RE.fullmatch(expect):
@@ -90,13 +102,16 @@ def _publish(vault: Path, target: str, selection: object, model: str | Path | No
     catalog, etag = _committed(store, identity)
     if done := _receipt(catalog, operation_id, expect):
         return result("reused", done)
+    if etag is None:
+        _check_unused(store, identity)
+    chosen = selection()
     if Path(tempfile.gettempdir()).resolve().is_relative_to(vault):
         raise KnowflakeError("invalid_environment", "the temporary directory is inside the bundle; set TMPDIR elsewhere")
     with tempfile.TemporaryDirectory(prefix="knowflake-publish-", ignore_cleanup_errors=True) as private:
         publication_id = str(uuid.uuid4())
         root = f"publications/{publication_id}"
         work = Path(private).resolve()  # As a bundle path is, for the containment checks of the preview.
-        preview, objects, record, citations = _prepare(vault, work, target, selection, model, expect)
+        preview, objects, record, citations = _prepare(vault, work, target, chosen, model, expect)
         manifest = _json({"schema_version": SCHEMA_VERSION, "publication_id": publication_id,
                           "operation_id": operation_id, **asdict(preview),
                           "table": {"path": f"index/{TABLE}.lance", "targets": len(citations), "build": record},
@@ -111,7 +126,9 @@ def _publish(vault: Path, target: str, selection: object, model: str | Path | No
         for path, (_, _, size) in objects.items():
             _check_size(path, size)
             store.check_key(f"{root}/{path}")
-        for path, (file, _, _) in objects.items():  # The manifest and then the catalog come last.
+        # The manifest goes first, so that every interrupted upload names its bundle; the catalog stays last.
+        objects = {"manifest.json": objects["manifest.json"], **objects}
+        for path, (file, _, _) in objects.items():
             _uploaded(store.create(f"{root}/{path}", file.read_bytes()), path)
         for path, (_, digest, size) in objects.items():
             if store.described(f"{root}/{path}") != (digest, size):
@@ -205,13 +222,53 @@ def _denied() -> KnowflakeError:
                           "credentials and their permission to read, list and write below the prefix")
 
 
+def _unreachable() -> KnowflakeError:
+    return KnowflakeError("publication_unavailable", "the store could not be reached or did not answer as "
+                          "expected; check the endpoint, the region and the network")
+
+
+def _no_bucket() -> KnowflakeError:
+    return KnowflakeError("publication_unavailable", "the bucket does not exist; nothing was published")
+
+
 def _uploaded(problem: str, path: str) -> None:
     if problem == "denied":
         raise _denied()
     if problem == "missing":
-        raise KnowflakeError("publication_unavailable", "the bucket does not exist; nothing was published")
+        raise _no_bucket()
     if problem:
         raise _incomplete(f"the upload of {path} failed and nothing was published")
+
+
+def _foreign_objects() -> KnowflakeError:
+    return KnowflakeError("destination_conflict", "the prefix has no current publication but holds objects that are not "
+                          "known as interrupted uploads of this bundle; nothing was changed. The first publication needs "
+                          "an empty prefix: choose another one, or inspect and empty this one")
+
+
+def _check_unused(store: _Store, identity: str) -> None:
+    """Without a current record, refuse a prefix with anything but interrupted uploads of this bundle.
+    This decides only about refusal: nothing found here counts as published."""
+    own: set[str] = set()
+    for count, (path, size) in enumerate(store.listed(), 1):
+        if count > LEFTOVERS:
+            raise _foreign_objects()
+        if not path and not size:  # The "folder" object that some tools create for the prefix itself.
+            continue
+        top, _, rest = path.partition("/")
+        publication_id, _, name = rest.partition("/")
+        if top != "publications" or not UUID_RE.fullmatch(publication_id) or not name:
+            raise _foreign_objects()
+        if publication_id in own:
+            continue
+        data, _ = store.read(f"publications/{publication_id}/manifest.json") or (b"", None)
+        try:
+            manifest = read_record(data, "publication")
+        except (KnowflakeError, RecursionError):
+            raise _foreign_objects() from None
+        if (manifest.get("bundle_id"), manifest.get("publication_id")) != (identity, publication_id):
+            raise _foreign_objects()
+        own.add(publication_id)
 
 
 def _committed(store: _Store, identity: str) -> tuple[list[dict], str | None]:
@@ -244,7 +301,8 @@ def _committed(store: _Store, identity: str) -> tuple[list[dict], str | None]:
         raise foreign from None
     entries = catalog.get("publications")
     if (catalog.get("bundle_id") != identity or not isinstance(entries, list) or not entries
-            or not all(map(_valid_entry, entries)) or entries[-1]["publication_id"] != latest):
+            or not all(map(_valid_entry, entries)) or entries[-1]["publication_id"] != latest
+            or any(len({entry[key] for entry in entries}) != len(entries) for key in ("operation_id", "publication_id"))):
         raise foreign
     return entries, etag
 
@@ -269,7 +327,7 @@ def _receipt(catalog: list[dict], operation_id: str, expect: str) -> str | None:
 
 def _connection(destination: Destination, environ: Mapping[str, str]) -> dict[str, Any]:
     """The one resolved connection for both clients. Both also read the environment on their own; what
-    their explicit options cannot override is refused here, before any request."""
+    their explicit options do not override is refused here, before any client or request."""
     key, secret = environ.get("AWS_ACCESS_KEY_ID"), environ.get("AWS_SECRET_ACCESS_KEY")
     if not key or not secret:
         raise KnowflakeError("credentials_unavailable", "publishing needs AWS_ACCESS_KEY_ID and "
@@ -298,12 +356,19 @@ def _connection(destination: Destination, environ: Mapping[str, str]) -> dict[st
         if not token and known.removeprefix("aws_") in ("session_token", "token"):
             raise refuse(name, "would be sent as the session token, although AWS_SESSION_TOKEN "
                          "holds none; unset it")
-        if known.removeprefix("aws_") == "proxy_url" and value:
-            raise refuse(name, "would send a part of the requests to another proxy; unset it, or use HTTPS_PROXY")
+        if known.removeprefix("aws_") in UNAPPROVED:
+            raise refuse(name, "would change the requests to the approved destination; unset it" + (
+                ", or use HTTPS_PROXY" if known.endswith("proxy_url") else ""))
+        # These replace even explicit options of LanceDB, or tune its requests and the files of the index.
+        if name.startswith(("LANCE_", "OBJECT_STORE_CLIENT_")):
+            raise refuse(name, "would change how LanceDB builds or reads the published index; unset it")
         if http and known in ("http_proxy", "all_proxy") and value and host not in direct:
             raise refuse(name, f"would send unencrypted requests to a proxy; unset it, or list {host} in NO_PROXY")
-        if http and known == "aws_allow_http" and value.lower() not in ("1", "true"):
-            raise refuse(name, "forbids the http endpoint of the approved target; unset it")
+        # LanceDB prefers all three to the explicit option.
+        if (known in ("aws_allow_http", "azure_storage_allow_http", "azure_storage_use_http")
+                and value.lower() not in (("1", "true") if http else ("0", "false"))):
+            raise refuse(name, "contradicts the http endpoint of the approved target; unset it" if http else
+                         "would allow unencrypted requests; unset it")
     return {"key": key, "secret": secret, "token": token, "region": region, "endpoint": endpoint, "http": http}
 
 
@@ -334,7 +399,8 @@ class _Store:
         config: Any = {"bucket": self.bucket, "access_key_id": link["key"], "secret_access_key": link["secret"], **token,
                        "region": link["region"], "endpoint": link["endpoint"], "aws_endpoint_url_s3": link["endpoint"],
                        "virtual_hosted_style_request": False, "s3_express": False, "skip_signature": False,
-                       "unsigned_payload": False, "conditional_put": "etag"}
+                       "unsigned_payload": False, "conditional_put": "etag", "copy_if_not_exists": "multipart",
+                       "disable_tagging": False, "disable_bulk_delete": False}
         return S3Store(
             config=config,
             client_options={"allow_http": link["http"], "allow_invalid_certificates": False,
@@ -344,10 +410,11 @@ class _Store:
     def _lance_options(self) -> dict[str, str]:
         link = self.link
         secure = {"aws_session_token": link["token"]} if link["token"] else {}
-        return {"aws_access_key_id": link["key"], "aws_secret_access_key": link["secret"], **secure,
+        return {"aws_bucket": self.bucket, "aws_access_key_id": link["key"], "aws_secret_access_key": link["secret"], **secure,
                 "aws_region": link["region"], "aws_endpoint": link["endpoint"], "aws_endpoint_url_s3": link["endpoint"],
                 "aws_virtual_hosted_style_request": "false", "aws_s3_express": "false", "aws_skip_signature": "false",
                 "aws_unsigned_payload": "false", "aws_conditional_put": "etag",
+                "aws_copy_if_not_exists": "multipart", "aws_disable_tagging": "false", "aws_disable_bulk_delete": "false",
                 "allow_http": str(link["http"]).lower(), "allow_invalid_certificates": "false",
                 "connect_timeout": f"{CONNECT}s", "read_timeout": f"{STALL}s", "timeout": f"{TOTAL}s",
                 "client_max_retries": "0", "client_retry_timeout": "1"}
@@ -403,12 +470,26 @@ class _Store:
         if problem == "denied":
             raise _denied()
         if problem:
-            raise KnowflakeError("publication_unavailable", "the store could not be reached or did not answer as "
-                                 "expected; check the endpoint, the region and the network")
+            raise _unreachable()
         if not result[1]:
             raise KnowflakeError("publication_unavailable", "the store returns no ETag, so a publication could not "
                                  "be made current safely")
         return result
+
+    def listed(self) -> Iterator[tuple[str, int]]:
+        """(path below the prefix, size) of its objects, one request per 1000; a folder object loses its slash."""
+        from obstore import exceptions as known
+        try:
+            for page in self.obstore.list(self.quick, self.prefix, chunk_size=1000):
+                for item in page:
+                    yield item["path"].removeprefix(self.prefix).removeprefix("/"), item["size"]
+        except known.InvalidPathError:  # A key that this client cannot name, so never one of ours.
+            raise _foreign_objects() from None
+        except Exception as exc:
+            # For a listing, unlike all other requests, the client tells the status only in its message.
+            status = re.search(r"status code: (\d{3})", str(exc))
+            raise (_denied() if status and status[1] in ("401", "403") else
+                   _no_bucket() if status and status[1] == "404" else _unreachable()) from None
 
     def described(self, name: str) -> tuple[str, int] | None:
         """(SHA-256, size) of an object as the store returns it."""

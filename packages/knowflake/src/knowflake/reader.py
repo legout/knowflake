@@ -363,7 +363,7 @@ class Bundle:
         the current publication of `target` in one step; the bundle is not changed. Choose a new lowercase
         UUID as `operation_id` and keep it for every retry: a committed operation is returned as `reused`
         without uploading again. Credentials come only from the environment."""
-        return publish(self._root, target, selection, model, expect, operation_id)
+        return publish(self._root, target, lambda: selection, model, expect, operation_id)
 
     def eval(self, cases: list[dict]) -> Evaluation:
         """Evaluate ordinary page ranking with q/gold cases in input order."""

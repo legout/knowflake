@@ -235,7 +235,7 @@ knowflake publish --to "s3://example-bucket/manuals" --selection selection.json 
 selection and `--model`. The operation ID is a lowercase UUID that you choose once
 per publication. **Repeat it on every retry**: a committed operation is returned
 as `reused` with its original publication ID, without uploading again, even after
-local changes or a later publication.
+local changes or a later publication, or if the selection file or model is gone.
 
 The result has `status` (`created` or `reused`), `publication_id`, `bundle_id`,
 `operation_id` and `fingerprint`; with `--json`, this `status` replaces `ok`.
@@ -256,6 +256,11 @@ ETags and show a replaced object at once. The credentials need `GetObject`,
 including index files, and is held in memory while it is sent. Path-style
 addressing is used; without `endpoint` the host is `s3.REGION.amazonaws.com`.
 
+**The first publication needs an empty prefix and permission to list it.** While
+there is no `current.json`, the prefix may hold only interrupted uploads of the same
+bundle and a zero-byte folder object for the prefix itself. Anything else, or more
+than 100,000 objects, is a `destination_conflict`, and nothing is written.
+
 ### Credentials and environment
 
 Credentials come only from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, if
@@ -271,14 +276,23 @@ because they would change the approved connection (letter case is ignored):
 | --- | --- |
 | `AWS_ENDPOINT`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3` | If it is not the endpoint of the target; always for a target without one. |
 | `AWS_SESSION_TOKEN` (empty), `AWS_TOKEN`, `SESSION_TOKEN`, `TOKEN` | Unless `AWS_SESSION_TOKEN` holds a token. |
-| `AWS_PROXY_URL`, `PROXY_URL` | Always. `HTTPS_PROXY` works for an `https` endpoint. |
+| `AWS_SERVER_SIDE_ENCRYPTION`, `AWS_SSE_KMS_KEY_ID`, `AWS_SSE_BUCKET_KEY_ENABLED`, `AWS_SSE_CUSTOMER_KEY_BASE64` | Always. Set default encryption on the bucket instead. |
+| `AWS_REQUEST_PAYER`, `AWS_CHECKSUM_ALGORITHM`, `AWS_DEFAULT_CONTENT_TYPE`, `AWS_USER_AGENT` | Always. |
+| `AWS_PROXY_URL`, `AWS_PROXY_CA_CERTIFICATE`, `AWS_PROXY_EXCLUDES` | Always. `HTTPS_PROXY` works for an `https` endpoint. |
+| `AWS_DISABLE_SYSTEM_CERTIFICATES`, `AWS_HTTP1_ONLY`, `AWS_HTTP2_ONLY`, `AWS_HTTP2_KEEP_ALIVE_INTERVAL`, `AWS_HTTP2_KEEP_ALIVE_TIMEOUT`, `AWS_HTTP2_KEEP_ALIVE_WHILE_IDLE`, `AWS_HTTP2_MAX_FRAME_SIZE`, `AWS_POOL_IDLE_TIMEOUT`, `AWS_POOL_MAX_IDLE_PER_HOST`, `AWS_RANDOMIZE_ADDRESSES` | Always. |
+| All names in the three rows above without `AWS_`, such as `USER_AGENT` | Always; LanceDB reads them too. |
+| `AWS_EC2_METADATA_SERVICE_ENDPOINT` | Always. |
+| `OBJECT_STORE_CLIENT_*`, `LANCE_*` | Always. They change how LanceDB builds or reads the index. |
 | `HTTP_PROXY`, `ALL_PROXY` | For an `http` endpoint, unless `NO_PROXY` lists its host; `*` does not count. |
-| `AWS_ALLOW_HTTP` | For an `http` endpoint, unless it is `true` or `1`. |
+| `AWS_ALLOW_HTTP`, `AZURE_STORAGE_ALLOW_HTTP`, `AZURE_STORAGE_USE_HTTP` | Unless `true` or `1` for an `http` endpoint, `false` or `0` for an `https` one. LanceDB reads all three for S3. |
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | If it is not a plain region name. |
 
-Settings for signing, addressing, certificate checks, conditional writes, bucket
-and timeouts, such as `AWS_SKIP_SIGNATURE` or `AWS_ALLOW_INVALID_CERTIFICATES`,
-have no effect.
+Settings for signing, addressing, certificate checks, conditional writes, bucket,
+tagging and timeouts, such as `AWS_SKIP_SIGNATURE` or
+`AWS_ALLOW_INVALID_CERTIFICATES`, have no effect. Neither do `AWS_PROFILE`, role and
+container credentials, `AWS_OUTPUT` or `AWS_PAGER`. If `AWS_PROFILE` is set but no
+region is, in the environment or the profile, LanceDB asks the EC2 metadata address
+for one and the answer is ignored; set `AWS_REGION` to avoid that request.
 
 ### Publication errors
 
@@ -288,7 +302,7 @@ In addition to the preview's codes:
 | --- | --- |
 | `preview_changed` | The files, selection, target or index recipe no longer match `--expect`. Nothing was sent; review a new preview. |
 | `operation_conflict` | This operation ID already published another fingerprint. |
-| `destination_conflict` | The prefix belongs to another bundle or holds an unknown or damaged record. |
+| `destination_conflict` | The prefix belongs to another bundle, holds an unknown or damaged record, or is [not empty](#destination-requirements) before the first publication. |
 | `publication_incomplete` | Not published, or it cannot be determined. Repeat with the same operation ID. |
 | `publication_unavailable` | The store cannot be reached, the bucket does not exist, or an optional package is missing. |
 | `access_denied` | The store refused the credentials. Without write permission this shows at the first upload. |
@@ -303,7 +317,7 @@ Schema version 1. All keys are below the prefix, all records are JSON.
 | Key | Content |
 | --- | --- |
 | `current.json` | The only object that is ever replaced: `schema_version`, `bundle_id`, `publication_id` and `catalog_sha256`, the digest of that publication's catalog. |
-| `publications/ID/catalog.json` | `schema_version`, `bundle_id` and `publications`: every committed publication up to and including this one, oldest first, each with `publication_id`, `operation_id`, `fingerprint` and `manifest_sha256`. An operation ID occurs once. |
+| `publications/ID/catalog.json` | `schema_version`, `bundle_id` and `publications`: every committed publication up to and including this one, oldest first, each with `publication_id`, `operation_id`, `fingerprint` and `manifest_sha256`. |
 | `publications/ID/manifest.json` | `schema_version`, `publication_id`, `operation_id`, all fields of the [preview](python.md#preview-a-publication), `objects` and `table`. |
 | `publications/ID/files/PATH` | Unchanged bytes of each approved file and approved original at its bundle path. |
 | `publications/ID/index/passages.lance/` | The LanceDB table with exactly the passages of the selected captures, one row each, with its full `citation`. |
@@ -314,7 +328,9 @@ table, `targets` (its row count) and `build`: `format`, `backend`, `analyzer`,
 `bundle_id`, `vectors` if present, and `inputs`, the indexed captures by path. A
 row's `capture` is the position of its path among the sorted `inputs`.
 
-A version is published only if the catalog named by `current.json` lists it.
+`manifest.json` is uploaded first and `catalog.json` last, so an interrupted upload
+names its bundle. A version is published only if the catalog named by `current.json`
+lists it, and the catalog holds each operation and publication ID once.
 Neither a listing of the bucket nor the presence of a folder proves that.
 
 ## Sharing check

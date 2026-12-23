@@ -44,6 +44,7 @@ from .maintenance import (
     cmd_share,
 )
 from .publication import PublicationPreview, read_selection
+from .publication_s3 import publish
 from .reader import Bundle
 from .repair import cmd_repair
 from .write import (
@@ -308,20 +309,23 @@ def cmd_publish(vault: Path, args: argparse.Namespace) -> int:
     if not args.preview and not all(confirmed):
         raise KnowflakeError("invalid_request", "publish needs --expect FINGERPRINT and --operation-id UUID, "
                              "or --preview")
-    try:
-        data = Path(args.selection).expanduser().read_bytes()
-    except OSError as exc:
-        raise KnowflakeError("unreadable_input", f"cannot read the --selection file ({type(exc).__name__})") from None
-    selection: Any = read_selection(data)
-    if not args.preview:
-        result = Bundle(vault).publish(args.to, selection, model_path(args), expect=args.expect,
-                                       operation_id=args.operation_id)
+
+    def selection() -> Any:
+        try:
+            data = Path(args.selection).expanduser().read_bytes()
+        except OSError as exc:
+            raise KnowflakeError("unreadable_input",
+                                 f"cannot read the --selection file ({type(exc).__name__})") from None
+        return read_selection(data)
+
+    if not args.preview:  # A committed operation is recognized without reading the file.
+        result = publish(Bundle(vault)._root, args.to, selection, model_path(args), args.expect, args.operation_id)
         if args.json:
             emit(asdict(result))
         else:
             print(f"[knowflake] {result.status}: publication {result.publication_id} (operation {result.operation_id})")
         return 0
-    preview = Bundle(vault).preview_publication(args.to, selection, model_path(args))
+    preview = Bundle(vault).preview_publication(args.to, selection(), model_path(args))
     if args.json:
         emit({"status": "ok", **asdict(preview)})
     else:

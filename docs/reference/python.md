@@ -128,6 +128,7 @@ It returns a `PublicationResult` with `status` (`"created"`, or `"reused"` if th
 operation was already committed), `publication_id`, `bundle_id`, `operation_id`
 and `fingerprint`. Failures raise `KnowflakeError`. It needs
 `knowflake[s3,lancedb]`, or `knowflake[s3,lancedb-hybrid]` with `model`. The
+first publication needs an empty prefix and permission to list it. The
 [CLI reference](cli.md#publish-to-s3) describes the credentials, environment,
 error codes and [published objects](cli.md#published-objects).
 
