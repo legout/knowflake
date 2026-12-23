@@ -1,14 +1,13 @@
 # Knowflake
 
-Read and maintain source-grounded Markdown knowledge bundles locally.
-Markdown is the source of truth; a rebuildable SQLite FTS5 index supports
-search. Knowflake provides a CLI and a Python API.
-
-For proposed changes, see the [design notes on document intake and citation](project/handoff.md). The commands below describe the current package.
+Maintain source-grounded Markdown bundles with the CLI or Python API.
+Ingest reading copies, search passages and cite the exact edition, figure or
+table row. Preview a selection offline before publishing it to S3. Readers
+can search published versions and resolve citations without a local bundle.
 
 ## Install
 
-Requires Python 3.12+ and SQLite with FTS5. The package uses the Python
+Requires Python 3.12+ and SQLite with FTS5. The base package uses only the Python
 standard library; Git is required for sharing checks.
 
 ```sh
@@ -20,6 +19,22 @@ python -m pip install knowflake
 
 knowflake --version
 ```
+
+For optional features, install the combination you need in the environment
+where you run Knowflake:
+
+```sh
+python -m pip install "knowflake[sqlite-hybrid]"     # SQLite text + vectors
+python -m pip install "knowflake[lancedb]"           # LanceDB text
+python -m pip install "knowflake[lancedb-hybrid]"    # LanceDB text + vectors
+python -m pip install "knowflake[s3]"                # remote evidence
+python -m pip install "knowflake[s3,lancedb]"        # publish and search
+python -m pip install "knowflake[s3,lancedb-hybrid]" # with vectors
+```
+
+SQLite text search and publication preview need no extras. For hybrid
+search, supply the [local multilingual E5-small files](https://github.com/legout/knowflake/blob/main/docs/reference/cli.md#hybrid-search).
+Knowflake does not download them.
 
 Installation does not create a bundle. To create and search one in a directory
 you may write to:
@@ -49,7 +64,7 @@ uv run --package knowflake python -m unittest discover -s packages/knowflake/tes
 uv build --package knowflake --out-dir dist/knowflake
 ```
 
-The independent [PDF inspection package](packages/knowflake-convert/) has
+The independent [PDF conversion package](packages/knowflake-convert/) has
 its own dependency (`pypdfium2`) and does not depend on the core:
 
 ```sh
