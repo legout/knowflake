@@ -302,13 +302,25 @@ def print_publication(preview: PublicationPreview) -> None:
 
 
 def cmd_publish(vault: Path, args: argparse.Namespace) -> int:
-    if not args.preview:
-        raise KnowflakeError("invalid_request", "publish needs --preview; uploading is not supported yet")
+    confirmed = [args.expect is not None, args.operation_id is not None]
+    if args.preview and any(confirmed):
+        raise KnowflakeError("invalid_request", "--preview cannot be combined with --expect or --operation-id")
+    if not args.preview and not all(confirmed):
+        raise KnowflakeError("invalid_request", "publish needs --expect FINGERPRINT and --operation-id UUID, "
+                             "or --preview")
     try:
         data = Path(args.selection).expanduser().read_bytes()
     except OSError as exc:
         raise KnowflakeError("unreadable_input", f"cannot read the --selection file ({type(exc).__name__})") from None
     selection: Any = read_selection(data)
+    if not args.preview:
+        result = Bundle(vault).publish(args.to, selection, model_path(args), expect=args.expect,
+                                       operation_id=args.operation_id)
+        if args.json:
+            emit(asdict(result))
+        else:
+            print(f"[knowflake] {result.status}: publication {result.publication_id} (operation {result.operation_id})")
+        return 0
     preview = Bundle(vault).preview_publication(args.to, selection, model_path(args))
     if args.json:
         emit({"status": "ok", **asdict(preview)})
@@ -458,7 +470,8 @@ def main() -> int:
     ap_promote.add_argument("capture_id")
     ap_promote.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
     ap_publish = sub.add_parser("publish", help="with --preview: list exactly what a publication would disclose, "
-                                                 "offline and read-only")
+                                                 "offline and read-only; with --expect and --operation-id: "
+                                                 "upload it and make it current")
     ap_publish.add_argument("--to", metavar="TARGET", required=True,
                             help="s3://BUCKET/PREFIX, or s3://BUCKET/PREFIX?endpoint=https://HOST[:PORT] for an "
                                  "S3-compatible service; never credentials")
@@ -466,8 +479,11 @@ def main() -> int:
                             help='JSON: {"sources": {"SOURCE_ID": ["CAPTURE_UUID"]}, "originals": ["SHA256"]}; '
                                  "originals are withheld unless listed")
     ap_publish.add_argument("--model", metavar="DIR",
-                            help="local E5-small directory: state an index with vectors; files are only verified")
-    ap_publish.add_argument("--preview", action="store_true", help="required; uploading is not supported yet")
+                            help="local E5-small directory: publish an index with vectors; never uploaded")
+    ap_publish.add_argument("--preview", action="store_true", help="show the listing and its fingerprint only")
+    ap_publish.add_argument("--expect", metavar="FINGERPRINT", help="fingerprint of the approved preview")
+    ap_publish.add_argument("--operation-id", metavar="UUID",
+                            help="lowercase UUID you choose for this publication; repeat it on every retry")
     ap_publish.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
     ap_eval = sub.add_parser("eval", help="read-only hit@k and MRR@10 for the current search ranking")
     ap_eval.add_argument("cases", help="JSONL with q and gold vault-relative Markdown paths")

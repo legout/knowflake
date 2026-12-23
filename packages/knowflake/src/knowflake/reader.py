@@ -64,6 +64,7 @@ from .maintenance import (
 from .page_jobs import PageResult, apply_pages, resume_pages
 from .pages import PagePreview, page_paths, preview_pages
 from .publication import PublicationPreview, preview_publication
+from .publication_s3 import PublicationResult, publish
 from .repair import RepairReport, repair_bundle, write_mapping
 from .retrieval import SearchBuild, check_backend, refresh_passages
 from .write import IngestResult, WriteResult, _ingest, _promote, evidence_set
@@ -355,6 +356,14 @@ class Bundle:
         are withheld unless their digest is listed. `model` adds vectors to the stated index recipe; its
         files are only verified. The `fingerprint` changes with any bound input."""
         return preview_publication(self._root, target, selection, model)
+
+    def publish(self, target: str, selection: Mapping, model: str | Path | None = None, *, expect: str,
+                operation_id: str) -> PublicationResult:
+        """Upload exactly what the preview with fingerprint `expect` listed, with its own index, and make it
+        the current publication of `target` in one step; the bundle is not changed. Choose a new lowercase
+        UUID as `operation_id` and keep it for every retry: a committed operation is returned as `reused`
+        without uploading again. Credentials come only from the environment."""
+        return publish(self._root, target, selection, model, expect, operation_id)
 
     def eval(self, cases: list[dict]) -> Evaluation:
         """Evaluate ordinary page ranking with q/gold cases in input order."""
