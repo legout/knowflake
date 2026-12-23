@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -61,10 +62,10 @@ class PublicationTest(unittest.TestCase):
                                       "no-archive": [self.c.capture_id]}}
         self.selection_file = self.root / "selection.json"
 
-    def cli(self, selection=None, target=TARGET, *, raw=None):
+    def cli(self, selection=None, target=TARGET, *, raw=None, plain=False):
         self.selection_file.write_text(raw if raw is not None else json.dumps(selection or self.selection), encoding="utf-8")
         return subprocess.run(["knowflake", "--vault", str(self.vault), "publish", "--to", target,
-                               "--selection", str(self.selection_file), "--preview", "--json"],
+                               "--selection", str(self.selection_file), "--preview", *([] if plain else ["--json"])],
                               capture_output=True, text=True, timeout=30)
 
     def preview(self, selection=None, target=TARGET, **kwargs):
@@ -162,7 +163,31 @@ class PublicationTest(unittest.TestCase):
                 if capture["capture_id"] in (self.a.capture_id, self.b.capture_id):
                     self.assertEqual(capture["original"]["status"], "included")
 
-    def assert_rejected(self, selection, code, target=TARGET):
+        # Plain output states the same coverage facts as JSON, each with its page.
+        pages = [{"pdf_page": 1, "status": "text", "method": "native"},
+                 {"pdf_page": 2, "status": "text", "method": "native"},
+                 {"pdf_page": 3, "status": "text", "method": "ocr", "issues": ["faint print", "torn corner"]},
+                 {"pdf_page": 4, "status": "text", "method": "ocr"}]
+        reading, mapping = self.root / "scan.md", self.root / "scan.json"
+        reading.write_text("Scanned limit.", encoding="utf-8")
+        mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "excerpt",
+                                       "coverage": {"page_count": 4, "pages": pages}}), encoding="utf-8")
+        scan = self.bundle.ingest(self.root / "shared.txt", reading_copy=reading, metadata=mapping,
+                                  title="Scan", source_id="scan")
+        selection = {"sources": {"scan": [scan.capture_id]}}
+        shown = json.loads(self.cli(selection).stdout)["sources"][0]["captures"][0]["coverage"]["pages"]
+        self.assertEqual(shown, pages)
+        run = self.cli(selection, plain=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        lines = run.stdout.splitlines()
+        for issue in ("faint print", "torn corner"):
+            line = next((line for line in lines if issue in line), "")
+            self.assertRegex(line, r"\b3\b.*\btext\b.*\bocr\b")
+            self.assertNotRegex(line, r"\b[124]\b")
+        self.assertTrue(any(re.search(r"\b1-2\b.*\btext\b.*\bnative\b", line) for line in lines), run.stdout)
+        self.assertTrue(any(re.search(r"\b4\b.*\btext\b.*\bocr\b", line) for line in lines), run.stdout)
+
+    def assert_rejected(self, selection, code, target=TARGET, named=""):
         with self.assertRaises(KnowflakeError) as caught:
             self.bundle.preview_publication(target, selection)
         self.assertEqual(caught.exception.code, code)
@@ -170,6 +195,12 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         response = json.loads(run.stdout)
         self.assertEqual((response["status"], response["code"]), ("error", code))
+        plain = self.cli(selection, target, plain=True)
+        self.assertEqual(plain.returncode, 1)
+        for shown in (str(caught.exception), run.stdout + run.stderr, plain.stdout + plain.stderr):
+            self.assertIn(named, shown)
+            self.assertNotIn(str(self.root), shown)
+            self.assertNotIn("Traceback", shown)
 
     def test_selection_rejections(self):
         invalid = [
@@ -217,6 +248,28 @@ class PublicationTest(unittest.TestCase):
         finally:
             image.unlink()
             image.write_bytes(saved)
+        record, folder = "sources/manual/source.json", f"sources/manual/{self.a.capture_id}"
+        preferred = f"sources/manual/{self.omitted.capture_id}"
+        archive = self.bundle.read(self.a.path).metadata["preserved_original"]
+        for denied, code, named in (
+                (record, "unreadable_source", record), ("sources/manual", "unreadable_source", record),
+                (folder, "damaged_capture", f"{folder}/capture.md"),
+                *((f"{folder}/{name}", "damaged_capture", f"{folder}/{name}")
+                  for name in ("capture.md", "capture.json", "limits.csv", "figure.png")),
+                (preferred, "broken_preference", f"{preferred}/capture.md"),
+                (f"{preferred}/capture.json", "broken_preference", f"{preferred}/capture.json"),
+                (archive, "original_unavailable", archive),
+                (Path(archive).parent.as_posix(), "original_unavailable", archive)):
+            path = self.vault / denied
+            mode = path.stat().st_mode
+            with self.subTest(denied=denied):
+                if os.geteuid() == 0:
+                    self.skipTest("root reads files regardless of their mode")
+                try:
+                    path.chmod(0)
+                    self.assert_rejected(selection, code, named=named)
+                finally:
+                    path.chmod(mode)
 
     def test_interrupted_intake_is_rejected(self):
         from unittest.mock import patch

@@ -271,12 +271,16 @@ def print_publication(preview: PublicationPreview) -> None:
             print(f"  capture: {capture.capture_id}  {capture.title}\n"
                   f"    edition: {capture.edition or 'not stated'}  scope: {capture.scope}  "
                   f"captured: {capture.captured_at}")
-            pages: dict[str, list[int]] = {}
-            for page in (capture.coverage or {}).get("pages", []):
-                pages.setdefault(page["status"], []).append(page["pdf_page"])
-            print(f"    coverage: {(capture.coverage or {}).get('page_count', 'unknown')} page(s)"
-                  + "".join(f"; {status} {page_list(sorted(found))}" for status, found in sorted(pages.items()))
-                  if capture.coverage else "    coverage: not supplied")
+            coverage = capture.coverage or {}
+            print(f"    coverage: {coverage.get('page_count', 'unknown')} page(s)" if coverage else
+                  "    coverage: not supplied")
+            pages: dict[tuple, list[int]] = {}
+            for page in coverage.get("pages", []):
+                facts = page["status"], page.get("method"), tuple(page.get("issues", []))
+                pages.setdefault(facts, []).append(page["pdf_page"])
+            for (status, method, issues), found in sorted(pages.items(), key=lambda item: min(item[1])):
+                print(f"      {page_list(sorted(found))}: {status}{f', method {method}' if method else ''}"
+                      + (f"; issues: {'; '.join(issues)}" if issues else ""))
             if capture.extraction:
                 print("    extraction: " + ", ".join(f"{k} {v}" for k, v in capture.extraction.items()))
             for warning in capture.warnings:

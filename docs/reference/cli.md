@@ -206,15 +206,19 @@ percent-decoding. Letter case, a default port and IPv6 notation in the endpoint
 make no difference to the fingerprint; `localhost` and `127.0.0.1` are different
 endpoints. Environment settings are never used.
 
+A capture with a stored image name that contains a percent escape, such as
+`a%20b.png`, is refused by the preview.
+
 | Code | Meaning |
 | --- | --- |
 | `invalid_request` | The target is not supported, or `--preview` is missing. |
 | `unreadable_input` | The selection file cannot be read. |
 | `selection_invalid` | The selection is malformed, repeats an entry, names something that is not a capture of that source, omits a preferred capture, or names an original that no selected capture archived. |
 | `incomplete_capture` | The intake of a selected capture did not finish. |
-| `damaged_capture` | A selected capture, its companion, or a required table or image is missing, altered or a symlink. |
+| `unreadable_source` | The `source.json` of a selected source cannot be read. |
+| `damaged_capture` | A selected capture, its companion, or a required table or image is missing, altered, unreadable or a symlink. |
 | `broken_preference` | As in the default passage search. |
-| `original_unavailable` | The archive of an approved original is lost or altered. |
+| `original_unavailable` | The archive of an approved original is lost or altered, or the archive of any selected capture cannot be read. |
 | `model_unavailable`, `model_mismatch` | A file of `--model` is missing or not the supported one. |
 
 ## Sharing check
