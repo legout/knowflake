@@ -342,6 +342,25 @@ class PublicationTest(unittest.TestCase):
         new_selection = {"sources": {**self.selection["sources"], "manual": [another.capture_id]}}
         self.assertNotEqual(first, self.preview(new_selection)["fingerprint"])
 
+    def test_changed_bound_bytes_change_fingerprint_at_fixed_selection(self):
+        before = self.preview()
+        self.bundle.verify(self.a.path, by="agent:synthetic")  # Changes capture.md, not its evidence.
+        after = self.preview()
+        self.assertNotEqual(before["fingerprint"], after["fingerprint"])
+        files = [next(c for s in r["sources"] for c in s["captures"] if c["capture_id"] == self.a.capture_id)["files"]
+                 for r in (before, after)]
+        self.assertEqual([old["path"] for old, new in zip(*files, strict=True) if old != new], [self.a.path])
+        self.assertIn(self.file_entry(self.a.path, "reading_copy"), files[1])
+
+    def test_lost_or_altered_archive_is_not_reported_as_withheld(self):
+        path = self.vault / self.bundle.read(self.a.path).metadata["preserved_original"]
+        for status, change in (("damaged", lambda: path.write_bytes(b"altered")), ("missing", path.unlink)):
+            change()
+            with self.subTest(status=status):
+                originals = {c["capture_id"]: c["original"] for s in self.preview()["sources"] for c in s["captures"]}
+                self.assertEqual(originals[self.a.capture_id], {"sha256": self.shared, "status": status})
+                self.assertEqual(originals[self.c.capture_id]["status"], "not_retained")
+
     @unittest.skipUnless(os.environ.get("KNOWFLAKE_TEST_E5_DIR"), "local E5 model not supplied")
     def test_model_recipe_changes_fingerprint(self):
         text = self.preview()
