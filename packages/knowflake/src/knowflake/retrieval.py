@@ -248,13 +248,12 @@ def _valid_input(name: str, item: object) -> bool:
             and all(TABLE_PATH_RE.fullmatch(table) for table in item["tables"]))
 
 
-def _stored_binding(record: object, backend: str, identity: str | None) -> dict:
+def stored_binding(record: object, backend: str, identity: str | None, remedy: str = "") -> dict:
     """What the index is bound to, with checked inputs. A damaged record is unavailable; an intact one of another
-    format, backend, analyzer or bundle is stale."""
-    damaged = KnowflakeError("index_unavailable", f"the {backend} search index has damaged build metadata; "
-                             f"{refresh_hint(backend)}")
-    stale = KnowflakeError("stale_index", f"the {backend} search index is incompatible; "
-                           f"{refresh_hint(backend)}")
+    format, backend, analyzer or bundle is stale. `remedy` replaces the advice for a local index."""
+    remedy = remedy or refresh_hint(backend)
+    damaged = KnowflakeError("index_unavailable", f"the {backend} search index has damaged build metadata; {remedy}")
+    stale = KnowflakeError("stale_index", f"the {backend} search index is incompatible; {remedy}")
     if not isinstance(record, str):
         raise damaged
     try:
@@ -275,14 +274,14 @@ def _stored_binding(record: object, backend: str, identity: str | None) -> dict:
     return binding
 
 
-def _check_vectors(binding: dict, backend: str) -> None:
+def check_vectors(binding: dict, backend: str, remedy: str = "") -> None:
     """Only a hybrid search depends on the vectors; full text ignores them."""
     if "vectors" not in binding:
         raise KnowflakeError("index_unavailable", f"the {backend} search index holds full text only; "
-                             "refresh it with the local model")
+                             + (remedy or "refresh it with the local model"))
     if binding["vectors"] != RECIPE:
         raise KnowflakeError("stale_index", "the vectors were made with another model or preprocessing; "
-                             f"refresh the {backend} search index with the local model")
+                             + (remedy or f"refresh the {backend} search index with the local model"))
 
 
 def _check_current(vault: Path, inputs: dict[str, dict], backend: str) -> None:
@@ -411,6 +410,42 @@ def _read_sqlite(vault: Path, answer: Callable[[object, Any], tuple]) -> tuple:
         raise KnowflakeError("index_unavailable", f"the sqlite search index is unreadable ({exc}); {hint}") from None
 
 
+def select_rows(index: Any, inputs: dict[str, dict], preferences: dict[str, str], query: str, limit: int,
+                show_all: bool, source_id: str | None, capture_id: str | None, history: bool,
+                encode: Callable[[str], bytes] | None) -> tuple[list[str], list[tuple]]:
+    """(eligible capture paths, ranked rows) of a local or published index. Eligibility applies before every
+    candidate limit; with `encode` the search is hybrid."""
+    eligible = [
+        path for path, item in inputs.items()
+        if (show_all or item["status"] not in ("deprecated", "replaced"))
+        and source_id in (None, item["source_id"])
+        and (item["capture_id"] == capture_id if capture_id is not None else
+             history or preferences.get(item["source_id"], item["capture_id"]) == item["capture_id"])]
+    index.select(inputs, eligible)
+    return eligible, (_ranked(index, query, limit) if encode is None else _hybrid(index, query, encode(query), limit))
+
+
+def search_hits(vault: Path, rows: list[tuple], inputs: dict[str, dict], preferences: dict[str, str],
+                captures: _SearchCaptures) -> list[SearchHit]:
+    """The hits of these rows; review state and warnings come from the capture files in `vault`."""
+    now = dt.datetime.now(dt.timezone.utc)
+    hits = []
+    for citation, path, heading, snippet in rows:
+        item, note = inputs[path], parse_note(vault / path, vault)
+        trust, stale = review_state(note["stale_after"], note["verified"], now)
+        hits.append(SearchHit(
+            path, "capture", snippet, note["status"], trust, stale, False, heading=heading, citation=citation,
+            source_id=item["source_id"], capture_id=item["capture_id"],
+            preferred=preferences.get(item["source_id"]) == item["capture_id"],
+            warnings=captures.limits(vault / path, citation.rsplit("/", 1)[-1])))
+    return hits
+
+
+def miss_warnings(vault: Path, eligible: list[str], captures: _SearchCaptures) -> tuple[str, ...]:
+    """The known limits of the captures that a scoped search looked at in vain."""
+    return tuple(dict.fromkeys(w for path in eligible for w in captures.limits(vault / path)))
+
+
 def search_passages(vault: Path, backend: str, query: str, limit: int, show_all: bool, source_id: str | None,
                     capture_id: str | None, history: bool, mode: str = "text",
                     model: str | Path | None = None) -> PassageSearchResult:
@@ -426,38 +461,23 @@ def search_passages(vault: Path, backend: str, query: str, limit: int, show_all:
     preferences = source_preferences(vault, current=capture_id is None and not history,
                                      validate=captures.validate)
 
+    encode = None if model is None else lambda text, directory=model: LocalE5(directory).query(text)
+
     def answer(record: object, index: Any) -> tuple[dict[str, dict], list[str], list[tuple]]:
-        binding = _stored_binding(record, backend, identity)
+        binding = stored_binding(record, backend, identity)
         inputs = binding["inputs"]
         _check_current(vault, inputs, backend)
-        eligible = [
-            path for path, item in inputs.items()
-            if (show_all or item["status"] not in ("deprecated", "replaced"))
-            and source_id in (None, item["source_id"])
-            and (item["capture_id"] == capture_id if capture_id is not None else
-                 history or preferences.get(item["source_id"], item["capture_id"]) == item["capture_id"])]
-        index.select(inputs, eligible)
-        if model is None:
-            return inputs, eligible, _ranked(index, query, limit)
-        _check_vectors(binding, backend)
-        return inputs, eligible, _hybrid(index, query, LocalE5(model).query(query), limit)
+        if encode:
+            check_vectors(binding, backend)
+        return inputs, *select_rows(index, inputs, preferences, query, limit, show_all, source_id, capture_id,
+                                    history, encode)
 
     if backend == "lancedb":
         from .retrieval_lancedb import read_lancedb
         inputs, eligible, rows = read_lancedb(vault, answer)
     else:
         inputs, eligible, rows = _read_sqlite(vault, answer)
-    now = dt.datetime.now(dt.timezone.utc)
-    hits = []
-    for citation, path, heading, snippet in rows:
-        item, note = inputs[path], parse_note(vault / path, vault)
-        trust, stale = review_state(note["stale_after"], note["verified"], now)
-        hits.append(SearchHit(
-            path, "capture", snippet, note["status"], trust, stale, False, heading=heading, citation=citation,
-            source_id=item["source_id"], capture_id=item["capture_id"],
-            preferred=preferences.get(item["source_id"]) == item["capture_id"],
-            warnings=captures.limits(vault / path, citation.rsplit("/", 1)[-1])))
-    warnings: tuple[str, ...] = ()
-    if not hits and (source_id is not None or capture_id is not None):
-        warnings = tuple(dict.fromkeys(w for path in eligible for w in captures.limits(vault / path)))
-    return PassageSearchResult(hits, warnings=warnings, backend=backend, mode=mode, analyzer=ANALYZERS[backend])
+    hits = search_hits(vault, rows, inputs, preferences, captures)
+    scoped = source_id is not None or capture_id is not None
+    return PassageSearchResult(hits, warnings=miss_warnings(vault, eligible, captures) if scoped and not hits else (),
+                               backend=backend, mode=mode, analyzer=ANALYZERS[backend])

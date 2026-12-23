@@ -563,6 +563,30 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
         return SearchResult(hits, hidden=hidden)
 
 
+def engine_label(backend: str, mode: str | None, analyzer: str) -> str:
+    return f"backend {backend}, {'hybrid' if mode == 'hybrid' else 'full text'} ({analyzer})"
+
+
+def print_passage(item: SearchHit, file: Path | str) -> None:
+    status = item.status if item.status != "stable" else ""
+    marks = [item.kind, item.verification, status, "STALE" if item.stale else "",
+             "newer than index" if item.newer_than_index else "", "partial word" if item.partial else "",
+             "not preferred" if item.capture_id and not item.preferred else ""]
+    where = (f"{file}  {item.citation}" if item.citation
+             else f"{file}#{item.anchor}" if item.anchor
+             else f"{file}  (no unique anchor; not citable)")
+    print(f"{where}\n    {item.heading or '(text before the first heading)'}  "
+          f"[{' '.join(m for m in marks if m)}]\n    …{item.snippet}…")
+    for warning in item.warnings:
+        print(f"    warning: {warning}")
+
+
+def print_passage_miss(result: SearchResult, query: str) -> None:
+    print(f"[knowflake] No passages match {query!r}.")
+    for warning in result.warnings:
+        print(f"[knowflake] searched capture limit: {warning}")
+
+
 def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
                raw: bool = False, personal: bool = False, passages: bool = False,
                source_id: str | None = None, capture_id: str | None = None, history: bool = False,
@@ -581,7 +605,7 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
         sys.exit(search_error(exc, vault, raw))
 
     if backend:
-        print(f"[knowflake] backend {backend}, {'hybrid' if mode == 'hybrid' else 'full text'} ({vars(result)['analyzer']})")
+        print(f"[knowflake] {engine_label(backend, mode, vars(result)['analyzer'])}")
     if result.fallback_unavailable:
         print("[knowflake] partial-word fallback unavailable: this SQLite or index has no FTS5 trigram; "
               "showing exact word matches only")
@@ -589,28 +613,17 @@ def cmd_search(vault: Path, query: str, limit: int, show_all: bool,
         print(f"[knowflake] {len(gone)} indexed file(s) no longer exist and are not shown "
               f"({', '.join(gone[:3])}{', …' if len(gone) > 3 else ''}); an authorized `index` run refreshes the index")
     for item in result.hits:
-        status = item.status if item.status != "stable" else ""
         if passages:
-            marks = [item.kind, item.verification, status, "STALE" if item.stale else "",
-                     "newer than index" if item.newer_than_index else "", "partial word" if item.partial else "",
-                     "not preferred" if item.capture_id and not item.preferred else ""]
-            where = (f"{vault / item.path}  {item.citation}" if item.citation
-                     else f"{vault / item.path}#{item.anchor}" if item.anchor
-                     else f"{vault / item.path}  (no unique anchor; not citable)")
-            print(f"{where}\n    {item.heading or '(text before the first heading)'}  "
-                  f"[{' '.join(m for m in marks if m)}]\n    …{item.snippet}…")
-            for warning in item.warnings:
-                print(f"    warning: {warning}")
+            print_passage(item, vault / item.path)
         else:
+            status = item.status if item.status != "stable" else ""
             meta = " ".join(x for x in (item.note_type, item.verification, status, item.tags) if x)
             stale = " [STALE]" if item.stale else ""
             print(f"{vault / item.path}\n    {item.title}  [{meta}]{stale}\n    …{item.snippet}…")
     if result.hits:
         return 0
     if passages:
-        print(f"[knowflake] No passages match {query!r}.")
-        for warning in result.warnings:
-            print(f"[knowflake] searched capture limit: {warning}")
+        print_passage_miss(result, query)
     else:
         extra = f" ({result.hidden} deprecated entries hidden; use --all to show them)" if result.hidden else ""
         print(f"[knowflake] No matches for {query!r}.{extra}")

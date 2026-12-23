@@ -385,6 +385,14 @@ def _connection(destination: Destination, environ: Mapping[str, str]) -> dict[st
     return {"key": key, "secret": secret, "token": token, "region": region, "endpoint": endpoint, "http": http}
 
 
+class Unlisted(Exception):
+    """A listing failed: denied, missing (no such bucket), foreign (an impossible key) or failed."""
+
+    def __init__(self, problem: str):
+        super().__init__(problem)
+        self.problem = problem
+
+
 class Store:
     """The S3 client of one destination, enough to read it. It never retries: a repeated write could follow
     one that took effect. Methods report a problem as a word, never as the client's exception."""
@@ -455,21 +463,26 @@ class Store:
         """The problem with an object that is not read: "" if the store has it."""
         return self._attempt(lambda: self.obstore.head(self.quick, self._key(name)))[1]
 
-
-class _Publisher(Store):
-    """Adds the writes, a listing and the LanceDB client, which reopens the uploaded index."""
-    NEEDS = "publishing needs the optional packages of knowflake[s3,lancedb], or knowflake[s3,lancedb-hybrid] with a model"
-
-    def __init__(self, destination: Destination):
-        super().__init__(destination)
+    def entries(self, name: str = "") -> Iterator[tuple[str, int]]:
+        """(path below `name`, size) of all objects there, one request per 1000. Raises `Unlisted`."""
+        from obstore import exceptions as known
+        folder = self._key(name) if name else self.prefix
         try:
-            require_lancedb()
-        except KnowflakeError:
-            raise KnowflakeError("publication_unavailable", self.NEEDS) from None
-        # The read timeout also runs while a body is sent, so a large upload needs the longer one.
-        self.patient = self._client(TOTAL)
+            for page in self.obstore.list(self.quick, folder, chunk_size=1000):
+                for item in page:
+                    yield item["path"].removeprefix(folder).removeprefix("/"), item["size"]
+        except known.InvalidPathError:  # A key that this client cannot name, so never one of ours.
+            raise Unlisted("foreign") from None
+        except Exception as exc:
+            # For a listing, unlike all other requests, the client tells the status only in its message.
+            status = re.search(r"status code: (\d{3})", str(exc))
+            raise Unlisted({"401": "denied", "403": "denied", "404": "missing"}.get(
+                status[1] if status else "", "failed")) from None
 
-    def _lance_options(self) -> dict[str, str]:
+    def lance_uri(self, name: str) -> str:
+        return f"s3://{self.bucket}/{quote(self._key(name))}"
+
+    def lance_options(self) -> dict[str, str]:
         link = self.link
         secure = {"aws_session_token": link["token"]} if link["token"] else {}
         return {"aws_bucket": self.bucket, "aws_access_key_id": link["key"], "aws_secret_access_key": link["secret"], **secure,
@@ -480,6 +493,20 @@ class _Publisher(Store):
                 "allow_http": str(link["http"]).lower(), "allow_invalid_certificates": "false",
                 "connect_timeout": f"{CONNECT}s", "read_timeout": f"{STALL}s", "timeout": f"{TOTAL}s",
                 "client_max_retries": "0", "client_retry_timeout": "1"}
+
+
+class _Publisher(Store):
+    """Adds the writes, and reopens the uploaded index with LanceDB."""
+    NEEDS = "publishing needs the optional packages of knowflake[s3,lancedb], or knowflake[s3,lancedb-hybrid] with a model"
+
+    def __init__(self, destination: Destination):
+        super().__init__(destination)
+        try:
+            require_lancedb()
+        except KnowflakeError:
+            raise KnowflakeError("publication_unavailable", self.NEEDS) from None
+        # The read timeout also runs while a body is sent, so a large upload needs the longer one.
+        self.patient = self._client(TOTAL)
 
     def check_key(self, name: str) -> None:
         """Refuse before the first upload what the client or S3 would refuse in the middle of it."""
@@ -513,19 +540,12 @@ class _Publisher(Store):
         return data, etag
 
     def listed(self) -> Iterator[tuple[str, int]]:
-        """(path below the prefix, size) of its objects, one request per 1000; a folder object loses its slash."""
-        from obstore import exceptions as known
+        """(path below the prefix, size) of its objects; a folder object loses its slash."""
         try:
-            for page in self.obstore.list(self.quick, self.prefix, chunk_size=1000):
-                for item in page:
-                    yield item["path"].removeprefix(self.prefix).removeprefix("/"), item["size"]
-        except known.InvalidPathError:  # A key that this client cannot name, so never one of ours.
-            raise _foreign_objects() from None
-        except Exception as exc:
-            # For a listing, unlike all other requests, the client tells the status only in its message.
-            status = re.search(r"status code: (\d{3})", str(exc))
-            raise (_denied() if status and status[1] in ("401", "403") else
-                   _no_bucket() if status and status[1] == "404" else _unreachable()) from None
+            yield from self.entries()
+        except Unlisted as exc:
+            raise {"denied": _denied, "missing": _no_bucket, "foreign": _foreign_objects}.get(
+                exc.problem, _unreachable)() from None
 
     def described(self, name: str) -> tuple[str, int] | None:
         """(SHA-256, size) of an object as the store returns it."""
@@ -545,8 +565,8 @@ class _Publisher(Store):
         import lancedb
 
         async def read() -> list[str]:
-            database = await lancedb.connect_async(f"s3://{self.bucket}/{quote(self._key(name))}",
-                                                   storage_options=self._lance_options())
+            database = await lancedb.connect_async(self.lance_uri(name),
+                                                   storage_options=self.lance_options())
             table = await database.open_table(TABLE)
             return sorted((await table.query().select(["citation"]).to_arrow())["citation"].to_pylist())
 
