@@ -12,8 +12,8 @@ and constraints.
 | Command | Purpose |
 | --- | --- |
 | `init` | Create a bundle; optionally set `--language` and `--search-languages`. |
-| `index` | Rebuild Markdown directory indexes and the SQLite FTS5 index. `--backend sqlite` instead refreshes only the [optional passage index](#optional-sqlite-passage-search), with `--model DIR` including vectors for [hybrid search](#hybrid-search); `--json` and `--model` need `--backend`. |
-| `search` | Search the index; `--passages` returns sections, `--source-id ID` (with `--passages`) restricts hits to one source, `--capture-id ID` targets one capture whether preferred or not, `--history` includes every capture rather than each source's preferred one, `--json` emits one result, `--personal` includes personal notes, `--fts` uses raw FTS5 syntax, `--backend sqlite` (with `--passages`) searches the [optional passage index](#optional-sqlite-passage-search), with `--mode hybrid --model DIR` also by [meaning](#hybrid-search). |
+| `index` | Rebuild Markdown directory indexes and the SQLite FTS5 index. `--backend sqlite` or `--backend lancedb` instead refreshes only that optional passage index ([SQLite](#optional-sqlite-passage-search), [LanceDB](#optional-lancedb-passage-search)), with `--model DIR` including vectors for [hybrid search](#hybrid-search); `--json` and `--model` need `--backend`. |
+| `search` | Search the index; `--passages` returns sections, `--source-id ID` (with `--passages`) restricts hits to one source, `--capture-id ID` targets one capture whether preferred or not, `--history` includes every capture rather than each source's preferred one, `--json` emits one result, `--personal` includes personal notes, `--fts` uses raw FTS5 syntax, `--backend sqlite` or `--backend lancedb` (with `--passages`) searches that optional passage index ([SQLite](#optional-sqlite-passage-search), [LanceDB](#optional-lancedb-passage-search)), with `--mode hybrid --model DIR` also by [meaning](#hybrid-search). |
 | `eval` | Evaluate search ranking against a JSONL file of `q` and `gold` paths. |
 | `add`, `idea` | Create a dated note or draft idea. |
 | `capture` | Record a repeat-safe source snapshot. |
@@ -129,6 +129,43 @@ alone returns only those, and nothing if none is among the candidates; use the
 default `text` mode for an exhaustive identifier lookup. Similar passages
 appear for almost any other query, so a hit does not mean that the question
 is answered.
+
+## Optional LanceDB passage search
+
+```sh
+pip install "knowflake[lancedb]"
+knowflake index --backend lancedb
+knowflake search "memory limit" --passages --backend lancedb --source-id manual
+```
+
+This backend works like the [SQLite one](#optional-sqlite-passage-search): the
+same options, coverage, freshness check, result fields and error codes. It has
+its own index, `search-lancedb/` in the bundle, and never reads `index.db` or
+`search-sqlite.db`. Without the package, every call reports `index_unavailable`.
+
+For [hybrid search](#hybrid-search), install `knowflake[lancedb-hybrid]`, add
+`--model DIR` to `index`, and `--mode hybrid --model DIR` to `search`. The same
+table then answers both modes; full text still needs no model. Candidates are
+combined by the same rules as with SQLite.
+
+Hit order can differ from SQLite because the text ranking does. LanceDB splits
+text at whitespace and punctuation, reduces words to their English stems and
+ignores case and accents; the result's `analyzer` says so. It scores heading,
+text and labels as one field. Snippets mark only whole words spelled as in the
+query, not other forms that also matched.
+
+A refresh builds a new table next to the current one and then switches to it,
+so a failed or killed refresh leaves the previous build in use. The next refresh
+deletes what a killed one left. Only builds listed in `current.json` are ever
+deleted. If `search-lancedb` is something else, or `current.json` is damaged, both
+commands report `index_unavailable` and change nothing: check it, then move or
+delete it yourself.
+
+The directory contains source text. It includes a `.gitignore` that keeps it out
+of Git; do not force-add it. `retract` neither updates nor removes it, even if it
+does not list it. If you built it with the command above, delete the whole
+`search-lancedb` directory yourself after `retract --apply`, while no
+refresh is running. Leave it alone if it is not your Knowflake index.
 
 ## Sharing check
 
