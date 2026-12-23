@@ -43,9 +43,10 @@ class S3Service:
                       (("if-match", "HTTP_IF_MATCH"), ("if-none-match", "HTTP_IF_NONE_MATCH")) if key in environ}
         self.requests.append((method, path, conditions))
         action = self.fault(method, path) if self.fault else None
-        if action in ("fail", "echo"):
-            body = b"<Error><Code>AccessDenied</Code><Message>fixture-key</Message></Error>" if action == "echo" else b"failure"
-            start_response("403 Forbidden" if action == "echo" else "500 Internal Server Error", [("Content-Length", str(len(body)))])
+        if action in ("fail", "echo", "echo-path"):
+            message = path.encode() if action == "echo-path" else b"fixture-key"
+            body = b"failure" if action == "fail" else b"<Error><Code>AccessDenied</Code><Message>" + message + b"</Message></Error>"
+            start_response("500 Internal Server Error" if action == "fail" else "403 Forbidden", [("Content-Length", str(len(body)))])
             return [body]
         if action == "cut":
             environ["wsgi.input"].read(min(32, int(environ.get("CONTENT_LENGTH") or 0)))
@@ -71,15 +72,18 @@ class S3Service:
                 result[key] = self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
         return result
 
-    def enforce_read_only(self):
+    def enforce_read_only(self, *, objects_only=False):
         iam = self.client_for("fixture-key", "fixture-secret", "iam")
         user = "reader-" + uuid.uuid4().hex
         iam.create_user(UserName=user)
         key = iam.create_access_key(UserName=user)["AccessKey"]
         iam.put_user_policy(UserName=user, PolicyName="read-only", PolicyDocument=json.dumps({
             "Version": "2012-10-17", "Statement": [
-                {"Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": "*"},
-                {"Effect": "Deny", "Action": "s3:PutObject", "Resource": "*"}]}))
+                {"Effect": "Allow", "Action": ["s3:GetObject"] if objects_only else
+                 ["s3:GetObject", "s3:ListBucket"],
+                 "Resource": f"arn:aws:s3:::{self.bucket}/manuals/*" if objects_only else "*"},
+                {"Effect": "Deny", "Action": ["s3:PutObject", *(["s3:ListBucket"] if objects_only else [])],
+                 "Resource": "*"}]}))
         moto.settings.INITIAL_NO_AUTH_ACTION_COUNT = 0
         return key["AccessKeyId"], key["SecretAccessKey"]
 
