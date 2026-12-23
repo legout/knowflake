@@ -93,11 +93,11 @@
     "verifier": [
       {
         "model": "openai-codex/gpt-6.1-terra",
-        "thinking": "medium"
+        "thinking": "high"
       },
       {
         "model": "zai/glm-5.4",
-        "thinking": "medium"
+        "thinking": "high"
       }
     ],
     "scout": [
