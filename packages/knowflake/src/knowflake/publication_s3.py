@@ -341,6 +341,10 @@ def _connection(destination: Destination, environ: Mapping[str, str]) -> dict[st
 
     if not REGION_RE.fullmatch(region):
         raise refuse(region_name, "is not a region name; correct it")
+    # With this name set, even to nothing, LanceDB loads the profile itself. Without a region in the
+    # environment or the profile, that loader asks a metadata service, which the profile may name.
+    if "AWS_PROFILE" in environ and not environ.get(region_name):
+        raise refuse("AWS_PROFILE", "without a region could cause a request to another service; set AWS_REGION")
     endpoint = destination.endpoint or f"https://s3.{region}.amazonaws.com"
     http = endpoint.startswith("http://")
     # Both clients honor only a listed host, not `*`; the uppercase name hides the lowercase one.

@@ -998,6 +998,19 @@ class PublicationUploadTest(unittest.TestCase):
                 self.assertIn(name, str(error))
                 if value:
                     self.assertNotIn(value, str(error))
+        # With a profile but no region LanceDB would ask a metadata service, here the one the profile names.
+        config = self.f.root / "aws-config"
+        config.write_text(f"[profile work]\nec2_metadata_service_endpoint = {other}\n")
+        plain = {name: value for name, value in os.environ.items() if name not in ("AWS_REGION", "AWS_DEFAULT_REGION")}
+        for settings in ({"AWS_PROFILE": "work"}, {"AWS_PROFILE": ""},
+                         {"AWS_PROFILE": "work", "AWS_REGION": "", "AWS_DEFAULT_REGION": ""}):
+            with self.subTest(settings=settings), patch.dict(
+                    os.environ, {**plain, "AWS_CONFIG_FILE": str(config), **settings}, clear=True):
+                start = len(self.service.requests)
+                error = self.assert_error("invalid_environment", lambda: self.publish(fingerprint, self.operation()))
+                self.assertEqual((self.service.requests[start:], listener.requests), ([], []))
+                self.assertIn("AWS_PROFILE", str(error))
+                self.assertIn("set AWS_REGION", str(error))
         # An https target must not be opened up for unencrypted requests either.
         target = f"s3://{self.service.bucket}/manuals?endpoint={self.service.endpoint.replace('http:', 'https:')}"
         for name in ("AWS_ALLOW_HTTP", "AZURE_STORAGE_ALLOW_HTTP", "AZURE_STORAGE_USE_HTTP"):

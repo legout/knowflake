@@ -286,13 +286,14 @@ because they would change the approved connection (letter case is ignored):
 | `HTTP_PROXY`, `ALL_PROXY` | For an `http` endpoint, unless `NO_PROXY` lists its host; `*` does not count. |
 | `AWS_ALLOW_HTTP`, `AZURE_STORAGE_ALLOW_HTTP`, `AZURE_STORAGE_USE_HTTP` | Unless `true` or `1` for an `http` endpoint, `false` or `0` for an `https` one. LanceDB reads all three for S3. |
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | If it is not a plain region name. |
+| `AWS_PROFILE` (even empty) | If `AWS_REGION` and `AWS_DEFAULT_REGION` are both unset or empty. LanceDB could otherwise ask a metadata service for the region. Set `AWS_REGION`; a region in the profile is not enough. |
 
 Settings for signing, addressing, certificate checks, conditional writes, bucket,
 tagging and timeouts, such as `AWS_SKIP_SIGNATURE` or
-`AWS_ALLOW_INVALID_CERTIFICATES`, have no effect. Neither do `AWS_PROFILE`, role and
-container credentials, `AWS_OUTPUT` or `AWS_PAGER`. If `AWS_PROFILE` is set but no
-region is, in the environment or the profile, LanceDB asks the EC2 metadata address
-for one and the answer is ignored; set `AWS_REGION` to avoid that request.
+`AWS_ALLOW_INVALID_CERTIFICATES`, have no effect. Neither do role and
+container credentials, `AWS_OUTPUT` or `AWS_PAGER`. An `AWS_PROFILE` that is not refused
+does not change the publication either: LanceDB reads the profile, but its region,
+endpoints, keys, `credential_process`, SSO and role settings are not used.
 
 ### Publication errors
 
