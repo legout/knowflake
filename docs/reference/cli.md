@@ -353,7 +353,7 @@ for exact keys are sent. **Without `ListBucket`, S3 answers 403 for an object th
 not exist**, so a lost file or an empty prefix is reported as `access_denied`. Add
 `ListBucket` for the prefix to tell the two apart.
 
-A request ends after 60 seconds without data or 20 minutes in total; no further
+A request ends after 14 seconds without data or 20 minutes in total; no further
 request starts once a call has taken 20 minutes. Nothing is repeated automatically.
 The needed files, but never the original, are held briefly in a private temporary
 folder. If the process is killed, delete a leftover `knowflake-evidence-*` folder
@@ -444,7 +444,8 @@ Listing takes one request per 1000 objects. If the folder holds more than 1000 u
 objects, or a key that the client cannot name, only the index is listed and the files of
 the preferred captures are downloaded instead.
 
-LanceDB repeats a failed request a few times. If it still fails, its listings are repeated
+Each index request can wait 14 seconds without data. LanceDB repeats a failed
+request a few times. If it still fails, its listings are repeated
 and the index objects are downloaded once, to tell denied access and damage from a network
 failure. The
 [time limits](#read-permissions) apply, except that a request for the index may still

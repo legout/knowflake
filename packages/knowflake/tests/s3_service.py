@@ -3,6 +3,7 @@
 import json
 import socket
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from urllib.parse import parse_qs, unquote
@@ -61,6 +62,17 @@ class S3Service:
             body = b"failure" if action == "fail" else b"<Error><Code>AccessDenied</Code><Message>" + message + b"</Message></Error>"
             start_response("500 Internal Server Error" if action == "fail" else "403 Forbidden", [("Content-Length", str(len(body)))])
             return [body]
+        if action == "slow":
+            body = b"".join(self.app(environ, start_response))
+
+            def chunks():
+                size = max(1, len(body) // 4)
+                for offset in range(0, len(body), size):
+                    if offset:
+                        time.sleep(0.4)
+                    yield body[offset:offset + size]
+
+            return chunks()
         if action == "cut":
             environ["wsgi.input"].read(min(32, int(environ.get("CONTENT_LENGTH") or 0)))
             environ["werkzeug.socket"].shutdown(socket.SHUT_RDWR)

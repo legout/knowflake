@@ -57,6 +57,8 @@ from .retrieval_lancedb import LanceDBIndex, require_lancedb
 
 CURRENT_BYTES = 64 * 1024  # The current record has four short fields.
 UNKNOWN = 1000  # Unknown objects read past in a publication's folder before only the needed ones are asked for.
+# Allow for LanceDB retries and a diagnostic read within 90 seconds of a stall.
+READ_STALL = 14
 # What LanceDB lists itself, below the index folder, to open the table (0.42.1, seen on the wire).
 NATIVE_LISTINGS = ("__manifest/_versions", f"{TABLE}.lance/_versions")
 MALFORMED = (LookupError, TypeError, ValueError, AttributeError, RecursionError)  # From unexpected JSON shapes.
@@ -150,7 +152,7 @@ class _Reader(Store):
     """Exact reads of one call. A denied or failed request is an error, never a missing object."""
 
     def __init__(self, destination: Destination):
-        super().__init__(destination)
+        super().__init__(destination, READ_STALL)
         self.until = time.monotonic() + TOTAL
 
     def _refuse(self, problem: str) -> None:

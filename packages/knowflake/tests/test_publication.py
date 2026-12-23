@@ -1811,6 +1811,36 @@ class PublishedSearchTest(unittest.TestCase):
                     for key in affected:
                         client.put_object(Bucket=bucket, Key=key, Body=objects[key])
 
+    def test_stalled_reads_and_steady_progress(self):
+        import time
+        from unittest.mock import patch
+
+        self.publish(self.fingerprint(), self.operation())
+        reader = self.remote_reader()
+
+        def stall(method, path):
+            if "/index/" in path:
+                time.sleep(3)
+                return "fail"
+
+        self.service.fault = stall
+        with patch("knowflake.publication_reader.READ_STALL", 1):
+            start = time.monotonic()
+            self.assert_error("publication_unavailable", lambda: reader.search("Blue"))
+            # Allow for native retries, one diagnostic read and backoff.
+            self.assertLess(time.monotonic() - start, 8)
+            with patch("lancedb.connect", side_effect=OSError):
+                start = time.monotonic()
+                self.assert_error("publication_unavailable", lambda: reader.search("Blue"))
+                elapsed = time.monotonic() - start
+                self.assertGreaterEqual(elapsed, 1)
+                self.assertLess(elapsed, 2)
+
+            self.service.fault = lambda method, path: "slow" if path.endswith("/catalog.json") else None
+            start = time.monotonic()
+            self.assertTrue(reader.search("Blue").hits)
+            self.assertGreater(time.monotonic() - start, 1)
+
     def test_foreign_index_object_unreachable_index_and_altered_capture(self):
         published = self.publish(self.fingerprint(), self.operation())
         client, bucket, reader = self.service.client, self.service.bucket, self.remote_reader()
