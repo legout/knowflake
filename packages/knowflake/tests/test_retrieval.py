@@ -276,6 +276,21 @@ class SQLiteHybridRetrievalTest(unittest.TestCase):
                 self.assertEqual(cli.returncode, 1)
                 self.assertIn(json.loads(cli.stdout)["code"], {"model_unavailable", "model_mismatch"})
 
+    def test_hybrid_leaves_no_telemetry_state(self):
+        model = os.environ["KNOWFLAKE_TEST_E5_DIR"]
+        self.bundle.ingest(text="Memory module", title="Manual", source_id="manual")
+        home = self.root / "home"
+        home.mkdir()
+        # Nothing else is inherited: ONNX Runtime also stays silent when it sees a CI variable.
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache")}
+        for args in (("index", "--backend", self.backend, "--model", model),
+                     ("search", "Memory", "--passages", "--backend", self.backend, "--mode", "hybrid",
+                      "--model", model, "--json")):
+            result = subprocess.run(["knowflake", "--vault", str(self.vault), *args],
+                                    capture_output=True, text=True, check=True, env=env)
+        self.assertEqual(len(json.loads(result.stdout)["hits"]), 1)
+        self.assertEqual([str(p.relative_to(home)) for p in home.rglob("*") if p.is_file()], [])
+
 
 @unittest.skipUnless(importlib.util.find_spec("lancedb"), "install lancedb to exercise the LanceDB backend")
 class LanceDBRetrievalTest(SQLiteRetrievalTest):

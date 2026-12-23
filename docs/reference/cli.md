@@ -122,6 +122,11 @@ index. Only the first 192 tokens of a passage with its heading count for the
 similarity. Searching without `--mode hybrid` needs neither the model nor the
 optional packages, on either kind of index.
 
+Knowflake turns off the telemetry of ONNX Runtime, which runs the model, unless
+`ORT_DISABLE_TELEMETRY` is already set. A Python program that imports
+`onnxruntime` before its first hybrid call must set `ORT_DISABLE_TELEMETRY=1`
+itself before that import.
+
 Each search takes the best 25 eligible passages by text and by similarity, or
 as many as `--limit` if that is higher, and ranks them together. Passages that
 literally contain a requested identifier come first. A query of identifiers
