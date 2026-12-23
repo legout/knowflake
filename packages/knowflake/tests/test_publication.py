@@ -1534,3 +1534,31 @@ class PublicationUploadTest(unittest.TestCase):
                 for secret in ("fixture-key", "fixture-secret", self.f.unselected.capture_id,
                                "UnselectedSecretTitle", "OmittedSecretTitle", str(self.f.root)):
                     self.assertNotIn(secret, run.stdout + run.stderr)
+
+    def test_remote_reads_only_what_the_citation_needs(self):
+        selection = {**self.selection, "originals": [self.f.shared]}
+        published = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        folder = f"/{self.service.bucket}/manuals/publications/{published.publication_id}/"
+        files, base = folder + "files/", str(Path(self.f.a.path).parent)
+        always = [("GET", path) for path in (
+            f"/{self.service.bucket}/manuals/current.json", folder + "catalog.json", folder + "manifest.json",
+            files + "sources/manual/source.json", files + self.f.a.path, files + base + "/capture.json")]
+        original = files + self.f.bundle.read(self.f.a.path).metadata["preserved_original"]
+        for verify, checked in ((False, "HEAD"), (True, "GET")):
+            for passage, needed in ((1, []), (2, [(checked, f"{files}{base}/figure.png")]),
+                                    (3, [("GET", f"{files}{base}/limits.csv")])):
+                with self.subTest(verify=verify, passage=passage):
+                    start = len(self.service.requests)
+                    evidence = self.remote_reader().resolve(self.remote_citation(passage=passage), verify=verify)
+                    self.assertEqual((evidence.original_status, evidence.verified_now), ("available", verify))
+                    self.assertEqual([(method, path) for method, path, _ in self.service.requests[start:]],
+                                     [*always, *needed, (checked, original)])
+        # Reading works without the packages of the search index.
+        code = ("import sys; sys.modules['lancedb'] = None; from knowflake import Publication; "
+                "print(Publication(sys.argv[1]).resolve(sys.argv[2]).publication_id)")
+        run = subprocess.run([sys.executable, "-c", code, self.target, self.remote_citation()],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual((run.returncode, run.stdout.strip()), (0, published.publication_id), run.stderr)
+        # Material that is gone was not verified.
+        self.service.client.delete_object(Bucket=self.service.bucket, Key=original.split("/", 2)[2])
+        self.assertFalse(self.remote_reader().resolve(self.remote_citation(), verify=True).verified_now)
