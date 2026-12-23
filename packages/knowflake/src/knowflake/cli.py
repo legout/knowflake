@@ -44,6 +44,7 @@ from .maintenance import (
     cmd_share,
 )
 from .publication import PublicationPreview, read_selection
+from .publication_reader import Publication
 from .publication_s3 import publish
 from .reader import Bundle
 from .repair import cmd_repair
@@ -333,6 +334,19 @@ def cmd_publish(vault: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_remote_evidence(args: argparse.Namespace) -> int:
+    """Evidence of a publication; no local bundle is searched for, opened or needed."""
+    if args.remote is None:
+        raise KnowflakeError("invalid_request", "--publication needs --remote TARGET")
+    if args.vault:
+        raise KnowflakeError("invalid_request", "--remote cannot be combined with --vault")
+    if not args.path.startswith("knowflake://"):
+        raise KnowflakeError("invalid_request", "--remote needs a knowflake:// passage citation")
+    evidence = Publication(args.remote, version=args.publication).resolve(args.path, verify=args.verify)
+    emit({"status": "ok", **asdict(evidence)})
+    return 0
+
+
 def cmd_evidence(vault: Path, path: str, verify: bool = False) -> int:
     if path.startswith("knowflake://"):
         evidence = Bundle(vault).resolve(path, verify=verify)
@@ -511,6 +525,11 @@ def main() -> int:
                           help="JSON errors on stdout (results are always JSON)")
     evidence.add_argument("--verify", action="store_true",
                           help="with a citation: also hash the archived original now (original_status, verified_now)")
+    evidence.add_argument("--remote", metavar="TARGET",
+                          help="with a citation: resolve it in the current publication at s3://BUCKET/PREFIX"
+                               "[?endpoint=https://HOST[:PORT]], read-only and without a local bundle")
+    evidence.add_argument("--publication", metavar="ID",
+                          help="with --remote: this committed publication instead of the current one")
     ap_context = sub.add_parser("context", help="section, parent or neighboring text of a passage citation, "
                                                 "separate from its exact quotation (JSON)")
     ap_context.add_argument("citation", help="knowflake:// passage citation")
@@ -605,8 +624,9 @@ def main() -> int:
     if args.cmd == "index" and (args.json or args.model is not None) and not args.backend:
         ap.error("index: --json and --model need --backend")
 
+    remote = args.cmd == "evidence" and (args.remote is not None or args.publication is not None)
     try:
-        vault = Path(args.vault).expanduser() if args.vault else vault_root()
+        vault = Path() if remote else Path(args.vault).expanduser() if args.vault else vault_root()
         if args.cmd == "doctor":
             if not is_bundle(vault):
                 sys.exit("[knowflake] doctor: no bundle here; check --vault")
@@ -621,7 +641,7 @@ def main() -> int:
         from .selftest import cmd_selftest
         return cmd_selftest()
     # lint --share judges the Git index, so the working tree's bundle markers do not decide.
-    if args.cmd != "init" and not (args.cmd == "lint" and args.share) and not is_bundle(vault):
+    if args.cmd != "init" and not remote and not (args.cmd == "lint" and args.share) and not is_bundle(vault):
         if getattr(args, "json", False):
             return emit_error("not_a_bundle", "no knowflake bundle at the selected path; check --vault")
         sys.exit(f"[knowflake] no knowflake bundle at {vault}; check --vault and the working directory, "
@@ -642,7 +662,8 @@ def main() -> int:
         "add": lambda: cmd_add(vault, args),
         "page": lambda: cmd_page(vault, args),
         "pages": lambda: cmd_pages(vault, args.action, args.file, args.expect_preview),
-        "evidence": lambda: cmd_evidence(vault, args.path, args.verify),
+        "evidence": lambda: (cmd_remote_evidence(args) if remote else
+                             cmd_evidence(vault, args.path, args.verify)),
         "context": lambda: cmd_context(vault, args),
         "cite": lambda: cmd_cite(vault, args),
         "capture": lambda: cmd_capture(vault, args),
