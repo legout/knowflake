@@ -1515,8 +1515,22 @@ class PublicationUploadTest(unittest.TestCase):
                                    "OmittedSecretTitle", str(self.f.root)):
                         self.assertNotIn(secret, str(error) + run.stdout + run.stderr)
                 self.assertEqual(self.service.requests[start:], [])
-        for extra in (("--publication", published.publication_id), ("--remote", self.target)):
-            value = citation if extra[0] == "--publication" else "not-a-citation"
-            run = subprocess.run(["knowflake", "evidence", value, *extra, "--json"], cwd=self.f.root,
-                                 capture_output=True, text=True, timeout=60)
-            self.assertEqual((run.returncode, json.loads(run.stdout)["code"]), (1, "invalid_request"))
+        refusals = [(self.remote_citation(self.f.omitted), ("--remote", self.target), "unknown_capture"),
+                    (citation, ("--remote", empty_target), "publication_unavailable"),
+                    (citation, ("--remote", unreachable), "publication_unavailable"),
+                    (citation, ("--publication", published.publication_id), "invalid_request"),
+                    ("not-a-citation", ("--remote", self.target), "invalid_request")]
+        for value, options, code in refusals:
+            for json_output in (False, True):
+                args = ["knowflake", "evidence", value, *options, *(["--json"] if json_output else [])]
+                start = len(self.service.requests)
+                run = subprocess.run(args, cwd=self.f.root, capture_output=True, text=True, timeout=60)
+                prefix = "empty" if empty_target in options else "manuals"
+                self.assertTrue(all(method in ("GET", "HEAD") and path.startswith(f"/{self.service.bucket}/{prefix}/")
+                                    and "/index/" not in path for method, path, _ in self.service.requests[start:]))
+                self.assertEqual(run.returncode, 1)
+                if json_output:
+                    self.assertEqual(json.loads(run.stdout)["code"], code)
+                for secret in ("fixture-key", "fixture-secret", self.f.unselected.capture_id,
+                               "UnselectedSecretTitle", "OmittedSecretTitle", str(self.f.root)):
+                    self.assertNotIn(secret, run.stdout + run.stderr)
