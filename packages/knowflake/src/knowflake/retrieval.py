@@ -158,13 +158,8 @@ def _digests(path: Path, data: bytes, tables: list[str]) -> dict:
             "tables": {table: file_sha256(path.parent / table) for table in tables}}
 
 
-def refresh_passages(vault: Path, backend: str, model: str | Path | None = None) -> SearchBuild:
-    """Build from the portable captures and replace the index whole, within the caller's write lock.
-    With a `model` the same index also holds one vector per passage."""
-    if backend == "lancedb":
-        from .retrieval_lancedb import require_lancedb
-        require_lancedb()  # Before the captures are read or encoded.
-    encoder = None if model is None else LocalE5(model)
+def read_targets(vault: Path, backend: str, vectors: bool) -> tuple[str, list[str], list[tuple]]:
+    """(build record, capture paths, passages) of every completed structured capture in `vault`."""
     identity = bundle_id(vault)
     inputs: dict[str, dict] = {}
     seen: set[str] = set()
@@ -186,15 +181,25 @@ def refresh_passages(vault: Path, backend: str, model: str | Path | None = None)
                         "status": meta["status"], **_digests(path, data, tables)}
     binding = json.dumps({"format": FORMAT, "backend": backend, "analyzer": ANALYZERS[backend],
                           "bundle_id": identity, "inputs": inputs,
-                          **({"vectors": RECIPE} if encoder else {})}, sort_keys=True)
-    entries = passage_entries(vault, metas)
+                          **({"vectors": RECIPE} if vectors else {})}, sort_keys=True)
+    return binding, sorted(inputs), passage_entries(vault, metas)
+
+
+def refresh_passages(vault: Path, backend: str, model: str | Path | None = None) -> SearchBuild:
+    """Build from the portable captures and replace the index whole, within the caller's write lock.
+    With a `model` the same index also holds one vector per passage."""
+    if backend == "lancedb":
+        from .retrieval_lancedb import require_lancedb
+        require_lancedb()  # Before the captures are read or encoded.
+    encoder = None if model is None else LocalE5(model)
+    binding, paths, entries = read_targets(vault, backend, encoder is not None)
     if backend == "lancedb":
         from .retrieval_lancedb import write_lancedb
-        write_lancedb(vault, binding, sorted(inputs), entries, encoder)
+        write_lancedb(vault, binding, paths, entries, encoder)
     else:
         _write_sqlite(vault, binding, entries, encoder)
     return SearchBuild(hashlib.sha256(binding.encode()).hexdigest(), backend,
-                       ("text", "hybrid") if encoder else ("text",), ANALYZERS[backend], len(inputs), len(entries))
+                       ("text", "hybrid") if encoder else ("text",), ANALYZERS[backend], len(paths), len(entries))
 
 
 def _write_sqlite(vault: Path, binding: str, entries: list[tuple[tuple[str, ...], tuple]],

@@ -94,9 +94,9 @@ def _sweep(directory: Path) -> None:
         _record(directory, current, kept)
 
 
-def write_lancedb(vault: Path, binding: str, paths: list[str], entries: list[tuple[tuple[str, ...], tuple]],
-                  encoder: LocalE5 | None) -> None:
-    """Build a complete new table next to the current one, then switch to it."""
+def build_table(directory: Path, name: str, paths: list[str], entries: list[tuple[tuple[str, ...], tuple]],
+                encoder: LocalE5 | None) -> None:
+    """Write one complete, indexed table into `directory`; LanceDB's own exceptions pass through."""
     lancedb = require_lancedb()
     from lancedb.index import FTS
     from lancedb.pydantic import LanceModel, Vector
@@ -133,6 +133,22 @@ def write_lancedb(vault: Path, binding: str, paths: list[str], entries: list[tup
                 batch.append(item)
             yield batch
 
+    try:
+        table = lancedb.connect(directory).create_table(
+            name, data=batches(), schema=EncodedPassage if encoder else Passage)
+    except Exception:
+        if failed:
+            raise failed[0] from None
+        raise
+    # Phrases need positions; long identifiers must not be dropped. Keep in step with ANALYZERS.
+    table.create_index("text", config=FTS(
+        with_position=True, base_tokenizer="simple", language="English", stem=True,
+        remove_stop_words=False, ascii_folding=True, max_token_length=None))
+
+
+def write_lancedb(vault: Path, binding: str, paths: list[str], entries: list[tuple[tuple[str, ...], tuple]],
+                  encoder: LocalE5 | None) -> None:
+    """Build a complete new table next to the current one, then switch to it."""
     directory = vault / LANCEDB_SEARCH_DIR
     _builds(directory)  # Refuses a foreign file or directory before anything is written.
     directory.mkdir(exist_ok=True)
@@ -146,17 +162,7 @@ def write_lancedb(vault: Path, binding: str, paths: list[str], entries: list[tup
         if not ignore.exists():
             ignore.write_text("*\n", encoding="utf-8")
         with _engine("could not be built"):
-            try:
-                table = lancedb.connect(directory).create_table(
-                    name, data=batches(), schema=EncodedPassage if encoder else Passage)
-            except Exception:
-                if failed:
-                    raise failed[0] from None
-                raise
-            # Phrases need positions; long identifiers must not be dropped. Keep in step with ANALYZERS.
-            table.create_index("text", config=FTS(
-                with_position=True, base_tokenizer="simple", language="English", stem=True,
-                remove_stop_words=False, ascii_folding=True, max_token_length=None))
+            build_table(directory, name, paths, entries, encoder)
         (directory / f"{name}.json").write_text(binding, encoding="utf-8")
         _record(directory, name, [*builds, name])
     finally:
