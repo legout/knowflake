@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import stat
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -22,7 +23,6 @@ from .common import (
     bundle_id,
     capture_info,
     check_preference,
-    original_status,
     read_record,
     source_fields,
     visible_source,
@@ -199,21 +199,45 @@ def _selected(selection: object) -> tuple[dict[str, list[str]], list[str]]:
 
 
 @contextmanager
-def _reading(vault: Path, code: str, *paths: Path) -> Iterator[None]:
-    """A failed read becomes a stable error that names the file inside the bundle. Regular files are
-    opened up front: Core and newer Python versions report a denied access as an absent file."""
-    failed = paths[0]
+def _reading(vault: Path, code: str, path: Path) -> Iterator[None]:
+    """A failed read becomes a stable error that names the file inside the bundle, by default `path`."""
     try:
-        for failed in paths:
-            with suppress(FileNotFoundError, NotADirectoryError):
-                if stat.S_ISREG(failed.lstat().st_mode):
-                    failed.open("rb").close()
         yield
     except OSError as exc:
         if isinstance(exc.filename, str) and Path(exc.filename).is_relative_to(vault):
-            failed = Path(exc.filename)
-        raise KnowflakeError(code, f"{failed.relative_to(vault).as_posix()}: cannot be read "
+            path = Path(exc.filename)
+        raise KnowflakeError(code, f"{path.relative_to(vault).as_posix()}: cannot be read "
                              f"({type(exc).__name__}); check the access to this file and its folders") from None
+
+
+def _regular(path: Path) -> bool:
+    """Unlike `Path.is_file` on newer Python versions, denied access is an error, not an absent file."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _check_access(*paths: Path) -> None:
+    """Core reports an unreadable file as a damaged capture without naming it. This opens the files,
+    so it comes after every refusal that needs only names and links."""
+    for path in paths:
+        if _regular(path):
+            path.open("rb").close()
+
+
+def _refusal(vault: Path, source_id: str, capture_id: str) -> KnowflakeError | None:
+    """Why no file of this capture may be opened, from names and links alone. Denied access is no
+    refusal here (`os.path` never raises); the access check that follows reports it."""
+    folder = vault / "sources" / source_id / capture_id
+    if os.path.islink(folder) or not os.path.isdir(folder) or not visible_source(vault, folder):
+        return _invalid(f"capture {capture_id} is not a capture of source {source_id!r}")
+    if os.path.exists(folder / INTAKE_MARKER):
+        return KnowflakeError("incomplete_capture", f"intake of capture {capture_id} did not finish; repeat it first")
+    if os.path.islink(folder / "capture.md") or os.path.islink(folder / "capture.json"):
+        return KnowflakeError("damaged_capture", f"{folder.relative_to(vault).as_posix()}/capture.md: "
+                              "the capture must not use symlinks")
+    return None
 
 
 def _listed(vault: Path, path: Path, data: bytes, kind: str) -> PreviewFile:
@@ -237,12 +261,12 @@ def _archive(vault: Path, fields: dict[str, str]) -> tuple[str, int]:
     # Archives live nowhere else; other material is never opened as one.
     if kept.parts[0] not in ("_raw", "raw") or ".." in kept.parts:
         return "missing", 0
+    path = Path(os.path.realpath(vault / kept))
+    if not any(path.is_relative_to(vault / folder) for folder in ("_raw", "raw")):
+        return "missing", 0
     digest, size = hashlib.sha256(), 0
     with _reading(vault, "original_unavailable", vault / kept):
-        if original_status(vault, fields) != "available":
-            return "missing", 0
-        path = (vault / kept).resolve()
-        if not any(path.is_relative_to(vault / folder) for folder in ("_raw", "raw")):
+        if not _regular(vault / kept):
             return "missing", 0
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -257,14 +281,10 @@ def _capture(vault: Path, source_id: str, capture_id: str) -> tuple[PreviewCaptu
     folder = vault / "sources" / source_id / capture_id
     path, companion = folder / "capture.md", folder / "capture.json"
     name = path.relative_to(vault).as_posix()
-    with _reading(vault, "damaged_capture", path, companion):
-        if folder.is_symlink() or not folder.is_dir() or not visible_source(vault, folder):
-            raise _invalid(f"capture {capture_id} is not a capture of source {source_id!r}")
-        if (folder / INTAKE_MARKER).exists():
-            raise KnowflakeError("incomplete_capture",
-                                 f"intake of capture {capture_id} did not finish; repeat it first")
-        if path.is_symlink() or companion.is_symlink():
-            raise KnowflakeError("damaged_capture", f"{name}: the capture must not use symlinks")
+    with _reading(vault, "damaged_capture", path):
+        if refusal := _refusal(vault, source_id, capture_id):
+            raise refusal
+        _check_access(path, companion)
         data = path.read_bytes()
         stored = _attested(name, path, data)
         if stored is None or stored.source_id != source_id:
@@ -297,8 +317,7 @@ def _source(vault: Path, source_id: str, chosen: list[str]) -> tuple[PreviewSour
     """The source with its selected captures, and the fields of each."""
     record = vault / "sources" / source_id / "source.json"
     with _reading(vault, "unreadable_source", record):
-        if (record.parent.is_symlink() or record.is_symlink() or not record.is_file()
-                or not visible_source(vault, record)):
+        if record.parent.is_symlink() or not _regular(record) or not visible_source(vault, record):
             raise _invalid(f"source {source_id!r} is not in this bundle")
         data = record.read_bytes()
     fields = read_record(data, "source")
@@ -307,12 +326,16 @@ def _source(vault: Path, source_id: str, chosen: list[str]) -> tuple[PreviewSour
         raise KnowflakeError("source_path_conflict", "the source directory belongs to another source")
     preferred = fields.get("preferred_capture_id")
     if preferred is not None:
-        # A preference that is no capture ID at all is as broken as one that names no capture.
-        kept = record.parent / preferred if preferred in chosen else record.parent
-        with _reading(vault, "broken_preference", kept / "capture.md", kept / "capture.json"):
-            check_preference(vault, record, source_id, preferred if isinstance(preferred, str) else "")
-        if preferred not in chosen:
+        # A preference that is no capture ID at all is as broken as one that names no usable capture.
+        usable = (isinstance(preferred, str) and UUID_RE.fullmatch(preferred)
+                  and _refusal(vault, source_id, preferred) is None)
+        if usable and preferred not in chosen:  # Not approved, so its files stay closed.
             raise _invalid(f"source {source_id!r} has a preferred capture that is not selected")
+        kept = record.parent / (preferred if usable else "")
+        with _reading(vault, "broken_preference", kept / "capture.md"):
+            if usable:
+                _check_access(kept / "capture.md", kept / "capture.json")
+            check_preference(vault, record, source_id, preferred if usable else "")  # "" is never opened.
     captures = [_capture(vault, source_id, capture_id) for capture_id in chosen]
     return PreviewSource(source_id, title, addresses, preferred, _listed(vault, record, data, "record"),
                          tuple(capture for capture, _ in captures)), [stored for _, stored in captures]

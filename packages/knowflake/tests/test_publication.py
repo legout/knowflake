@@ -15,6 +15,15 @@ from typing import Any, cast
 from knowflake import Bundle, KnowflakeError
 
 TARGET = "s3://example-bucket/manuals?endpoint=https://storage.example.org"
+OPENED: list[Path] = []  # The real path of every file this process opens, through any symlink.
+
+
+def record_open(event, args):
+    if event == "open" and isinstance(args[0], (str, os.PathLike)):
+        OPENED.append(Path(os.path.realpath(args[0])))
+
+
+sys.addaudithook(record_open)
 
 
 class PublicationTest(unittest.TestCase):
@@ -187,9 +196,14 @@ class PublicationTest(unittest.TestCase):
         self.assertTrue(any(re.search(r"\b1-2\b.*\btext\b.*\bnative\b", line) for line in lines), run.stdout)
         self.assertTrue(any(re.search(r"\b4\b.*\btext\b.*\bocr\b", line) for line in lines), run.stdout)
 
-    def assert_rejected(self, selection, code, target=TARGET, named=""):
+    def assert_rejected(self, selection, code, target=TARGET, named="", unopened=None):
+        """Also: the preview opened no file outside the bundle and none in the folder `unopened`."""
+        OPENED.clear()
         with self.assertRaises(KnowflakeError) as caught:
             self.bundle.preview_publication(target, selection)
+        opened, root, vault = list(OPENED), self.root.resolve(), self.vault.resolve()
+        self.assertEqual([p for p in opened if p.is_relative_to(root) and (
+            not p.is_relative_to(vault) or unopened and p.is_relative_to(unopened.resolve()))], [])
         self.assertEqual(caught.exception.code, code)
         run = self.cli(selection, target)
         self.assertEqual(run.returncode, 1)
@@ -217,6 +231,9 @@ class PublicationTest(unittest.TestCase):
         for selection in invalid:
             with self.subTest(selection=selection):
                 self.assert_rejected(selection, "selection_invalid")
+        # The omitted preferred capture is not approved, so it is not read either.
+        self.assert_rejected({"sources": {"manual": [self.omitted.capture_id]}}, "selection_invalid",
+                             unopened=(self.vault / self.a.path).parent)
         for raw in ('{"sources": {}, "sources": {}}',
                     '{"sources": {"manual": [], "manual": []}}', '{broken'):
             with self.subTest(raw=raw):
@@ -237,20 +254,45 @@ class PublicationTest(unittest.TestCase):
                     self.assert_rejected(selection, "damaged_capture")
                 finally:
                     path.write_bytes(original)
-        image = base / "figure.png"
-        saved = image.read_bytes()
-        outside = self.root / "outside.png"
-        outside.write_bytes(saved)
-        image.unlink()
-        image.symlink_to(outside)
-        try:
-            self.assert_rejected(selection, "damaged_capture")
-        finally:
-            image.unlink()
-            image.write_bytes(saved)
         record, folder = "sources/manual/source.json", f"sources/manual/{self.a.capture_id}"
         preferred = f"sources/manual/{self.omitted.capture_id}"
         archive = self.bundle.read(self.a.path).metadata["preserved_original"]
+        nested = {}
+        for kind, name in (("figure", "assets/figure.png"), ("table", "assets/limits.csv")):
+            (self.root / "assets").mkdir(exist_ok=True)
+            (self.root / name).write_bytes((self.root / Path(name).name).read_bytes())
+            reading, mapping = self.root / f"{kind}.md", self.root / f"{kind}.json"
+            reading.write_text("Nested ![Figure](assets/figure.png)" if kind == "figure" else "Nested table",
+                               encoding="utf-8")
+            mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "excerpt", "items": [
+                {"kind": "table", "path": name, "label": "Limits", "locations": [{"pdf_page": 1}]}
+            ] if kind == "table" else []}), encoding="utf-8")
+            nested[kind] = self.bundle.ingest(self.root / "not-retained.txt", reading_copy=reading, metadata=mapping,
+                                              assets=[name], title=kind, source_id=f"nested-{kind}",
+                                              archive_original=False)
+        every = {"sources": {**selection["sources"], **{c.source_id: [c.capture_id] for c in nested.values()}},
+                 "originals": [self.shared]}
+        self.preview(every)  # Valid until one path below leads out of the bundle to the same, intact files.
+        for escaping, code in (
+                ("sources", "selection_invalid"), ("sources/manual", "selection_invalid"),
+                (record, "selection_invalid"),
+                (preferred, "broken_preference"), (f"{preferred}/capture.md", "broken_preference"),
+                (f"{preferred}/capture.json", "broken_preference"),
+                (folder, "selection_invalid"),
+                *((f"{folder}/{name}", "damaged_capture")
+                  for name in ("capture.md", "capture.json", "limits.csv", "figure.png")),
+                *((f"{Path(c.path).parent}/assets", "damaged_capture") for c in nested.values()),
+                ("_raw", "original_unavailable"), (Path(archive).parent.as_posix(), "original_unavailable"),
+                (archive, "original_unavailable")):
+            path, outside = self.vault / escaping, self.root / "outside"
+            with self.subTest(escaping=escaping):
+                path.rename(outside)
+                path.symlink_to(outside)
+                try:
+                    self.assert_rejected(every, code)
+                finally:
+                    path.unlink()
+                    outside.rename(path)
         for denied, code, named in (
                 (record, "unreadable_source", record), ("sources/manual", "unreadable_source", record),
                 (folder, "damaged_capture", f"{folder}/capture.md"),
@@ -298,13 +340,15 @@ class PublicationTest(unittest.TestCase):
             self.bundle.promote(interrupted_id)
         self.assertEqual(incomplete.exception.code, "incomplete_capture")
         selection = {"sources": {"manual": [self.a.capture_id, interrupted_id]}}
-        with self.assertRaises(KnowflakeError) as caught:
-            self.bundle.preview_publication(TARGET, selection)
-        self.assertEqual(caught.exception.code, "incomplete_capture")
-        run = self.cli(selection)
-        self.assertEqual(run.returncode, 1)
-        response = json.loads(run.stdout)
-        self.assertEqual((response["status"], response["code"]), ("error", "incomplete_capture"))
+        folder, record = interrupted_path[0].parent, self.vault / "sources" / "manual" / "source.json"
+        self.assert_rejected(selection, "incomplete_capture", unopened=folder)
+        for name in ("capture.md", "capture.json"):
+            (folder / name).chmod(0)
+        self.assert_rejected(selection, "incomplete_capture", unopened=folder)
+        # Even a record that prefers it does not make the unfinished capture readable.
+        record.write_text(json.dumps({**json.loads(record.read_text(encoding="utf-8")),
+                                      "preferred_capture_id": interrupted_id}), encoding="utf-8")
+        self.assert_rejected(selection, "broken_preference", unopened=folder)
 
     def test_selected_original_must_remain_intact(self):
         path = self.vault / self.bundle.read(self.a.path).metadata["preserved_original"]
