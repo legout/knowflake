@@ -638,7 +638,7 @@ class PublicationUploadTest(unittest.TestCase):
             path = index / key.removeprefix(prefix + "index/")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(objects[key])
-        tables = list(index.rglob("*.lance"))
+        tables = [p for p in index.rglob("*.lance") if p.is_dir()]
         self.assertEqual(len(tables), 1)
         table = lancedb.connect(str(tables[0].parent)).open_table(tables[0].stem)
         rows = table.to_arrow().to_pylist()
