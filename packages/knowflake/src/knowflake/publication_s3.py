@@ -398,7 +398,8 @@ class Store:
     one that took effect. Methods report a problem as a word, never as the client's exception."""
     NEEDS = "reading a publication needs the optional package of knowflake[s3]"
 
-    def __init__(self, destination: Destination):
+    def __init__(self, destination: Destination, stall: int = STALL):
+        self.stall = stall
         self.link = _connection(destination, os.environ)
         self.bucket, self.prefix = destination.bucket, destination.prefix
         try:
@@ -406,7 +407,7 @@ class Store:
         except ImportError:
             raise KnowflakeError("publication_unavailable", self.NEEDS) from None
         self.obstore = obstore
-        self.quick = self._client(STALL)
+        self.quick = self._client(stall)
 
     def _client(self, stall: int) -> Any:
         from obstore.store import S3Store
@@ -491,7 +492,7 @@ class Store:
                 "aws_unsigned_payload": "false", "aws_conditional_put": "etag",
                 "aws_copy_if_not_exists": "multipart", "aws_disable_tagging": "false", "aws_disable_bulk_delete": "false",
                 "allow_http": str(link["http"]).lower(), "allow_invalid_certificates": "false",
-                "connect_timeout": f"{CONNECT}s", "read_timeout": f"{STALL}s", "timeout": f"{TOTAL}s",
+                "connect_timeout": f"{CONNECT}s", "read_timeout": f"{self.stall}s", "timeout": f"{TOTAL}s",
                 "client_max_retries": "0", "client_retry_timeout": "1"}
 
 
