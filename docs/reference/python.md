@@ -83,6 +83,37 @@ another capture. `source()` and `sources()` raise the same error. `history=True`
 `sources/<source-id>/index.md`, linking every capture with its edition and
 preference, from `source.json` and the captures.
 
+## Preview a publication
+
+`bundle.preview_publication(target, selection, model=None)` returns a
+`PublicationPreview`: exactly what publishing this selection would disclose. It
+reads only the selected material, writes nothing and uses no network. The
+[CLI reference](cli.md#publication-preview) describes the target, selection
+and error codes. `model` names the local E5-small directory and adds vectors to
+the stated index recipe; its files are verified, not loaded.
+
+```python
+preview = bundle.preview_publication(
+    "s3://example-bucket/manuals?endpoint=https://storage.example.org",
+    {"sources": {"manual": [capture_id]}, "originals": []},
+)
+```
+
+| Field | Content |
+| --- | --- |
+| `fingerprint` | SHA-256 over all other fields and their format version. It changes with any selected choice, file, preference, archive decision, index recipe or destination. It does not depend on the bundle's location or the model directory. |
+| `destination` | `endpoint` (`None` for the provider's default), `bucket`, `prefix`. |
+| `bundle_id` | The bundle UUID. |
+| `index` | `backend`, `analyzer`, `modes` and `vectors` (the vector recipe, or `None`). |
+| `sources` | By `source_id`: `title`, `addresses`, `preferred_capture_id`, `record` (the `source.json` file) and `captures`. |
+| `captures` | By `capture_id`: `title`, `edition`, `captured_at`, `scope`, `coverage` and `warnings` as in `CaptureInfo`; `extraction` (supplied provenance or `None`); `files`; and `original` with its recorded `sha256` and `status`. |
+| `files` | Each has `path`, `sha256`, `bytes` and `kind`: `reading_copy`, `companion`, `table` or `image` (`record` for `source.json`). |
+| `originals` | Only the approved archived originals: `sha256`, `bytes` and every selected capture with this digest in `captures`. |
+
+`original.status` is `included`, `withheld` (archived locally, not selected),
+`not_retained` (this capture never archived it), or `missing` or `damaged` for a
+lost or altered archive.
+
 ## Sharing
 
 `check_share(path, *, project_root=None)` checks the staged Git candidate.
