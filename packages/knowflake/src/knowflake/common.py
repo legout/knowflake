@@ -874,10 +874,26 @@ class SourceInfo:
 CAPTURED_AT_RE = re.compile(r"\bat:\s*([^,}\s]+)")
 
 
+def source_fields(data: dict) -> tuple[str, str, tuple[dict, ...]]:
+    """(source_id, title, addresses) of a source record."""
+    return (str(data.get("source_id")), str(data.get("title", "")),
+            tuple(a for a in data.get("addresses") or [] if isinstance(a, dict)))
+
+
+def capture_info(vault: Path, rel: str, stored: StructuredCapture, preferred: str | None = None) -> CaptureInfo:
+    f = stored.fields
+    at = CAPTURED_AT_RE.search(f.get("generated", ""))
+    return CaptureInfo(
+        stored.capture_id, stored.source_id, rel, stored.title, f.get("source_version", ""),
+        at.group(1) if at else "", f.get("capture_scope", ""), stored.coverage,
+        f.get("original_sha256", ""), original_status(vault, f), stored.capture_id == preferred,
+        tuple(capture_warnings(stored)))
+
+
 def source_info(vault: Path, record: Path) -> SourceInfo:
     """Read one visible source record and its visible captures."""
     data = read_record(record.read_bytes(), "source")
-    source_id = str(data.get("source_id"))
+    source_id, title, addresses = source_fields(data)
     preferred = data.get("preferred_capture_id") if isinstance(data.get("preferred_capture_id"), str) else None
     captures = []
     for capture in sorted(record.parent.glob("*/capture.md")):
@@ -891,16 +907,9 @@ def source_info(vault: Path, record: Path) -> SourceInfo:
             continue
         if stored is None or stored.source_id != source_id:
             continue
-        f = stored.fields
-        at = CAPTURED_AT_RE.search(f.get("generated", ""))
-        captures.append(CaptureInfo(
-            stored.capture_id, source_id, rel, stored.title, f.get("source_version", ""),
-            at.group(1) if at else "", f.get("capture_scope", ""), stored.coverage,
-            f.get("original_sha256", ""), original_status(vault, f), stored.capture_id == preferred,
-            tuple(capture_warnings(stored))))
+        captures.append(capture_info(vault, rel, stored, preferred))
     captures.sort(key=lambda c: (c.captured_at, c.capture_id))
-    return SourceInfo(source_id, str(data.get("title", "")), record.relative_to(vault).as_posix(),
-                      tuple(a for a in data.get("addresses") or [] if isinstance(a, dict)), preferred,
+    return SourceInfo(source_id, title, record.relative_to(vault).as_posix(), addresses, preferred,
                       tuple(captures))
 
 
