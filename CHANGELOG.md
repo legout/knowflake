@@ -5,7 +5,7 @@ only when its matching Git tag exists.
 
 ## Unreleased
 
-## 0.3.0 - unreleased
+## 0.3.0 - 2026-12-23
 
 ### Document intake and citations
 
