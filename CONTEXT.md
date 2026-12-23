@@ -6,6 +6,8 @@ Knowflake preserves what a source said at a particular time and distinguishes it
 
 **Bundle**: An independently readable knowledge collection with a stable identity across moves. A bundle is the scope of its source identities.
 
+**Bundle publication**: A fixed, explicitly shared version of a bundle for read-only use. It records which evidence and source preferences readers can see, independently of later changes to the working bundle.
+
 **Source**: The logical origin of material across editions and locations. A manual, web page, conversation, observation or supplied statement can be a source even without a known address.
 
 **Source record**: The current description of one logical source, including its identity, known addresses and preferred capture, if any. Changes to this record do not change what an earlier capture attests.
@@ -29,6 +31,12 @@ Knowflake preserves what a source said at a particular time and distinguishes it
 **Preferred capture**: The capture selected for ordinary current lookups. Preference does not imply completeness, recency or verification.
 
 **Promotion**: An explicit choice of preferred capture, including one with known coverage gaps. It changes neither the capture nor existing citations.
+
+## Document extraction
+
+**Native page text**: Text obtained from a document’s existing text layer within the page bounds, including any text previously supplied by OCR. It may include hidden text and omit visible material.
+
+**Text span**: A contiguous part of native page text with shared evidence about its origin and appearance. It need not be a word, a paragraph or a passage.
 
 ## Passages and evidence
 

@@ -1,0 +1,100 @@
+# 0007 · Search passages locally and read a published bundle from S3
+
+**R1 · Approved for implementation planning · 2026-12-22.** The owner replied “freigabe” to the joint approval request for this revision and both ADRs. See [ADR 0005](../adr/0005-passage-retrieval-backends.md) and [ADR 0006](../adr/0006-read-only-bundle-publications.md).
+
+An author can work offline, choose a local passage search and explicitly share selected evidence. A reader on another computer can search that publication and check a quotation without a local bundle, an authoring account or an inference service. A publication is a fixed view of one bundle, not another edition of a source.
+
+## R1 · Preserve the working bundle
+
+Existing Python and CLI calls keep their defaults, result shapes, ordering, warnings and errors. Core ingestion, indexing, page and passage search and citation resolution require no additional package, model or network. A completed ingest is immediately searchable under the existing preference rules. Neither opening a bundle nor installing an option selects a backend, rebuilds an index, downloads a model or contacts S3. Import, promotion and ordinary `index` never publish.
+
+[Spec 0001 D1–D13](./2026-12-16-0001-document-ingest.md) and [Spec 0003](./2026-12-19-0003-passage-search-performance.md) continue to govern existing calls. In particular, keep raw `--fts` / `raw=True` and its syntax errors, partial-word fallback, personal scope, legacy paths and the plain CLI miss status. No migration or resegmentation. Changing the optional search does not change `index.db`'s required capabilities.
+
+## R2 · Choose a search explicitly
+
+| Target | Full text, no model | Hybrid, local model | Update |
+| --- | --- | --- | --- |
+| Working bundle, default | Existing SQLite FTS5 | Not implicit | Existing Core writes |
+| Working bundle, optional SQLite | FTS5 | FTS5 and exact vectors in one SQLite database | Explicit local refresh |
+| Working bundle, optional LanceDB | LanceDB full text | Full text and exact vectors in one LanceDB table | Explicit local refresh |
+| Named S3 publication | LanceDB full text | Same table when published with vectors | New publication only |
+
+Optional searches cover completed, structured source passages and reliably mapped rows, not maintained pages, legacy anchors, private notes or generated navigation. A full-text-only build is valid. A hybrid build must also support full-text requests without loading a model. Do not query the Core index for half of a LanceDB search. Two indexes may coexist for different uses; neither is evidence.
+
+Refresh reads the portable working material. Bind the optional index to its bundle, indexed captures and content, search representation, backend, analyzer and, when applicable, vector recipe. A failed refresh never exposes a partially replaced index. An intact previous build is usable only if still compatible. Repeat refresh without duplicating targets. No automatic refresh on read.
+
+A subsequent local query must detect missing, added or changed search inputs even on the same open bundle. Refuse an incomplete or stale build with an explicit refresh instruction. Apply current visibility and source records on each call. A preference-only change among indexed captures takes effect without re-embedding or refreshing. A damaged preference or binding is not merely a request to refresh. Never switch silently to a different engine, mode, bundle or publication.
+
+## R3 · Select evidence before ranking
+
+Apply visibility, status, source, capture and preference restrictions **before each branch's candidate limit**. Use the working bundle locally and only the selected publication remotely. Default to the preferred capture of each source, or all included captures of a source with no preference. `history` removes the preference restriction; an explicit capture selects just that capture irrespective of preference. Intersect with any source restriction. Neither selection grants access or fetches omitted history. Preserve `show_all` status semantics; it cannot broaden a publication.
+
+For current lookup validate preferences even on a miss. Preserve `broken_preference`, including the existing history and explicit-capture exceptions. Return the existing passage identity, source, heading, snippet, preference and applicable warnings. Preserve coverage limits on a scoped miss and table limitations only where relevant. Resolve through the portable material, not stored snippets or vector row numbers. Search aids never become part of a quotation. A list of candidates, even a nonempty one, makes no claim that a question is answerable.
+
+## R4 · Bound the optional ranking policy
+
+- Treat input as plain search text, not engine syntax. Search the passage heading and body, including a row's representation under its table. Keep the existing distinction between a literal identifier and an ordinary word. No raw FTS5 mode or promised trigram fallback on an optional path. Backend-specific text scores and ordering may differ; identify the analyzer used. Do not infer a source restriction from a title or a model prediction.
+- Hybrid uses the locally supplied [multilingual E5-small reference from Research C](../research/2026-12-22-semantic-passage-retrieval.md): revision `614241f622f53c4eeff9890bdc4f31cfecc418b3`, matching tokenizer and `onnx/model_qint8_avx512_vnni.onnx`. Prefix user text with `query:` and the newline-joined heading and body with `passage:` (omit empty fields). Append one ASCII space to each prefix before the text. At most 192 tokens including special tokens; masked mean pooling, L2 normalization, 384 float32 components, exact cosine ranking. Record the model and tokenizer digests and preprocessing version. The reader supplies the compatible model locally; never execute or fetch a model specified by a remote object. A missing or incompatible model cannot produce a hybrid result. No hosted inference, including for S3 queries.
+- For a positive hit limit `k` (default 5), take up to `max(25, k)` eligible candidates from each branch. Fuse the **entire union** by `knowflake://<bundle>/<capture>/<passage>` identity, adding `1 / (60 + rank)` per branch, ranks starting at one. Missing ranks contribute zero. Break equal fused scores by better lexical rank, then citation in ascending order; absent lexical ranks sort last. Full-text mode uses only lexical order. Rank ties within a branch consistently by citation. Keep different occurrences with identical text distinct.
+- Apply literal priority before the final `k` cut. Use Core's plain-query identifier recognition and case-insensitive whole-token boundaries on the passage heading, body or existing aliases, not an added source title. A match for any requested identifier comes before remaining candidates, preserving order within groups. For identifier-only input discard every nonliteral result, including dense neighbors. For mixed input allow other results from the ordinary words or semantic branch, not from punctuation folding alone. Do not treat a snippet as a quote or highlight an inexact identifier as an exact match.
+
+## R5 · Approve an exact selection locally
+
+An author supplies one destination and a nonempty list of source IDs with explicit capture IDs for each. The preview is local and read-only. No implicit whole-bundle export. Validate membership, completed intake, readable bindings, visibility and the selected assets before upload. Reject private material, an invalid preference and a selection that omits an existing preferred capture of a selected source. Do not add a capture or invent a preference. With no preference, preserve that fact. Selecting history must be deliberate.
+
+Show the author the destination including endpoint, bucket and prefix, bundle identity, source records including addresses, selected captures and editions, preference, provenance, coverage, reading copies, companions, required tables and images, and exactly which original bytes would be transferred. Identify the derived index, whether it includes vectors and the recipe. A reading copy may itself contain the entire original text. Excluding the archive is not redaction.
+
+Exclude archived originals by default. Allow only separately selected, retained and verified originals belonging to the selection. Show shared digests and every selected capture affected by including those bytes. Preserve known provenance and original digests when bytes are omitted. Distinguish an intentionally withheld archive from one never retained or a promised file lost after publication. Do not rewrite the local capture. Required bound tables and images are not optional archives: decline the capture if they cannot be shared intact. Never follow references outside the approved inputs.
+
+Return a SHA-256 preview fingerprint binding the exact selection, material digests, preferences, archive permissions, index recipe and destination. Publish requires that fingerprint and an explicit affirmative action. Recheck against the actual inputs before transferring any bytes; changed material, selection, destination or recipe requires a new preview. Build the remote index exclusively from that approved snapshot. Never upload an existing whole-bundle index, unrelated files, secrets, local settings, model files or another capture's search data. The preview is not a rights clearance or a secret scanner.
+
+## R6 · Make a complete publication current
+
+One trusted publisher per destination, one bundle and one authorized readership. An operator supplies the S3-compatible endpoint, credentials and access policy outside the bundle. Separate audiences require separately protected destinations. Anyone with direct object access may read the underlying files, including old versions and staged uploads. A search filter or the current-version pointer is **not** access control. Use authenticated, certificate-verified HTTPS outside an isolated loopback test. Do not put credentials in URLs, receipts, output, logs or portable records.
+
+1. Write a new, non-overwriting version separate from the current one. Bind its versioned inventory to the bundle ID, publication ID, selected records, asset and file digests, archive inclusion and matching LanceDB build. Preserve [portable formats and bindings](../adr/0002-portable-storage-and-rebuildable-indexes.md) independently of the index. An omission record qualifies archive availability in this publication; it does not change the historical capture.
+2. Check completeness, binding and the ability to reopen the intended index before exposing this version. Make the current version visible through one atomic replacement on a store with consistent reads after replacement. Reject reuse of a destination for another bundle. Never mutate the previous version or use directory listing order as the commit point.
+3. Only a committed version may be opened by ID, never a staged upload. Before replacement, an interruption leaves the prior current version usable, or no publication on the first attempt. Report incomplete work, not success. Give retries a stable operation identity bound to the approved preview and destination. A lost acknowledgement after replacement must be distinguishable from failure before replacement: retry recognizes an already committed operation, returns its publication ID without uploading again even if local files have since changed, and never rolls back a later publication. Reject conflicting reuse. No automatic deletion or retention policy.
+
+## R7 · Read a fixed remote version
+
+An explicit remote request names a trusted destination, not a local fallback. Select the current publication afresh at the start of each operation unless the caller pins an ID. Return the actual bundle and publication IDs, including on an empty search. Keep preferences, candidate lists, snippets and evidence within that version for the whole operation. Publication IDs are separate from the [stable citation URI](../adr/0003-stable-passage-identity-and-evidence-resolution.md). Resolve a saved hit against its returned publication ID to reproduce the original view. Never scan other prefixes, earlier versions or the network for missing material.
+
+A reader needs read permission only and no local bundle. It can resolve a known citation and optionally verify its material even if the search index is unavailable. Use the published reading copy, companion, tables and images with the same checks as local resolution. Report archive exclusion explicitly rather than claiming verification or fetching the source address. Missing or damaged promised evidence follows D7; no substitute from another version. A lost index prevents search, not evidence recovery: the author can explicitly rebuild a new publication from the approved portable inputs without changing citation identities.
+
+Do not treat untrusted paths, credentials, endpoints or executable instructions in published data as configuration. Reject unsupported formats, foreign bundle identities and references escaping the selected version. Distinguish denial, unavailability, missing target, integrity failure and empty results without disclosing protected data. Treat the publisher and store as trusted for authorship; digest checks detect inconsistent bytes, not coordinated forgery.
+
+## R8 · Expose the same operations in Python and the CLI
+
+The contract fixes operations, inputs and results; spellings illustrate the surface. Existing calls keep their meanings. Select precisely one working bundle or remote destination. Remote mutations other than explicit publication from a working bundle are unsupported.
+
+| Python example | CLI example | Result |
+| --- | --- | --- |
+| `bundle.refresh_search(backend="sqlite", model=local_e5)` | `index --backend sqlite --model DIR` | Local build identity, backend, mode capability and target count. Omit the model for text only. |
+| `bundle.search(q, passages=True, backend="lancedb", mode="hybrid", model=local_e5)` | `search QUERY --passages --backend lancedb --mode hybrid --model DIR` | Eligible hits and warnings; report actual backend and mode. Default optional mode is full text. |
+| `bundle.preview_publication(target, selection, model=local_e5)` | `publish --to TARGET --selection FILE --model DIR --preview` | Local inventory and fingerprint; no remote reads or writes. Omit the model for text only. |
+| `bundle.publish(target, selection, model=local_e5, expect=receipt, operation_id=op)` | `publish --to TARGET --selection FILE --model DIR --expect HASH --operation-id ID` | Confirmed publication ID and bundle ID, or explicit failure or incomplete state. |
+| `Publication(target).search(q, source_id=s)` | `search QUERY --passages --remote TARGET --source-id ID` | Current published passages; same mode, model, limit and scope choices as optional local search. |
+| `Publication(target, version=v).resolve(uri, verify=True)` | `evidence URI --remote TARGET --publication ID --verify` | Pinned evidence, warnings and availability. Version selection also works for search. |
+
+Selection data consists of source IDs mapped to nonempty lists of capture UUIDs and a separate list of approved original SHA-256 digests, empty by default. Reject duplicates, conflicting or unknown fields and mismatched ownership. The target is caller-controlled connection configuration, not part of this selection. A citation alone never authorizes remote access.
+
+Use [D13](./2026-12-16-0001-document-ingest.md#d13--make-results-usable-without-prompting-or-parsing-prose) JSON and exit conventions. For new operations include stable machine-readable failure codes and actionable messages. Distinguish at least `stale_index`, `index_unavailable`, `model_unavailable`, `model_mismatch`, `selection_invalid`, `preview_changed`, `publication_incomplete`, `publication_unavailable`, `access_denied` and existing evidence errors. Unsupported mode combinations are invalid requests. No prompts, silent fallback or private details in diagnostics.
+
+## Independent acceptance examples
+
+Use synthetic, redistributable fixtures. Exercise installed Python and CLI paths against independent expected identities and values. The [research measurements](../research/2026-12-22-cross-document-retrieval.md) are not acceptance thresholds.
+
+| Case | Action and required observation |
+| --- | --- |
+| A · Offline compatibility (R1–R2) | With no optional packages or network, ingest and immediately search. Check existing raw syntax errors, partial words, plain and JSON misses, citations and old indexes. With optional packages installed, repeat ordinary calls without model or network activity. |
+| B · Refresh and scope (R2–R3) | Index two captures A and B. Promote B without changing their text. The next local search on the same handle returns B, history both, explicit A only A. Add C: Core can search it immediately by capture; optional search reports a stale index until refreshed. Interrupt refresh and retry. No partial or duplicate targets. Break the preferred record and search for a nonexistent word: `broken_preference`, not an empty list. |
+| C · Wrong product (R3–R4) | Give an excluded product enough stronger text and vector matches to fill each branch. Restrict to the source whose storage range is −25 to +75 °C. Its row is eligible and the competing −10 to +50 °C row never appears. Keep a coverage warning on a scoped miss. Resolve the row without adding a heading to the quote. |
+| D · Literal and fusion (R4) | Supply lexical rank 23 for the only literal `16#8382` and 25 unrelated dense hits. Even if outside the first 25 fused positions, it wins at limit one. `102-IN-38` must not accept only `102_IN_38`; `E0257` must not accept `E0257.1` or `X/E0257`. A shared citation occurs once; repeated text at two locations remains two targets. Check actual E5 retrieval on both backends against independently computed cosine neighbors. Remove the model: full text works, hybrid fails. |
+| E · Disclosure (R5) | Select A, omit another source, private notes, a historical capture and an archived original. Inspect the published objects and enumerable index rows, not just filtered hits: only approved material is present. Change a table, preference or destination after preview: no upload. Selecting only history against a known preference is rejected. Include a permitted original separately and verify its digest remotely. |
+| F · Publication switch (R6–R7) | Publish A with `100 kB` on physical page 28. Promote B locally with `150 kB` on page 26. Interrupt publication of A+B before the switch: a fresh reader still sees A. Finish and lose the acknowledgement; retry returns the same version. The next current lookup sees B. A pinned earlier reader still sees A as preferred. Resolving A in the newer version returns `100 kB`, page 28, historical. Never quote another product's `200 kB`. |
+| G · Recovery (R6–R8) | Use a separate read-only process without the local bundle. Deny access, remove the index, then alter a bound companion in separate disposable copies. Expect denial, then search failure with successful known-citation resolution, then no attested quote from the damaged binding. Rebuild from authorized portable inputs with all search indexes absent; compare identities and preferences. |
+
+For remote acceptance use only synthetic data, fake credentials and an isolated local S3-compatible service with observable requests and enforced read-only permissions. Exercise current and pinned reads in the same process as well as fresh opens. No real bucket, production document or live provider claim. No multi-writer editing, automatic sync, cross-bundle search, remote editorial pages, reranking, automatic comparison answering, general model plug-in API or performance SLA.
+
+Planning contract v1 (installed revision unknown). [Bundle publication](../../CONTEXT.md#sources-and-versions) distinguishes a shared view from an edition, preference or evidence snapshot. The [implementation plan](../plans/2026-12-22-0007-passage-retrieval-and-publication.md) requires separate approval. Package choices, execution, deployment and real data transfers require separate authority.
