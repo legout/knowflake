@@ -1822,6 +1822,12 @@ class PublishedSearchTest(unittest.TestCase):
         client.delete_object(Bucket=bucket, Key=newer)
         self.service.fault = lambda method, path: "fail" if "/index/" in path else None
         self.assert_error("publication_unavailable", lambda: reader.search("Blue"))
+        # Only a listing that LanceDB sends itself is denied; the first one and every object stay readable.
+        for listing in ("index/__manifest/_versions/", "index/passages.lance/_versions/"):
+            with self.subTest(denied=listing):
+                self.service.fault = lambda method, path, listing=listing: (
+                    "echo" if self.service.queries[-1].get("prefix") == [folder + listing] else None)
+                self.assert_error("access_denied", lambda: reader.search("Blue"))
         self.service.fault = None
         self.assertTrue(reader.search("Blue").hits)
         key = f"{folder}files/sources/manual/{self.f.a.capture_id}/capture.md"
@@ -1830,6 +1836,85 @@ class PublishedSearchTest(unittest.TestCase):
         self.assert_error("broken_preference", lambda: reader.search("Blue"))
         for options in ({"history": True}, {"capture_id": self.f.a.capture_id}):
             self.assert_error("damaged_publication", lambda options=options: reader.search("Blue", **options))
+
+    def test_broken_preference_is_not_hidden_by_a_miss_or_an_index_failure(self):
+        selection = {"sources": {"manual": [self.f.a.capture_id, self.f.omitted.capture_id],
+                                 "selected": [self.f.b.capture_id]}}
+        published = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        client, bucket, reader = self.service.client, self.service.bucket, self.remote_reader()
+        folder = f"manuals/publications/{published.publication_id}/"
+        objects = self.objects()
+        source = f"{folder}files/sources/manual/"
+        companion = f"{source}{self.f.a.capture_id}/capture.json"
+        index = next(key for key in objects if key.startswith(folder + "index/"))
+        miss = "999-ABSENT-123"
+
+        def put(key, data):
+            client.put_object(Bucket=bucket, Key=key, Body=data)
+
+        # Unknown objects outside the index are ignored, also a key that S3 clients cannot normalize.
+        for unknown in ("files/unknown", "other//key"):
+            with self.subTest(unknown=unknown):
+                put(folder + unknown, b"unknown")
+                self.assertEqual(reader.search(miss).hits, [])
+                self.assertTrue(reader.search("Blue").hits)
+                client.delete_object(Bucket=bucket, Key=companion)
+                self.assert_error("broken_preference", lambda: reader.search(miss))
+                put(companion, objects[companion])
+                client.delete_object(Bucket=bucket, Key=folder + unknown)
+
+        for key, data in ((companion, None), (companion, objects[companion][:-1]), (source + "source.json", None),
+                          (f"{source}{self.f.a.capture_id}/limits.csv", None)):
+            with self.subTest(key=key.rsplit("/", 1)[-1], deleted=data is None):
+                if data is None:
+                    client.delete_object(Bucket=bucket, Key=key)
+                else:
+                    put(key, data)
+                for options in ({}, {"source_id": "selected"}):
+                    self.assert_error("broken_preference", lambda options=options: reader.search(miss, **options))
+                for options in ({"history": True}, {"capture_id": self.f.omitted.capture_id}):
+                    self.assertEqual(reader.search(miss, **options).hits, [])
+                client.delete_object(Bucket=bucket, Key=index)
+                self.assert_error("broken_preference", lambda: reader.search(miss))
+                self.assert_error("index_unavailable", lambda: reader.search(miss, history=True))
+                put(index, objects[index])
+                put(key, objects[key])
+        # The same size shows only when the search reads the file, here for the warnings of a scoped miss.
+        put(companion, objects[companion][:-1] + b"~")
+        self.assert_error("broken_preference", lambda: reader.search(miss, source_id="manual"))
+        self.assert_error("damaged_publication", lambda: reader.search(miss, source_id="manual", history=True))
+        put(companion, objects[companion])
+        self.assertEqual(reader.search(miss).hits, [])
+
+    def test_row_hit_needs_its_intact_table(self):
+        mapping = self.f.root / "rows.json"
+        mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "excerpt", "items": [
+            {"kind": "table", "path": "limits.csv", "label": "Limits", "locations": [{"pdf_page": 1}],
+             "rows": [{"row": 1, "locations": [{"pdf_page": 1}]}]}]}), encoding="utf-8")
+        capture = self.f.bundle.ingest(self.f.root / "shared.txt", reading_copy=self.f.root / "reading.md",
+                                       metadata=mapping, assets=["figure.png", "limits.csv"], title="Rows",
+                                       source_id="rows")
+        self.f.bundle.promote(capture.capture_id)
+        selection = {"sources": {"rows": [capture.capture_id]}}
+        published = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        reader = self.remote_reader()
+        local = self.oracle(selection).search("12", passages=True, backend="lancedb")
+        self.assertEqual([self.f.bundle.resolve(hit.citation).row for hit in local.hits], [1])
+        self.check_equal(reader.search("12"), local, published)
+        key = (f"manuals/publications/{published.publication_id}/files/sources/rows/{capture.capture_id}/limits.csv")
+        client, bucket = self.service.client, self.service.bucket
+        data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        self.service.fault = lambda method, path: "echo" if path.endswith(key) else None
+        self.assert_error("access_denied", lambda: reader.search("12"))
+        self.service.fault = None
+        for body in (None, data.replace(b"12", b"99")):
+            with self.subTest(deleted=body is None):
+                if body is None:
+                    client.delete_object(Bucket=bucket, Key=key)
+                else:
+                    client.put_object(Bucket=bucket, Key=key, Body=body)
+                self.assert_error("broken_preference", lambda: reader.search("12"))
+                self.assert_error("damaged_publication", lambda: reader.search("12", history=True))
 
     def test_text_publication_rejects_hybrid_but_still_resolves(self):
         published = self.publish(self.fingerprint(), self.operation())
