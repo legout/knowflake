@@ -1,5 +1,7 @@
 # 0007 · Passage retrieval and publication — implementation plan
 
+> **Status 2026-12-23:** Complete on `main` at `5a50dd85`; [Epic #60](https://github.com/legout/knowflake/issues/60) is closed. Not released. The authorization limit below is history.
+
 **Plan R2 · Approved by the owner · 2026-12-22.** The owner approved the eight-step plan with one change to R1: start SQLite hybrid retrieval with `sqlite-vec`, not a resident NumPy matrix (“gleich mit sqlite-vec starten. ansonsten freigabe”). This changes step 2's implementation, not the retrieval contract. The owner approved [Spec 0007 R1](../specs/2026-12-22-0007-passage-retrieval-and-publication.md), [ADR 0005](../adr/0005-passage-retrieval-backends.md) and [ADR 0006](../adr/0006-read-only-bundle-publications.md) for planning (“freigabe”). No issue creation, dependency adoption, implementation, merge, release or real publication is authorized by this document.
 
 ## First usable version

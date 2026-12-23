@@ -1,6 +1,6 @@
 # Knowflake: one knowledge base, many readers
 
-**2026-12-17 · Plan R1 approved · Execution not authorized.** The owner confirmed E1–E61, including E22a–f, and the converter and workspace decisions E62–E69 below. The owner accepted [Spec 0001 R4](specs/2026-12-16-0001-document-ingest.md) as the planning baseline. The owner approved [Plan 0001 R1](plans/2026-12-16-0001-document-ingest.md) on 2026-12-17. See the [vocabulary](../CONTEXT.md) and [current package](../README.md).
+**2026-12-23 · Plans 0001–0005 and 0007 complete on `main` · Plan 0006 integrated, final acceptance paused · No release since `knowflake` 0.2.2.** See [Resume here](#resume-here), the [vocabulary](../CONTEXT.md) and the [current package](../README.md). The owner confirmed E1–E61, including E22a–f, and the converter and workspace decisions E62–E69 below. The owner accepted [Spec 0001 R4](specs/2026-12-16-0001-document-ingest.md) as the planning baseline and approved [Plan 0001 R1](plans/2026-12-16-0001-document-ingest.md) on 2026-12-17.
 
 ## Two ways to use the same evidence
 
@@ -16,7 +16,7 @@ This must work locally before anyone writes a summary, without a data agent, LLM
 
 Keep one editable home for each piece of knowledge. Project knowledge goes into the project's `knowledge/` bundle unless the owner explicitly selects a team bundle. No silent fallback to a personal bundle. Applications use Knowflake's public API rather than maintaining a parallel format. Do not mix writers with the independent `second-brain` skill.
 
-## Starting point at 0.2.2
+## Starting point before Plan 0001 (0.2.2)
 
 - [Bundle](../packages/knowflake/src/knowflake/reader.py) already exposes capture, search, reading, resolution, page revision and impact. [Capture](../packages/knowflake/src/knowflake/write.py) accepts supplied text, source identity, a version, scope and an optional original archive. Preserve existing behavior for existing callers.
 - [Sections](../packages/knowflake/src/knowflake/common.py) keep repeated headings separate but omit ambiguous anchors. [Reading tests](../packages/knowflake/tests/test_reading.py) show both that limitation and historical resolution. Ordinary capture chains do not select a preferred edition.
@@ -35,7 +35,7 @@ The identifiers below follow the owner's design review. The ADRs explain the tra
 | E13, E14 | Small structural passages, retrievable hierarchy and sequential IDs within a capture. |
 | E15–E18 | Markdown with versioned JSON, optional CSV for suitable tables. Preserve historical segmentation. Address tables, reliable rows and figures. SQLite is rebuildable. |
 | E19–E21 | Optional structured-read accelerators. Separate quotation, search representation and context. Defer matching passages across editions. |
-| E22a–c | Put the stable Knowflake URI in a relative Markdown link's title. Use bundle and capture UUIDs, a capture-local passage number and the existing source ID convention. Reader compatibility still needs checking. |
+| E22a–c | Put the stable Knowflake URI in a relative Markdown link's title. Use bundle and capture UUIDs, a capture-local passage number and the existing source ID convention. [Gate A](https://github.com/legout/knowflake/issues/7#issuecomment-7840231234) was accepted for the tested reader set. |
 | E22d–f | Resolve by identity, report conflicting paths and generate links relative to the citing page. Use qualified references between bundles; do not discover bundles implicitly. |
 | E23–E25 | Extend `Bundle.resolve()`; distinguish resolution, integrity and claim support. Never substitute evidence. |
 | E26–E28 | Full integrity checks on request. Passage is the smallest durable text target. Navigate to originals with a file-and-location fallback. |
@@ -68,6 +68,8 @@ The identifiers below follow the owner's design review. The ADRs explain the tra
 
 ## Order of work
 
+*History: the order agreed before Plan 0001. Statements below about what does not exist yet or is not authorized describe that time. [Resume here](#resume-here) has today's state.*
+
 **Workspace migration · 2026-12-17.** The owner authorized the separate [ADR 0004](adr/0004-independent-packages-in-one-uv-workspace.md) migration only. The core is now in [packages/knowflake/](../packages/knowflake/), with a shared root lockfile. The isolated Python 3.12 wheel passed 178 CLI self-checks and 19 unit tests. No converter package was created. See the [checkout commands](../README.md#develop-from-a-checkout).
 
 1. **Source ingest and citation.** Use the approved R4 two-edition example to establish the baseline through the existing public surfaces before adding interfaces. This slice starts with supplied content, not a converter.
@@ -97,7 +99,7 @@ A static review of the `document-to-markdown` workflow found reusable outputs, n
 
 Use the supplied reading copy and figures directly where possible. An optional adapter can translate supported page mappings, table structure, extraction methods and gaps into [the intake contract](specs/2026-12-16-0001-document-ingest.md#d14--accept-converter-output-without-depending-on-a-converter). Do not copy raw reports into the bundle, treat a filename as a schema, infer original page numbers from excerpt numbering or reuse offsets from an earlier draft. Do not require the workflow, its host or a particular parser. No conversion or reader compatibility run is implied by this review.
 
-## Scope and compatibility review
+## Scope and compatibility review before Plan 0001
 
 Related research: [Hermes grounded citations](research/2026-12-17-hermes-grounded-citations.md) compares report attribution with durable passage evidence. It does not change R4.
 
@@ -111,6 +113,49 @@ Related research: [Hermes grounded citations](research/2026-12-17-hermes-grounde
 
 ## Resume here
 
-The owner accepted [Gate B (B1–B21)](specs/2026-12-16-0001-document-ingest.md#gate-b-portable-fields-v1) on 2026-12-17, including the [portable records](specs/2026-12-16-0001-document-ingest.md#portable-records), extensible source types and capture-local section directory. The design review is complete. The workspace migration is on `main`. The owner approved Foreman setup and [Epic #1](https://github.com/legout/knowflake/issues/1) with eight sequential issues, not execution. Obtain explicit owner authorization before dispatching [step 1](https://github.com/legout/knowflake/issues/2). Gate A (Markdown title portability) remains open before step 6 and final acceptance. No Gate A probes, implementation work, application migration or release are authorized.
+State on 2026-12-23, `main` at `5a50dd85ed18e9b1efd005a971d8972eb6351343`.
 
-Planning contract v1 (installed skill revision unknown): [vocabulary](../CONTEXT.md) and ADRs 0001–0003 above capture the terms and decisions. [R4](specs/2026-12-16-0001-document-ingest.md) owns D1–D15 and exclusions. A change to observable behavior requires a revised, approved source and a reconciled plan before execution.
+| Plan | State |
+| --- | --- |
+| 0001 source ingest and citations | Complete, [Epic #1](https://github.com/legout/knowflake/issues/1) closed |
+| 0002 PDF inspection, 0003 search speed, 0004 structure and layout | Complete, [#18](https://github.com/legout/knowflake/issues/18), [#22](https://github.com/legout/knowflake/issues/22) and [#30](https://github.com/legout/knowflake/issues/30) closed |
+| 0005 native PDF text | Complete, [Epic #36](https://github.com/legout/knowflake/issues/36) closed |
+| 0006 CPU PDF conversion | Steps 1–6 and 6a integrated ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) paused by the owner; epics [#44](https://github.com/legout/knowflake/issues/44) and [#58](https://github.com/legout/knowflake/issues/58) open |
+| 0007 passage retrieval and S3 publication | Complete, [Epic #60](https://github.com/legout/knowflake/issues/60) closed |
+
+**Not released.** The latest `knowflake` release is 0.2.2; `knowflake-convert` has none.
+
+**Not verified:** a real S3 provider (only a local emulator was used) and platforms other than the tested Linux aarch64 with Python 3.12. The full M03 conversion run of Plan 0006 is still open.
+
+**Next:**
+
+1. Prepare `knowflake` 0.3.0 ([#80](https://github.com/legout/knowflake/issues/80)). Tag and PyPI publication are separate owner decisions.
+2. Plan 0006 needs an owner decision before [#51](https://github.com/legout/knowflake/issues/51) resumes; [#58](https://github.com/legout/knowflake/issues/58) records the conversion cost investigation.
+
+Anything further, including steps 4–6 of the [order of work](#order-of-work), needs its own approval.
+
+## Work so far
+
+*History. Approvals, limits and "not authorized" statements below applied at the time they were written.*
+
+[Epic #1](https://github.com/legout/knowflake/issues/1) closed after steps 1–7 merged in order and the [integrated offline journey](https://github.com/legout/knowflake/issues/9#issuecomment-7846074788) passed on `7304a1b`. Gate A was accepted before step 6; [Gate B](specs/2026-12-16-0001-document-ingest.md#gate-b-portable-fields-v1) remains the producer/consumer boundary. This was not a release or a large-manual quality claim.
+
+The [document catalogue](research/2026-12-19-conversion-corpus-and-tools.md) and [local conversion pilot](research/2026-12-19-conversion-pilot.md) motivate [Spec 0002 R1](specs/2026-12-19-0002-pdf-inspection.md): inspect one local PDF, account for every physical page and check bookmark destinations before choosing a parser. The owner approved R1 on 2026-12-19, including the positional rule and `pypdfium2` as the converter's only runtime dependency. The owner approved [Plan 0002 R1](plans/2026-12-19-0002-pdf-inspection.md) and tracker preparation. The [retrieval profile](research/2026-12-19-retrieval-profile.md) identified two bottlenecks. The owner prioritised passage search performance before converter dispatch. The owner approved [Spec 0003 R1](specs/2026-12-19-0003-passage-search-performance.md) including its measurement gate. The owner approved [Plan 0003 R1](plans/2026-12-19-0003-passage-search-performance.md) and Foreman execution before Plan 0002. The [performance gate](https://github.com/legout/knowflake/issues/25#issuecomment-7867875752) passed at `7b5562f` (16.71× and 11.09× on the two synthetic sources). The [offline two-wheel gate](https://github.com/legout/knowflake/issues/21#issuecomment-7869112207) passed at `69f3509` on Linux aarch64 with Python 3.12.8. Both epics are closed. Inspection does not produce Markdown or assign tables to sections. Other platforms, real-world boundary precision and retrieval relevance remain unverified. No PyPI release or skill changes.
+
+The owner approved [Spec 0004 R1](specs/2026-12-19-0004-pdf-structure-and-layout.md) for planning on 2026-12-19. The owner subsequently approved [Plan 0004 R1](plans/2026-12-19-0004-pdf-structure-and-layout.md) and Foreman execution, including up to two targeted correction rounds per PR. For PR #34 only, the owner authorised a third correction and [Spec 0004 R2](specs/2026-12-19-0004-pdf-structure-and-layout.md): validate local boxes, use effective PDFium geometry for inherited boxes, never import page graphs. After the [real-table comparison](research/2026-12-19-real-table-comparison.md), the owner approved keeping line hints and deferring grid reconstruction. The owner approved [R3](specs/2026-12-19-0004-r3-grid-resolution.md) and factory continuation on 2026-12-20. [PR #34](https://github.com/legout/knowflake/pull/34) merged at `7678b6a`; [PR #35](https://github.com/legout/knowflake/pull/35) merged at `4504d48`. [Integrated offline acceptance](https://github.com/legout/knowflake/issues/33#issuecomment-7884090070) passed on `4504d48` (Linux aarch64, Python 3.12.8). M03: all 1,456 pages, identical strict inspection, inspect/analyze 9.83/42.77 s, peak RSS 331,168/1,059,344 KiB including JSON production. Single-document observations only. No release. The [heading and layout probes](research/2026-12-19-heading-and-layout-probes.md) are evidence, not acceptance thresholds. Candidate coverage is not accuracy. No new glossary entry or ADR proposed; analysis observations are local to the report.
+
+## Native PDF extraction (0005) · completed 2026-12-20
+
+The owner chose to grow a common document model in stages (“B ist freigegeben”), starting with native page text, positions and provenance, and approved [Spec 0005 R1](specs/2026-12-20-0005-native-pdf-text-extraction.md) and [Plan 0005 R1](plans/2026-12-20-0005-native-pdf-text-extraction.md). Sections, tables, images and relationships follow only as their behavior is defined. [Epic #36](https://github.com/legout/knowflake/issues/36) and #37–#40 are closed; [#41](https://github.com/legout/knowflake/pull/41), [#42](https://github.com/legout/knowflake/pull/42) and [#43](https://github.com/legout/knowflake/pull/43) merged at `38c1192`, `38b1da2` and `617b395`. No additional runtime dependency or release.
+
+[Offline acceptance](https://github.com/legout/knowflake/issues/40#issuecomment-7892540681) and the [fixture, placement checks and measurements](https://github.com/legout/knowflake/issues/40#issuecomment-7892979837) passed at `617b395` on Linux aarch64, Python 3.12.8. One of 55 corpus inputs required a password. Some character positions could not be verified independently. Native extraction does not establish reading order, table relationships or safe redaction. Further structure or parser work needs separate approval.
+
+[Native page text and text span](../CONTEXT.md#document-extraction) distinguish extraction observations from passages. ADR 0004 still governs the package boundary.
+
+## Local CPU PDF conversion (0006) · integrated, acceptance paused
+
+[Spec R1](specs/2026-12-21-0006-cpu-pdf-conversion.md), amended by [R2](specs/2026-12-21-0006-r2-page-only-conversion.md) and [R3](specs/2026-12-21-0006-r3-selective-docling-review.md), and [Plan 0006](plans/2026-12-21-0006-cpu-pdf-conversion.md) own the contract. Steps 1–6 ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57)) and 6a ([#59](https://github.com/legout/knowflake/issues/59), [#69](https://github.com/legout/knowflake/pull/69)) are integrated. In [#51](https://github.com/legout/knowflake/issues/51), acceptance criteria 1 and 2 passed at `04b59a1`; the full M03 run is paused by the owner pending [#58](https://github.com/legout/knowflake/issues/58).
+
+## Passage retrieval and publication (0007) · completed 2026-12-23
+
+The owner approved [ADR 0005](adr/0005-passage-retrieval-backends.md), [ADR 0006](adr/0006-read-only-bundle-publications.md), [Spec 0007 R1](specs/2026-12-22-0007-passage-retrieval-and-publication.md) and [Plan 0007 R2](plans/2026-12-22-0007-passage-retrieval-and-publication.md): optional local SQLite (with `sqlite-vec`) and LanceDB passage search, local E5-small and explicit read-only [bundle publications](../CONTEXT.md#sources-and-versions) on S3. [Epic #60](https://github.com/legout/knowflake/issues/60) and #61–#68 are closed; [#70](https://github.com/legout/knowflake/pull/70)–[#76](https://github.com/legout/knowflake/pull/76) and [#78](https://github.com/legout/knowflake/pull/78) are merged, ending at `5a50dd85`. The [integrated acceptance](https://github.com/legout/knowflake/issues/68#issuecomment-8003166884) used synthetic data and a local S3 emulator. No release or live-provider claim.

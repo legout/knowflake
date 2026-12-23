@@ -1,5 +1,7 @@
 # 0006 · R2 — Convert PDF pages, not attachments
 
+> **Status 2026-12-23:** Integrated, as are the later steps ([#53](https://github.com/legout/knowflake/pull/53)–[#57](https://github.com/legout/knowflake/pull/57)). The merge and step limits below are history.
+
 **R2 · Owner-approved · 2026-12-21.** The owner approved option B and continuation of #46 (“ja. freigabe”) through corrections, review and independent verification. R2 replaces only [R1](./2026-12-21-0006-cpu-pdf-conversion.md)'s C1 attachment rule and the corresponding acceptance expectations. No new dependencies, merge or subsequent step is authorized.
 
 ## C1 · What the converter checks

@@ -1,5 +1,7 @@
 # 0006 · R3 — Request only usable Docling opinions
 
+> **Status 2026-12-23:** Implemented in [#59](https://github.com/legout/knowflake/issues/59) and merged in [#69](https://github.com/legout/knowflake/pull/69). “No execution grant” below is history; final acceptance [#51](https://github.com/legout/knowflake/issues/51) is paused.
+
 **R3 · Owner-approved for planning · 2026-12-22.** Following [#58 Phase 1](https://github.com/legout/knowflake/issues/58#issuecomment-7961801454), the owner selected “R3 zur Planung freigeben”, including the page-wide exclusion and the version-1 report semantics below. This amends [R1](./2026-12-21-0006-cpu-pdf-conversion.md) C3, the affected C4–C5 outcomes and acceptance examples 2 and 4. [R2](./2026-12-21-0006-r2-page-only-conversion.md) and all other guarantees remain binding. No execution grant.
 
 ## Why

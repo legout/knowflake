@@ -1,5 +1,7 @@
 # 0002 · Inspect a PDF offline — implementation plan
 
+> **Status 2026-12-23:** Integrated; [Epic #18](https://github.com/legout/knowflake/issues/18) is closed. The dispatch hold below is history.
+
 **Plan R1 · Approved by the owner on 2026-12-19.** The owner approved [Spec 0002 R1](../specs/2026-12-19-0002-pdf-inspection.md) in the 2026-12-19 reply “freigabe” to the R1 review request. That approval includes `pypdfium2` for the converter only. The owner subsequently approved this plan, tracker preparation and sequential execution with GPT-6.3 Astra as reviewer, one focused correction round per PR and automatic merges after both gates, including the resulting docs deployment. Hold dispatch for the retrieval evaluation first. No PyPI release.
 
 ## Delivery boundary
