@@ -1,4 +1,5 @@
-"""Upload of one confirmed publication to S3, and the only code that writes to a destination.
+"""Upload of one confirmed publication to S3, and the only code that writes to a destination. The
+connection rules and `Store` also serve publication_reader.py, which only reads.
 
 Remote layout, schema version 1 (docs/reference/cli.md, "Published objects"): `current.json` is the
 only object that is ever replaced; everything else is created once below `publications/<id>/`.
@@ -94,7 +95,7 @@ def _publish(vault: Path, target: str, selection: Callable[[], object], model: s
     if not isinstance(operation_id, str) or not UUID_RE.fullmatch(operation_id):
         raise KnowflakeError("invalid_request", "the operation ID must be a lowercase UUID")
     identity = publication_identity(vault)
-    store = _Store(destination)
+    store = _Publisher(destination)
 
     def result(status: str, publication_id: str) -> PublicationResult:
         return PublicationResult(status, publication_id, identity, operation_id, expect)
@@ -246,7 +247,7 @@ def _foreign_objects() -> KnowflakeError:
                           "an empty prefix: choose another one, or inspect and empty this one")
 
 
-def _check_unused(store: _Store, identity: str) -> None:
+def _check_unused(store: _Publisher, identity: str) -> None:
     """Without a current record, refuse a prefix with anything but interrupted uploads of this bundle.
     This decides only about refusal: nothing found here counts as published."""
     own: set[str] = set()
@@ -271,7 +272,7 @@ def _check_unused(store: _Store, identity: str) -> None:
         own.add(publication_id)
 
 
-def _committed(store: _Store, identity: str) -> tuple[list[dict], str | None]:
+def _committed(store: _Publisher, identity: str) -> tuple[list[dict], str | None]:
     """Every committed publication, oldest first, and the ETag of the record that names them. Neither a
     listing nor an uploaded folder is ever consulted."""
     foreign = KnowflakeError("destination_conflict", "the destination holds a record that is damaged or not from "
@@ -299,12 +300,20 @@ def _committed(store: _Store, identity: str) -> tuple[list[dict], str | None]:
         raise
     except RecursionError:
         raise foreign from None
+    entries = catalog_entries(catalog, identity, latest)
+    if entries is None:
+        raise foreign
+    return entries, etag
+
+
+def catalog_entries(catalog: dict, identity: str, latest: str) -> list[dict] | None:
+    """The publications of the catalog that `latest` committed, oldest first; None if it is inconsistent."""
     entries = catalog.get("publications")
     if (catalog.get("bundle_id") != identity or not isinstance(entries, list) or not entries
             or not all(map(_valid_entry, entries)) or entries[-1]["publication_id"] != latest
             or any(len({entry[key] for entry in entries}) != len(entries) for key in ("operation_id", "publication_id"))):
-        raise foreign
-    return entries, etag
+        return None
+    return entries
 
 
 def _valid_entry(entry: object) -> bool:
@@ -330,7 +339,7 @@ def _connection(destination: Destination, environ: Mapping[str, str]) -> dict[st
     their explicit options do not override is refused here, before any client or request."""
     key, secret = environ.get("AWS_ACCESS_KEY_ID"), environ.get("AWS_SECRET_ACCESS_KEY")
     if not key or not secret:
-        raise KnowflakeError("credentials_unavailable", "publishing needs AWS_ACCESS_KEY_ID and "
+        raise KnowflakeError("credentials_unavailable", "a publication needs AWS_ACCESS_KEY_ID and "
                              "AWS_SECRET_ACCESS_KEY in the environment; profiles and instance roles are not used")
     token = environ.get("AWS_SESSION_TOKEN")
     region_name = "AWS_REGION" if environ.get("AWS_REGION") else "AWS_DEFAULT_REGION"
@@ -376,25 +385,20 @@ def _connection(destination: Destination, environ: Mapping[str, str]) -> dict[st
     return {"key": key, "secret": secret, "token": token, "region": region, "endpoint": endpoint, "http": http}
 
 
-class _Store:
-    """Both S3 clients on one destination. No client retries: a repeated write could follow one that
-    took effect. Methods report a problem as a word, never as the client's exception."""
+class Store:
+    """The S3 client of one destination, enough to read it. It never retries: a repeated write could follow
+    one that took effect. Methods report a problem as a word, never as the client's exception."""
+    NEEDS = "reading a publication needs the optional package of knowflake[s3]"
 
     def __init__(self, destination: Destination):
         self.link = _connection(destination, os.environ)
         self.bucket, self.prefix = destination.bucket, destination.prefix
-        require = "publishing needs the optional packages of knowflake[s3,lancedb], or knowflake[s3,lancedb-hybrid] with a model"
         try:
             import obstore
         except ImportError:
-            raise KnowflakeError("publication_unavailable", require) from None
-        try:
-            require_lancedb()
-        except KnowflakeError:
-            raise KnowflakeError("publication_unavailable", require) from None
+            raise KnowflakeError("publication_unavailable", self.NEEDS) from None
         self.obstore = obstore
-        # The read timeout also runs while a body is sent, so a large upload needs the longer one.
-        self.quick, self.patient = self._client(STALL), self._client(TOTAL)
+        self.quick = self._client(STALL)
 
     def _client(self, stall: int) -> Any:
         from obstore.store import S3Store
@@ -411,31 +415,8 @@ class _Store:
                             "connect_timeout": f"{CONNECT}s", "read_timeout": f"{stall}s", "timeout": f"{TOTAL}s"},
             retry_config={"max_retries": 0, "retry_timeout": timedelta(seconds=1)})
 
-    def _lance_options(self) -> dict[str, str]:
-        link = self.link
-        secure = {"aws_session_token": link["token"]} if link["token"] else {}
-        return {"aws_bucket": self.bucket, "aws_access_key_id": link["key"], "aws_secret_access_key": link["secret"], **secure,
-                "aws_region": link["region"], "aws_endpoint": link["endpoint"], "aws_endpoint_url_s3": link["endpoint"],
-                "aws_virtual_hosted_style_request": "false", "aws_s3_express": "false", "aws_skip_signature": "false",
-                "aws_unsigned_payload": "false", "aws_conditional_put": "etag",
-                "aws_copy_if_not_exists": "multipart", "aws_disable_tagging": "false", "aws_disable_bulk_delete": "false",
-                "allow_http": str(link["http"]).lower(), "allow_invalid_certificates": "false",
-                "connect_timeout": f"{CONNECT}s", "read_timeout": f"{STALL}s", "timeout": f"{TOTAL}s",
-                "client_max_retries": "0", "client_retry_timeout": "1"}
-
     def _key(self, name: str) -> str:
         return f"{self.prefix}/{name}"
-
-    def check_key(self, name: str) -> None:
-        """Refuse before the first upload what the client or S3 would refuse in the middle of it."""
-        key = self._key(name)
-        try:
-            usable = len(key.encode()) <= KEY_BYTES and not re.search(r"[\x00-\x1f\x7f-\x9f]", key)
-        except UnicodeEncodeError:
-            usable = False
-        if not usable:
-            raise KnowflakeError("invalid_request", f"{name!r} cannot be an S3 key below this prefix: it is longer "
-                                 f"than {KEY_BYTES} bytes or has a control character")
 
     def _attempt(self, action: Callable[[], Any]) -> tuple[Any, str]:
         """(result, "") or (None, missing, denied, conflict or failed)."""
@@ -451,6 +432,61 @@ class _Store:
         except Exception:
             return None, "failed"
 
+    def usable_key(self, name: str) -> bool:
+        """Whether S3 and this client accept the key of `name`."""
+        key = self._key(name)
+        try:
+            return len(key.encode()) <= KEY_BYTES and not re.search(r"[\x00-\x1f\x7f-\x9f]", key)
+        except UnicodeEncodeError:
+            return False
+
+    def fetched(self, name: str, limit: int) -> tuple[tuple[bytes, str | None], str]:
+        """((bytes, ETag), problem) of an object; one of more than `limit` bytes is `oversized` and not read."""
+        def get() -> tuple[tuple[bytes, str | None], str]:
+            found = self.obstore.get(self.quick, self._key(name))
+            if found.meta["size"] > limit:
+                return (b"", found.meta["e_tag"]), "oversized"
+            return (bytes(found.bytes()), found.meta["e_tag"]), ""
+
+        result, problem = self._attempt(get)
+        return ((b"", None), problem) if problem else result
+
+    def absent(self, name: str) -> str:
+        """The problem with an object that is not read: "" if the store has it."""
+        return self._attempt(lambda: self.obstore.head(self.quick, self._key(name)))[1]
+
+
+class _Publisher(Store):
+    """Adds the writes, a listing and the LanceDB client, which reopens the uploaded index."""
+    NEEDS = "publishing needs the optional packages of knowflake[s3,lancedb], or knowflake[s3,lancedb-hybrid] with a model"
+
+    def __init__(self, destination: Destination):
+        super().__init__(destination)
+        try:
+            require_lancedb()
+        except KnowflakeError:
+            raise KnowflakeError("publication_unavailable", self.NEEDS) from None
+        # The read timeout also runs while a body is sent, so a large upload needs the longer one.
+        self.patient = self._client(TOTAL)
+
+    def _lance_options(self) -> dict[str, str]:
+        link = self.link
+        secure = {"aws_session_token": link["token"]} if link["token"] else {}
+        return {"aws_bucket": self.bucket, "aws_access_key_id": link["key"], "aws_secret_access_key": link["secret"], **secure,
+                "aws_region": link["region"], "aws_endpoint": link["endpoint"], "aws_endpoint_url_s3": link["endpoint"],
+                "aws_virtual_hosted_style_request": "false", "aws_s3_express": "false", "aws_skip_signature": "false",
+                "aws_unsigned_payload": "false", "aws_conditional_put": "etag",
+                "aws_copy_if_not_exists": "multipart", "aws_disable_tagging": "false", "aws_disable_bulk_delete": "false",
+                "allow_http": str(link["http"]).lower(), "allow_invalid_certificates": "false",
+                "connect_timeout": f"{CONNECT}s", "read_timeout": f"{STALL}s", "timeout": f"{TOTAL}s",
+                "client_max_retries": "0", "client_retry_timeout": "1"}
+
+    def check_key(self, name: str) -> None:
+        """Refuse before the first upload what the client or S3 would refuse in the middle of it."""
+        if not self.usable_key(name):
+            raise KnowflakeError("invalid_request", f"{name!r} cannot be an S3 key below this prefix: it is longer "
+                                 f"than {KEY_BYTES} bytes or has a control character")
+
     def _put(self, name: str, data: bytes, mode: Any) -> str:
         client = self.quick if len(data) <= SMALL else self.patient
         return self._attempt(lambda: self.obstore.put(client, self._key(name), data, mode=mode, use_multipart=False))[1]
@@ -464,21 +500,17 @@ class _Store:
 
     def read(self, name: str) -> tuple[bytes, str] | None:
         """The bytes and ETag of a record; None only if the store says that it is absent."""
-        def get() -> tuple[bytes, str | None]:
-            found = self.obstore.get(self.quick, self._key(name))
-            return (bytes(found.bytes()) if found.meta["size"] <= MAX_BYTES else b""), found.meta["e_tag"]
-
-        result, problem = self._attempt(get)
+        (data, etag), problem = self.fetched(name, MAX_BYTES)
         if problem == "missing":
             return None
         if problem == "denied":
             raise _denied()
-        if problem:
+        if problem and problem != "oversized":  # Such an object is none of ours; its bytes stay empty.
             raise _unreachable()
-        if not result[1]:
+        if not etag:
             raise KnowflakeError("publication_unavailable", "the store returns no ETag, so a publication could not "
                                  "be made current safely")
-        return result
+        return data, etag
 
     def listed(self) -> Iterator[tuple[str, int]]:
         """(path below the prefix, size) of its objects, one request per 1000; a folder object loses its slash."""
