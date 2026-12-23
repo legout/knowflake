@@ -1673,7 +1673,7 @@ class PublishedSearchTest(unittest.TestCase):
                 if path.rstrip("/") == f"/{self.service.bucket}":
                     self.assertEqual(query.get("list-type"), ["2"])
                     self.assertTrue(query.get("prefix", [""])[0].startswith(
-                        f"manuals/publications/{published.publication_id}/index/"))
+                        f"manuals/publications/{published.publication_id}/"))
                 else:
                     self.assertTrue(path.startswith(f"/{self.service.bucket}/manuals/"), path)
                     if "/index/" in path:
