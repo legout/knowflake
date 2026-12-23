@@ -35,7 +35,10 @@ from .graph import cmd_graph
 from .index import (
     cmd_eval,
     cmd_search,
+    engine_label,
     print_index,
+    print_passage,
+    print_passage_miss,
 )
 from .maintenance import (
     cmd_dedup,
@@ -334,12 +337,36 @@ def cmd_publish(vault: Path, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_remote_evidence(args: argparse.Namespace) -> int:
-    """Evidence of a publication; no local bundle is searched for, opened or needed."""
+def check_remote(args: argparse.Namespace) -> None:
+    """A publication replaces the local bundle; none is searched for, opened or needed."""
     if args.remote is None:
         raise KnowflakeError("invalid_request", "--publication needs --remote TARGET")
     if args.vault:
         raise KnowflakeError("invalid_request", "--remote cannot be combined with --vault")
+
+
+def cmd_remote_search(args: argparse.Namespace) -> int:
+    check_remote(args)
+    if not args.passages:
+        raise KnowflakeError("invalid_request", "--remote needs --passages; a publication has no pages")
+    if args.fts or args.personal or args.backend == "sqlite":
+        raise KnowflakeError("invalid_request", "--remote cannot be combined with --fts, --personal or --backend sqlite")
+    result = Publication(args.remote, version=args.publication).search(
+        args.query, limit=args.limit, show_all=args.all, source_id=args.source_id, capture_id=args.capture_id,
+        history=args.history, mode=args.mode or "text", model=model_path(args))
+    if args.json:
+        emit({"status": "ok", **asdict(result)})
+        return 0
+    print(f"[knowflake] publication {result.publication_id}, {engine_label(result.backend, result.mode, result.analyzer)}")
+    for item in result.hits:
+        print_passage(item, item.path)  # Relative to the bundle: there is no local file.
+    if not result.hits:
+        print_passage_miss(result, args.query)
+    return 0 if result.hits else 1
+
+
+def cmd_remote_evidence(args: argparse.Namespace) -> int:
+    check_remote(args)
     if not args.path.startswith("knowflake://"):
         raise KnowflakeError("invalid_request", "--remote needs a knowflake:// passage citation")
     evidence = Publication(args.remote, version=args.publication).resolve(args.path, verify=args.verify)
@@ -448,8 +475,13 @@ def main() -> int:
                     help="with --passages: search the optional index of `index --backend` (structured captures "
                          "only, plain terms, no partial words); a stale one is an error, never a fallback")
     sp.add_argument("--mode", choices=("text", "hybrid"),
-                    help="with --backend: full text (default), or full text and vectors combined")
+                    help="with --backend or --remote: full text (default), or full text and vectors combined")
     sp.add_argument("--model", metavar="DIR", help="with --mode hybrid: the local E5-small directory")
+    sp.add_argument("--remote", metavar="TARGET",
+                    help="with --passages: search the current publication at s3://BUCKET/PREFIX"
+                         "[?endpoint=https://HOST[:PORT]] with its LanceDB index, read-only and without a local bundle")
+    sp.add_argument("--publication", metavar="ID",
+                    help="with --remote: this committed publication instead of the current one")
     sp.add_argument("--json", action="store_true",
                     help="one JSON result or error on stdout; exit 0 even for an empty hit list")
     ap_ingest = sub.add_parser("ingest", help="store an original or supplied text under a source ID; "
@@ -624,7 +656,7 @@ def main() -> int:
     if args.cmd == "index" and (args.json or args.model is not None) and not args.backend:
         ap.error("index: --json and --model need --backend")
 
-    remote = args.cmd == "evidence" and (args.remote is not None or args.publication is not None)
+    remote = args.cmd in ("evidence", "search") and (args.remote is not None or args.publication is not None)
     try:
         vault = Path() if remote else Path(args.vault).expanduser() if args.vault else vault_root()
         if args.cmd == "doctor":
@@ -649,7 +681,7 @@ def main() -> int:
     handler = {
         "init": lambda: cmd_init(vault, args.language, args.search_languages),
         "index": lambda: cmd_index(vault, args),
-        "search": lambda: (cmd_search_json(vault, args) if args.json else
+        "search": lambda: (cmd_remote_search(args) if remote else cmd_search_json(vault, args) if args.json else
                            cmd_search(vault, args.query, args.limit, args.all, args.fts, args.personal,
                                       args.passages, args.source_id, args.capture_id, args.history,
                                       args.backend, args.mode, model_path(args))),

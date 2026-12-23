@@ -14,6 +14,7 @@ and constraints.
 | `init` | Create a bundle; optionally set `--language` and `--search-languages`. |
 | `index` | Rebuild Markdown directory indexes and the SQLite FTS5 index. `--backend sqlite` or `--backend lancedb` instead refreshes only that optional passage index ([SQLite](#optional-sqlite-passage-search), [LanceDB](#optional-lancedb-passage-search)), with `--model DIR` including vectors for [hybrid search](#hybrid-search); `--json` and `--model` need `--backend`. |
 | `search` | Search the index; `--passages` returns sections, `--source-id ID` (with `--passages`) restricts hits to one source, `--capture-id ID` targets one capture whether preferred or not, `--history` includes every capture rather than each source's preferred one, `--json` emits one result, `--personal` includes personal notes, `--fts` uses raw FTS5 syntax, `--backend sqlite` or `--backend lancedb` (with `--passages`) searches that optional passage index ([SQLite](#optional-sqlite-passage-search), [LanceDB](#optional-lancedb-passage-search)), with `--mode hybrid --model DIR` also by [meaning](#hybrid-search). |
+| `search QUERY --passages --remote TARGET [--publication ID]` | Search a [publication](#remote-search), read-only and without a local bundle. Needs `knowflake[s3,lancedb]`. |
 | `eval` | Evaluate search ranking against a JSONL file of `q` and `gold` paths. |
 | `add`, `idea` | Create a dated note or draft idea. |
 | `capture` | Record a repeat-safe source snapshot. |
@@ -372,6 +373,97 @@ from the temporary directory.
 | `publication_unavailable` | The store cannot be reached, holds no publication, or `knowflake[s3]` is not installed. |
 | `access_denied` | The store refused a request. |
 | `credentials_unavailable`, `invalid_environment` | As for publishing. The latter also reports an unusable temporary directory, such as one inside a bundle. |
+
+## Remote search
+
+```sh
+pip install "knowflake[s3,lancedb]"   # or knowflake[s3,lancedb-hybrid] with --model
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=eu-central-1
+knowflake search "memory limit" --passages --remote "s3://example-bucket/manuals" --json
+```
+
+This searches the LanceDB table of the publication in place. Hits, order, snippets
+and warnings are those of [`--backend lancedb`](#optional-lancedb-passage-search) over
+a bundle with exactly the published captures and preferences. `--limit`, `--all`,
+`--source-id`, `--capture-id`, `--history` and `--mode hybrid --model DIR` work as
+there. The query is encoded locally; a model is never downloaded. A search never falls
+back to another mode, publication or index.
+
+No local bundle is needed, opened or searched for. `--vault`, `--fts`, `--personal` and
+`--backend sqlite` are refused; `--backend lancedb` changes nothing. The target,
+credentials and refused environment variables are those of
+[publishing](#credentials-and-environment).
+
+The result adds `bundle_id` and `publication_id`, also without a hit. Plain output
+names the publication, and its paths are relative to the bundle. Each call selects the
+current publication afresh, stays within it and keeps nothing for the next call.
+**To repeat a search or resolve its hits as they were, pass its `publication_id` as
+`--publication`** to `search` or [`evidence`](#remote-evidence).
+
+### What a search checks
+
+Records and the files behind each hit are checked against their digests, as for evidence.
+For a hit on a table row, that includes its table. The index folder must hold exactly the
+published objects with their published sizes, and the table must have the published number
+of passages. Every hit must name a passage of a searched capture.
+
+One listing of the publication folder also shows whether the source record and every file
+of each preferred capture are there with their published size. If not, the search fails
+with `broken_preference`, also without a match and before any index error. `--history` and
+`--capture-id` skip this check, as in a local search. **A preferred capture altered
+without changing its size is noticed only if the search reads the altered file**;
+`evidence` always checks what it returns. Unknown objects outside the index folder are ignored.
+
+**An index object altered without changing its size may go unnoticed.** It can then
+hide a passage, or change the order, heading or snippet of a hit. A snippet is not
+evidence: resolve the citation before you quote it.
+
+### Search permissions and cost
+
+A search needs `GetObject` and `ListBucket` for the prefix, nothing else. It sends only
+`GET`, `HEAD` and, for the folder of the selected publication, list requests.
+
+A search reads parts of the table, not all of it. Hybrid search is the exception: it
+compares all eligible vectors, about 1.5 KB per passage. Example with 4000 passages
+of 60 words from 8 captures and an index of 8 MB:
+
+| Search | Requests | Transferred |
+| --- | --- | --- |
+| Full text, no match | 15 | 0.2 MB |
+| Full text, 5 hits | 32 to 42 | 1 to 2 MB |
+| Hybrid, 5 hits | 45 to 52 | 9 MB |
+
+In this example the process needed about 200 MB of memory, or 800 MB with the model.
+
+Each capture with a hit adds two requests for its files, and one for each table with a
+hit on it or its rows. A miss limited with
+`--source-id` or `--capture-id` fetches the searched captures for their warnings; any
+other miss fetches none.
+
+Listing takes one request per 1000 objects. If the folder holds more than 1000 unknown
+objects, or a key that the client cannot name, only the index is listed and the files of
+the preferred captures are downloaded instead.
+
+LanceDB repeats a failed request a few times. If it still fails, its listings are repeated
+and the index objects are downloaded once, to tell denied access and damage from a network
+failure. The
+[time limits](#read-permissions) apply, except that a request for the index may still
+start after 20 minutes. If the process is killed, delete a leftover
+`knowflake-search-*` folder from the temporary directory.
+
+### Remote search errors
+
+The codes of [remote evidence](#remote-evidence-errors) that do not concern a citation, and:
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_request` | Also: a refused option combination, `--remote` without `--passages`, or a model without `--mode hybrid`. |
+| `index_unavailable` | The index is missing, damaged or does not fit the publication, or has no vectors for a hybrid search. Known citations still resolve. |
+| `broken_preference` | A file of a preferred capture is missing or altered. The author can publish again; `--history` or `--capture-id` may still find other captures. |
+| `stale_index` | The index format, analyzer or vector recipe is not the one of this Knowflake version. The author must publish again. |
+| `model_unavailable`, `model_mismatch` | As for local [hybrid search](#hybrid-search). |
+| `access_denied` | Also: the store refused to list or read the index. |
+| `publication_unavailable` | Also: reading the index failed although its objects are intact, or an optional package is missing. |
 
 ## Published objects
 

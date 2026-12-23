@@ -153,6 +153,23 @@ permission to read objects. Failures raise `KnowflakeError`. The
 [CLI reference](cli.md#remote-evidence) describes the states, permissions, limits
 and error codes.
 
+`search(query, *, limit=5, show_all=False, source_id=None, capture_id=None,
+history=False, mode="text", model=None)` finds passages in the publication:
+
+```python
+found = Publication("s3://example-bucket/manuals").search("memory limit", source_id="manual")
+pinned = Publication("s3://example-bucket/manuals", version=found.publication_id)
+evidence = [pinned.resolve(hit.citation) for hit in found.hits]
+```
+
+It returns a `PublishedSearchResult`: a `PassageSearchResult` with the same meaning as
+for `Bundle.search(..., passages=True, backend="lancedb")`, plus `bundle_id` and
+`publication_id`, also without a hit. It needs `knowflake[s3,lancedb]`, or
+`knowflake[s3,lancedb-hybrid]` with a `model` directory and `mode="hybrid"`, and
+permission to read and list. The [CLI reference](cli.md#remote-search) describes the
+checks, cost and error codes, such as `broken_preference` when a preferred capture
+is missing or altered.
+
 ## Sharing
 
 `check_share(path, *, project_root=None)` checks the staged Git candidate.

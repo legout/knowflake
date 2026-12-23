@@ -1562,3 +1562,533 @@ class PublicationUploadTest(unittest.TestCase):
         # Material that is gone was not verified.
         self.service.client.delete_object(Bucket=self.service.bucket, Key=original.split("/", 2)[2])
         self.assertFalse(self.remote_reader().resolve(self.remote_citation(), verify=True).verified_now)
+
+
+@unittest.skipUnless(OPTIONAL_PUBLICATION, "publication tests need obstore, lancedb, moto and boto3")
+class PublishedSearchTest(unittest.TestCase):
+    f: Any
+    service: Any
+    selection: Any
+    target: str
+    setUp = PublicationUploadTest.setUp
+    fingerprint = PublicationUploadTest.fingerprint
+    publish = PublicationUploadTest.publish
+    operation = PublicationUploadTest.operation
+    objects = PublicationUploadTest.objects
+    assert_error = PublicationUploadTest.assert_error
+    remote_reader = PublicationUploadTest.remote_reader
+    remote_citation = PublicationUploadTest.remote_citation
+
+    def oracle(self, selection, model=None):
+        import shutil
+
+        path = self.f.root / ("oracle-" + self.operation())
+        shutil.copytree(self.f.vault, path)
+        for source in (path / "sources").iterdir():
+            if not source.is_dir():
+                continue
+            if source.name not in selection["sources"]:
+                shutil.rmtree(source)
+                continue
+            for child in source.iterdir():
+                if child.is_dir() and child.name not in selection["sources"][source.name]:
+                    shutil.rmtree(child)
+        bundle = Bundle(path)
+        bundle.refresh_search(backend="lancedb", model=model)
+        return bundle
+
+    def check_equal(self, result, local, published):
+        actual = dataclasses.asdict(result)
+        self.assertEqual(actual.pop("bundle_id"), published.bundle_id)
+        self.assertEqual(actual.pop("publication_id"), published.publication_id)
+        self.assertEqual(actual, dataclasses.asdict(local))
+
+    def test_selected_oracle_is_local_and_excludes_unpublished_capture(self):
+        oracle = self.oracle(self.selection)
+        hit = oracle.search("Blue", passages=True, backend="lancedb")
+        self.assertTrue(hit.hits)
+        self.assertTrue(all(h.capture_id == self.f.a.capture_id for h in hit.hits))
+        self.assertEqual(oracle.search("OmittedSecretText", passages=True, backend="lancedb").hits, [])
+        self.assertEqual(oracle.search("missingword", passages=True, backend="lancedb", source_id="manual").hits, [])
+
+    def exercise_reader(self, model=None):
+        from unittest.mock import patch
+
+        from botocore.exceptions import ClientError
+
+        mode = "hybrid" if model else "text"
+        published = self.publish(self.fingerprint(model=model), self.operation(), model=model)
+        oracle = self.oracle(self.selection, model=model)
+        local = [oracle.search(q, passages=True, backend="lancedb", mode=mode, model=model)
+                 for q in ("Blue", "999-ABSENT-123")]
+        self.assertTrue(local[0].hits)
+        self.assertEqual(local[1].hits, [])
+        self.service.client.put_object(Bucket=self.service.bucket, Key="outside/hidden", Body=b"no")
+        key, secret = self.service.enforce_read_only(prefix_only=True)
+        client = self.service.client_for(key, secret)
+        for forbidden in (lambda: client.put_object(Bucket=self.service.bucket, Key="manuals/denied", Body=b"no"),
+                          lambda: client.get_object(Bucket=self.service.bucket, Key="outside/hidden"),
+                          lambda: client.list_objects_v2(Bucket=self.service.bucket, Prefix="outside/")):
+            with self.assertRaises(ClientError) as denied:
+                forbidden()
+            self.assertEqual(denied.exception.response["ResponseMetadata"]["HTTPStatusCode"], 403)
+        client.list_objects_v2(Bucket=self.service.bucket, Prefix="manuals/")
+        home, tmp, work = (self.f.root / (mode + "-" + name) for name in ("home", "tmp", "work"))
+        for directory in (home, tmp, work):
+            directory.mkdir()
+        env = {**os.environ, "AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret,
+               "HOME": str(home), "TMPDIR": str(tmp), "PYTHONDONTWRITEBYTECODE": "1"}
+        script = ("import dataclasses,json,sys; from knowflake import Publication; "
+                  "p=Publication(sys.argv[1]); print(json.dumps([dataclasses.asdict(p.search(q,mode=sys.argv[2],"
+                  "model=sys.argv[3] or None)) for q in sys.argv[4:]]))")
+        with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret}):
+            start = len(self.service.requests)
+            proc = subprocess.run([sys.executable, "-c", script, self.target, mode, str(model or ""),
+                                   "Blue", "999-ABSENT-123"], cwd=work, env=env,
+                                  text=True, capture_output=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            for actual, expected in zip(payload, local, strict=True):
+                self.assertEqual(actual.pop("bundle_id"), published.bundle_id)
+                self.assertEqual(actual.pop("publication_id"), published.publication_id)
+                self.assertEqual(actual, json.loads(json.dumps(dataclasses.asdict(expected))))
+            for q, expected in zip(("Blue", "999-ABSENT-123"), local, strict=True):
+                args = ["knowflake", "search", q, "--passages", "--remote", self.target]
+                if model:
+                    args += ["--mode", "hybrid", "--model", str(model)]
+                for json_output in (False, True):
+                    run = subprocess.run([*args, *(["--json"] if json_output else [])], cwd=work,
+                                         env=env, text=True, capture_output=True, timeout=120)
+                    self.assertEqual(run.returncode, 0 if json_output or expected.hits else 1, run.stderr)
+                    if json_output:
+                        result = json.loads(run.stdout)
+                        self.assertEqual(result.pop("status"), "ok")
+                        self.assertEqual(result.pop("bundle_id"), published.bundle_id)
+                        self.assertEqual(result.pop("publication_id"), published.publication_id)
+                        self.assertEqual(result, json.loads(json.dumps(dataclasses.asdict(expected))))
+                    else:
+                        self.assertIn(published.publication_id, run.stdout)
+            for (method, path, _), query in zip(self.service.requests[start:], self.service.queries[start:], strict=True):
+                self.assertIn(method, ("GET", "HEAD"))
+                if path.rstrip("/") == f"/{self.service.bucket}":
+                    self.assertEqual(query.get("list-type"), ["2"])
+                    self.assertTrue(query.get("prefix", [""])[0].startswith(
+                        f"manuals/publications/{published.publication_id}/"))
+                else:
+                    self.assertTrue(path.startswith(f"/{self.service.bucket}/manuals/"), path)
+                    if "/index/" in path:
+                        self.assertIn(f"/publications/{published.publication_id}/index/", path)
+        for directory in (home, tmp, work):
+            self.assertEqual(list(directory.rglob("*")), [])
+
+    def test_text_python_and_cli_read_only(self):
+        self.exercise_reader()
+
+    def test_cli_remote_search_from_empty_directory(self):
+        published = self.publish(self.fingerprint(), self.operation())
+        oracle = self.oracle(self.selection)
+        expected = oracle.search("Blue", passages=True, backend="lancedb")
+        self.assertTrue(expected.hits)
+        work = self.f.root / "empty-reader"
+        work.mkdir()
+        run = subprocess.run(["knowflake", "search", "Blue", "--passages", "--remote", self.target, "--json"],
+                             cwd=work, capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        payload = json.loads(run.stdout)
+        self.assertEqual(payload.pop("status"), "ok")
+        self.assertEqual(payload.pop("publication_id"), published.publication_id)
+        self.assertEqual(payload.pop("bundle_id"), published.bundle_id)
+        self.assertEqual(payload, json.loads(json.dumps(dataclasses.asdict(expected))))
+
+    def test_independent_client_can_damage_index_without_damaging_evidence(self):
+        from botocore.exceptions import ClientError
+
+        published = self.publish(self.fingerprint(), self.operation())
+        objects = self.objects()
+        key = next(key for key in objects if key.startswith(f"manuals/publications/{published.publication_id}/index/"))
+        client, bucket = self.service.client, self.service.bucket
+        data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        client.put_object(Bucket=bucket, Key=key, Body=b"altered")
+        self.assertEqual(client.get_object(Bucket=bucket, Key=key)["Body"].read(), b"altered")
+        client.delete_object(Bucket=bucket, Key=key)
+        with self.assertRaises(ClientError) as missing:
+            client.head_object(Bucket=bucket, Key=key)
+        self.assertEqual(missing.exception.response["ResponseMetadata"]["HTTPStatusCode"], 404)
+        self.assertEqual(self.remote_reader().resolve(self.remote_citation()).capture_id, self.f.a.capture_id)
+        client.put_object(Bucket=bucket, Key=key, Body=data)
+
+    @unittest.skipUnless(os.environ.get("KNOWFLAKE_TEST_E5_DIR"), "local E5 model not supplied")
+    def test_hybrid_python_and_cli_read_only(self):
+        self.exercise_reader(model=os.environ["KNOWFLAKE_TEST_E5_DIR"])
+
+    def exercise_scope(self, model=None):
+        selected = self.f.bundle.ingest(text="storage range −25 to +75 °C", title="Selected",
+                                        source_id="range", scope="excerpt")
+        old = self.f.bundle.ingest(text="storage obsolete", title="Old", source_id="range")
+        excluded = self.f.bundle.ingest(text="\n\n".join(["storage storage storage"] * 35),
+                                        title="Competing", source_id="competitor")
+        self.f.bundle.promote(selected.capture_id)
+        selection = {"sources": {"range": [selected.capture_id, old.capture_id],
+                                 "competitor": [excluded.capture_id]}}
+        published = self.publish(self.fingerprint(selection, model=model), self.operation(),
+                                 selection=selection, model=model)
+        oracle = self.oracle(selection, model=model)
+        mode = "hybrid" if model else "text"
+        stronger = oracle.search("storage", passages=True, backend="lancedb", mode=mode, model=model, limit=25)
+        self.assertEqual(len(stronger.hits), 25)
+        self.assertEqual({hit.capture_id for hit in stronger.hits}, {excluded.capture_id})
+        cases = [("storage", {"source_id": "range"}),
+                 ("storage", {"source_id": "range", "history": True}),
+                 ("storage", {"source_id": "competitor", "limit": 30}),
+                 ("storage", {"capture_id": old.capture_id}),
+                 ("storage", {"source_id": "range", "capture_id": excluded.capture_id}),
+                 ("storage", {"source_id": "unknown"}),
+                 ("storage", {"capture_id": self.f.omitted.capture_id}),
+                 ("999-ABSENT-123", {"source_id": "range"})]
+        for query, options in cases:
+            with self.subTest(query=query, options=options):
+                local = oracle.search(query, passages=True, backend="lancedb", mode=mode, model=model, **options)
+                if query == "storage" and options == {"source_id": "range"}:
+                    self.assertTrue(local.hits)
+                    self.assertEqual({hit.capture_id for hit in local.hits}, {selected.capture_id})
+                if options.get("source_id") == "competitor":
+                    self.assertGreater(len(local.hits), 25)
+                if query == "999-ABSENT-123":
+                    self.assertEqual(local.hits, [])
+                    self.assertIn("excerpt: coverage of the source is partial", local.warnings)
+                actual = self.remote_reader().search(query, mode=mode, model=model, **options)
+                self.check_equal(actual, local, published)
+
+    def test_text_scope_before_cutoff(self):
+        self.exercise_scope()
+
+    @unittest.skipUnless(os.environ.get("KNOWFLAKE_TEST_E5_DIR"), "local E5 model not supplied")
+    def test_hybrid_scope_before_cutoff(self):
+        self.exercise_scope(model=os.environ["KNOWFLAKE_TEST_E5_DIR"])
+
+    def test_identifier_rules_and_tie_across_cutoff(self):
+        text = "\n\n".join(["shared text"] * 30 + ["102-IN-38", "102_IN_38", "E0257", "E0257.1", "X/E0257"])
+        capture = self.f.bundle.ingest(text=text, title="Identifiers", source_id="identifiers")
+        selection = {"sources": {"identifiers": [capture.capture_id]}}
+        published = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        oracle = self.oracle(selection)
+        for query, limit in (("shared", 27), ("102-IN-38", 5), ("E0257", 5)):
+            with self.subTest(query=query):
+                local = oracle.search(query, passages=True, backend="lancedb", limit=limit)
+                if query == "shared":
+                    self.assertEqual(len(local.hits), 27)
+                    citations = [cast(str, h.citation) for h in local.hits]
+                    self.assertEqual(citations, sorted(citations))
+                else:
+                    self.assertEqual(len(local.hits), 1)
+                    self.assertEqual(oracle.resolve(cast(str, local.hits[0].citation)).text, query)
+                self.check_equal(self.remote_reader().search(query, limit=limit), local, published)
+
+    def test_index_failure_does_not_prevent_resolution(self):
+        published = self.publish(self.fingerprint(), self.operation())
+        objects = self.objects()
+        keys = [key for key in objects if key.startswith(f"manuals/publications/{published.publication_id}/index/")]
+        self.assertTrue(keys)
+        client, bucket = self.service.client, self.service.bucket
+        reader = self.remote_reader()
+        citation = self.remote_citation()
+        for change in ("missing", "altered", "denied", "all-missing"):
+            with self.subTest(change=change):
+                affected = keys if change == "all-missing" else keys[:1]
+                try:
+                    if change == "denied":
+                        self.service.fault = lambda method, path: "echo" if path.endswith("/" + keys[0]) else None
+                    elif change == "altered":
+                        client.put_object(Bucket=bucket, Key=keys[0], Body=b"altered")
+                    else:
+                        for key in affected:
+                            client.delete_object(Bucket=bucket, Key=key)
+                    self.assert_error("access_denied" if change == "denied" else "index_unavailable",
+                                      lambda: reader.search("Blue"))
+                    self.assertEqual(reader.resolve(citation).capture_id, self.f.a.capture_id)
+                finally:
+                    self.service.fault = None
+                    for key in affected:
+                        client.put_object(Bucket=bucket, Key=key, Body=objects[key])
+
+    def test_foreign_index_object_unreachable_index_and_altered_capture(self):
+        published = self.publish(self.fingerprint(), self.operation())
+        client, bucket, reader = self.service.client, self.service.bucket, self.remote_reader()
+        folder = f"manuals/publications/{published.publication_id}/"
+        # LanceDB would open this name as a newer version of the table.
+        newer = folder + "index/passages.lance/_versions/18446744073709551000.manifest"
+        client.put_object(Bucket=bucket, Key=newer, Body=b"foreign")
+        self.assert_error("index_unavailable", lambda: reader.search("Blue"))
+        client.delete_object(Bucket=bucket, Key=newer)
+        self.service.fault = lambda method, path: "fail" if "/index/" in path else None
+        self.assert_error("publication_unavailable", lambda: reader.search("Blue"))
+        # Only a listing that LanceDB sends itself is denied; the first one and every object stay readable.
+        for listing in ("index/__manifest/_versions/", "index/passages.lance/_versions/"):
+            with self.subTest(denied=listing):
+                self.service.fault = lambda method, path, listing=listing: (
+                    "echo" if self.service.queries[-1].get("prefix") == [folder + listing] else None)
+                self.assert_error("access_denied", lambda: reader.search("Blue"))
+        self.service.fault = None
+        self.assertTrue(reader.search("Blue").hits)
+        key = f"{folder}files/sources/manual/{self.f.a.capture_id}/capture.md"
+        data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        client.put_object(Bucket=bucket, Key=key, Body=data[:-1] + b"~")
+        self.assert_error("broken_preference", lambda: reader.search("Blue"))
+        for options in ({"history": True}, {"capture_id": self.f.a.capture_id}):
+            self.assert_error("damaged_publication", lambda options=options: reader.search("Blue", **options))
+
+    def test_broken_preference_is_not_hidden_by_a_miss_or_an_index_failure(self):
+        selection = {"sources": {"manual": [self.f.a.capture_id, self.f.omitted.capture_id],
+                                 "selected": [self.f.b.capture_id]}}
+        published = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        client, bucket, reader = self.service.client, self.service.bucket, self.remote_reader()
+        folder = f"manuals/publications/{published.publication_id}/"
+        objects = self.objects()
+        source = f"{folder}files/sources/manual/"
+        companion = f"{source}{self.f.a.capture_id}/capture.json"
+        index = next(key for key in objects if key.startswith(folder + "index/"))
+        miss = "999-ABSENT-123"
+
+        def put(key, data):
+            client.put_object(Bucket=bucket, Key=key, Body=data)
+
+        # Unknown objects outside the index are ignored, also a key that S3 clients cannot normalize.
+        for unknown in ("files/unknown", "other//key"):
+            with self.subTest(unknown=unknown):
+                put(folder + unknown, b"unknown")
+                self.assertEqual(reader.search(miss).hits, [])
+                self.assertTrue(reader.search("Blue").hits)
+                client.delete_object(Bucket=bucket, Key=companion)
+                self.assert_error("broken_preference", lambda: reader.search(miss))
+                put(companion, objects[companion])
+                client.delete_object(Bucket=bucket, Key=folder + unknown)
+
+        for key, data in ((companion, None), (companion, objects[companion][:-1]), (source + "source.json", None),
+                          (f"{source}{self.f.a.capture_id}/limits.csv", None)):
+            with self.subTest(key=key.rsplit("/", 1)[-1], deleted=data is None):
+                if data is None:
+                    client.delete_object(Bucket=bucket, Key=key)
+                else:
+                    put(key, data)
+                for options in ({}, {"source_id": "selected"}):
+                    self.assert_error("broken_preference", lambda options=options: reader.search(miss, **options))
+                for options in ({"history": True}, {"capture_id": self.f.omitted.capture_id}):
+                    self.assertEqual(reader.search(miss, **options).hits, [])
+                client.delete_object(Bucket=bucket, Key=index)
+                self.assert_error("broken_preference", lambda: reader.search(miss))
+                self.assert_error("index_unavailable", lambda: reader.search(miss, history=True))
+                put(index, objects[index])
+                put(key, objects[key])
+        # The same size shows only when the search reads the file, here for the warnings of a scoped miss.
+        put(companion, objects[companion][:-1] + b"~")
+        self.assert_error("broken_preference", lambda: reader.search(miss, source_id="manual"))
+        self.assert_error("damaged_publication", lambda: reader.search(miss, source_id="manual", history=True))
+        put(companion, objects[companion])
+        self.assertEqual(reader.search(miss).hits, [])
+
+    def test_row_hit_needs_its_intact_table(self):
+        mapping = self.f.root / "rows.json"
+        mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "excerpt", "items": [
+            {"kind": "table", "path": "limits.csv", "label": "Limits", "locations": [{"pdf_page": 1}],
+             "rows": [{"row": 1, "locations": [{"pdf_page": 1}]}]}]}), encoding="utf-8")
+        capture = self.f.bundle.ingest(self.f.root / "shared.txt", reading_copy=self.f.root / "reading.md",
+                                       metadata=mapping, assets=["figure.png", "limits.csv"], title="Rows",
+                                       source_id="rows")
+        self.f.bundle.promote(capture.capture_id)
+        selection = {"sources": {"rows": [capture.capture_id]}}
+        published = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        reader = self.remote_reader()
+        local = self.oracle(selection).search("12", passages=True, backend="lancedb")
+        self.assertEqual([self.f.bundle.resolve(hit.citation).row for hit in local.hits], [1])
+        self.check_equal(reader.search("12"), local, published)
+        key = (f"manuals/publications/{published.publication_id}/files/sources/rows/{capture.capture_id}/limits.csv")
+        client, bucket = self.service.client, self.service.bucket
+        data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        self.service.fault = lambda method, path: "echo" if path.endswith(key) else None
+        self.assert_error("access_denied", lambda: reader.search("12"))
+        self.service.fault = None
+        for body in (None, data.replace(b"12", b"99")):
+            with self.subTest(deleted=body is None):
+                if body is None:
+                    client.delete_object(Bucket=bucket, Key=key)
+                else:
+                    client.put_object(Bucket=bucket, Key=key, Body=body)
+                self.assert_error("broken_preference", lambda: reader.search("12"))
+                self.assert_error("damaged_publication", lambda: reader.search("12", history=True))
+
+    def test_text_publication_rejects_hybrid_but_still_resolves(self):
+        published = self.publish(self.fingerprint(), self.operation())
+        reader = self.remote_reader()
+        model = os.environ.get("KNOWFLAKE_TEST_E5_DIR")
+        if not model:
+            self.skipTest("local E5 model not supplied")
+        self.assert_error("index_unavailable", lambda: reader.search("Blue", mode="hybrid", model=model))
+        self.assertEqual(reader.resolve(self.remote_citation()).publication_id, published.publication_id)
+        self.assertTrue(reader.search("Blue").hits)
+
+    @unittest.skipUnless(os.environ.get("KNOWFLAKE_TEST_E5_DIR"), "local E5 model not supplied")
+    def test_hybrid_missing_and_altered_model(self):
+        import shutil
+
+        model = Path(os.environ["KNOWFLAKE_TEST_E5_DIR"])
+        self.publish(self.fingerprint(model=model), self.operation(), model=model)
+        altered = self.f.root / "altered-model"
+        shutil.copytree(model, altered)
+        (altered / "tokenizer.json").chmod(0o600)
+        with (altered / "tokenizer.json").open("ab") as stream:
+            stream.write(b" ")
+        for path, code in ((self.f.root / "absent-model", "model_unavailable"), (altered, "model_mismatch")):
+            with self.subTest(code=code):
+                self.assert_error(code, lambda path=path: self.remote_reader().search("Blue", mode="hybrid", model=path))
+                self.assertEqual(self.remote_reader().resolve(self.remote_citation()).capture_id, self.f.a.capture_id)
+                self.assertTrue(self.remote_reader().search("Blue").hits)
+
+    def test_current_pinned_and_switch_during_search(self):
+        a = self.f.bundle.ingest(text="Memory limit 100 kB", title="A", source_id="versions")
+        self.f.bundle.promote(a.capture_id)
+        selection_a = {"sources": {"versions": [a.capture_id]}}
+        first = self.publish(self.fingerprint(selection_a), self.operation(), selection=selection_a)
+        client, bucket = self.service.client, self.service.bucket
+        pointer_a = client.get_object(Bucket=bucket, Key="manuals/current.json")["Body"].read()
+        current, pinned = self.remote_reader(), self.remote_reader(first.publication_id)
+        saved = current.search("Memory")
+        self.assertEqual(saved.publication_id, first.publication_id)
+        self.assertEqual({hit.capture_id for hit in saved.hits}, {a.capture_id})
+        b = self.f.bundle.ingest(text="Memory limit 150 kB", title="B", source_id="versions")
+        self.f.bundle.promote(b.capture_id)
+        selection_b = {"sources": {"versions": [a.capture_id, b.capture_id]}}
+        fp, op = self.fingerprint(selection_b), self.operation()
+        self.service.fault = lambda method, path: "fail" if method == "PUT" and path.endswith("/current.json") else None
+        self.assert_error("publication_incomplete", lambda: self.publish(fp, op, selection=selection_b))
+        self.service.fault = None
+        self.assertEqual(current.search("Memory").publication_id, first.publication_id)
+        second = self.publish(fp, op, selection=selection_b)
+        self.assertEqual(pinned.search("Memory", capture_id=b.capture_id).hits, [])
+        latest = current.search("Memory")
+        self.assertEqual((latest.publication_id, {h.capture_id for h in latest.hits}),
+                         (second.publication_id, {b.capture_id}))
+        self.assertEqual(pinned.search("Memory"), saved)
+        hit = saved.hits[0]
+        replay = self.remote_reader(saved.publication_id)
+        self.assertEqual(replay.search("Memory"), saved)
+        self.assertEqual(replay.resolve(cast(str, hit.citation)).text, "Memory limit 100 kB")
+        pointer_b = client.get_object(Bucket=bucket, Key="manuals/current.json")["Body"].read()
+        client.put_object(Bucket=bucket, Key="manuals/current.json", Body=pointer_a)
+        switched = []
+
+        def switch(method, path):
+            query = self.service.queries[-1]
+            index_request = "/index/" in path or "/index/" in query.get("prefix", [""])[0]
+            if index_request and not switched:
+                switched.append(True)
+                client.put_object(Bucket=bucket, Key="manuals/current.json", Body=pointer_b)
+
+        self.service.fault = switch
+        try:
+            during = current.search("Memory")
+        finally:
+            self.service.fault = None
+        self.assertTrue(switched)
+        self.assertEqual(during, saved)
+
+    def test_manifest_index_compatibility_and_count(self):
+        published = self.publish(self.fingerprint(), self.operation())
+        client, bucket = self.service.client, self.service.bucket
+        folder = f"manuals/publications/{published.publication_id}/"
+        manifest_key, catalog_key, current_key = folder + "manifest.json", folder + "catalog.json", "manuals/current.json"
+        saved = {key: client.get_object(Bucket=bucket, Key=key)["Body"].read()
+                 for key in (manifest_key, catalog_key, current_key)}
+        for change, code in (("analyzer", "stale_index"), ("count", "index_unavailable")):
+            with self.subTest(change=change):
+                manifest = json.loads(saved[manifest_key])
+                if change == "analyzer":
+                    manifest["table"]["build"]["analyzer"] = "different analyzer"
+                else:
+                    manifest["table"]["targets"] += 1
+                manifest_bytes = json.dumps(manifest).encode()
+                catalog = json.loads(saved[catalog_key])
+                next(item for item in catalog["publications"] if item["publication_id"] == published.publication_id)[
+                    "manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+                catalog_bytes = json.dumps(catalog).encode()
+                current = json.loads(saved[current_key])
+                current["catalog_sha256"] = hashlib.sha256(catalog_bytes).hexdigest()
+                try:
+                    for key, data in ((manifest_key, manifest_bytes), (catalog_key, catalog_bytes),
+                                      (current_key, json.dumps(current).encode())):
+                        client.put_object(Bucket=bucket, Key=key, Body=data)
+                    self.assert_error(code, lambda: self.remote_reader().search("Blue"))
+                    self.assertEqual(self.remote_reader().resolve(self.remote_citation()).capture_id, self.f.a.capture_id)
+                finally:
+                    for key, data in saved.items():
+                        client.put_object(Bucket=bucket, Key=key, Body=data)
+
+    @unittest.skipUnless(os.environ.get("KNOWFLAKE_TEST_E5_DIR"), "local E5 model not supplied")
+    def test_incompatible_vector_recipe(self):
+        model = Path(os.environ["KNOWFLAKE_TEST_E5_DIR"])
+        published = self.publish(self.fingerprint(model=model), self.operation(), model=model)
+        client, bucket = self.service.client, self.service.bucket
+        folder = f"manuals/publications/{published.publication_id}/"
+        manifest_key, catalog_key, current_key = folder + "manifest.json", folder + "catalog.json", "manuals/current.json"
+        saved = {key: client.get_object(Bucket=bucket, Key=key)["Body"].read()
+                 for key in (manifest_key, catalog_key, current_key)}
+        manifest = json.loads(saved[manifest_key])
+        manifest["table"]["build"]["vectors"]["model"] = "different recipe"
+        manifest_bytes = json.dumps(manifest).encode()
+        catalog = json.loads(saved[catalog_key])
+        next(item for item in catalog["publications"] if item["publication_id"] == published.publication_id)[
+            "manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        catalog_bytes = json.dumps(catalog).encode()
+        current = json.loads(saved[current_key])
+        current["catalog_sha256"] = hashlib.sha256(catalog_bytes).hexdigest()
+        for key, data in ((manifest_key, manifest_bytes), (catalog_key, catalog_bytes),
+                          (current_key, json.dumps(current).encode())):
+            client.put_object(Bucket=bucket, Key=key, Body=data)
+        self.assert_error("stale_index", lambda: self.remote_reader().search("Blue", mode="hybrid", model=model))
+        self.assertEqual(self.remote_reader().resolve(self.remote_citation()).capture_id, self.f.a.capture_id)
+
+    def test_remote_search_rejects_empty_and_damaged_records(self):
+        from unittest.mock import patch
+
+        self.publish(self.fingerprint(), self.operation())
+        with patch.object(self, "target", self.target.replace("/manuals?", "/empty?")):
+            self.assert_error("publication_unavailable", lambda: self.remote_reader().search("Blue"))
+        client, bucket = self.service.client, self.service.bucket
+        original = client.get_object(Bucket=bucket, Key="manuals/current.json")["Body"].read()
+        for data in (b"{broken", json.dumps({**json.loads(original), "bundle_id": self.operation()}).encode()):
+            with self.subTest(data=data):
+                client.put_object(Bucket=bucket, Key="manuals/current.json", Body=data)
+                try:
+                    self.assert_error("damaged_publication", lambda: self.remote_reader().search("Blue"))
+                finally:
+                    client.put_object(Bucket=bucket, Key="manuals/current.json", Body=original)
+
+    def test_remote_search_refusals_do_not_disclose(self):
+        from unittest.mock import patch
+
+        published = self.publish(self.fingerprint(), self.operation())
+        options = [("--remote", self.target), ("--remote", self.target, "--fts"),
+                   ("--remote", self.target, "--personal"),
+                   ("--remote", self.target, "--backend", "sqlite"),
+                   ("--remote", self.target, "--vault", str(self.f.vault)),
+                   ("--publication", published.publication_id)]
+        for args in options:
+            for json_output in (False, True):
+                with self.subTest(args=args, json=json_output):
+                    vault = ("--vault", str(self.f.vault)) if "--vault" in args else ()
+                    search_args = args[:-2] if vault else args
+                    run = subprocess.run(["knowflake", *vault, "search", "Blue", *search_args,
+                                          *([] if args == options[0] else ["--passages"]),
+                                          *(["--json"] if json_output else [])], cwd=self.f.root,
+                                         capture_output=True, text=True, timeout=60)
+                    self.assertEqual(run.returncode, 1)
+                    if json_output:
+                        self.assertEqual(json.loads(run.stdout)["code"], "invalid_request")
+                    for secret in ("fixture-key", "fixture-secret", self.f.omitted.capture_id,
+                                   "OmittedSecretTitle", str(self.f.root)):
+                        self.assertNotIn(secret, run.stdout + run.stderr)
+        for env, code in (({"AWS_ENDPOINT_URL": "http://wrong.invalid"}, "invalid_environment"),
+                          ({"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": ""}, "credentials_unavailable")):
+            with patch.dict(os.environ, env):
+                start = len(self.service.requests)
+                self.assert_error(code, lambda: self.remote_reader().search("Blue"))
+                self.assertEqual(self.service.requests[start:], [])

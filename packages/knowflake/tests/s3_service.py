@@ -5,7 +5,7 @@ import socket
 import threading
 import uuid
 from collections.abc import Callable
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 import boto3
 import moto.settings
@@ -20,6 +20,8 @@ from werkzeug.serving import make_server
 class S3Service:
     def __init__(self):
         self.requests = []
+        self.queries = []
+        self.prefix_readers = set()
         self.fault: Callable[[str, str], str | None] | None = None
         self.app = DomainDispatcherApplication(create_backend_app)
         self.server = make_server("127.0.0.1", 0, self._record, threaded=True)
@@ -30,6 +32,7 @@ class S3Service:
         self.client = self.client_for("fixture-key", "fixture-secret")
         self.client.create_bucket(Bucket=self.bucket)
         self.requests.clear()
+        self.queries.clear()
 
     def client_for(self, key, secret, service="s3"):
         return boto3.client(service, endpoint_url=self.endpoint, region_name="us-east-1",
@@ -42,6 +45,16 @@ class S3Service:
         conditions = {name: environ[key] for name, key in
                       (("if-match", "HTTP_IF_MATCH"), ("if-none-match", "HTTP_IF_NONE_MATCH")) if key in environ}
         self.requests.append((method, path, conditions))
+        self.queries.append(parse_qs(environ.get("QUERY_STRING", "")))
+        auth = environ.get("HTTP_AUTHORIZATION", "")
+        restricted = any(f"Credential={key}/" in auth for key in self.prefix_readers)
+        list_prefix = self.queries[-1].get("prefix", [""])[0]
+        if restricted and (method not in ("GET", "HEAD") or
+                           not (path.startswith(f"/{self.bucket}/manuals/") or
+                                (path.rstrip("/") == f"/{self.bucket}" and list_prefix.startswith("manuals/")))):
+            body = b"<Error><Code>AccessDenied</Code></Error>"
+            start_response("403 Forbidden", [("Content-Length", str(len(body)))])
+            return [body]
         action = self.fault(method, path) if self.fault else None
         if action in ("fail", "echo", "echo-path"):
             message = path.encode() if action == "echo-path" else b"fixture-key"
@@ -72,19 +85,29 @@ class S3Service:
                 result[key] = self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
         return result
 
-    def enforce_read_only(self, *, objects_only=False):
+    def enforce_read_only(self, *, objects_only=False, prefix_only=False):
         iam = self.client_for("fixture-key", "fixture-secret", "iam")
         user = "reader-" + uuid.uuid4().hex
         iam.create_user(UserName=user)
         key = iam.create_access_key(UserName=user)["AccessKey"]
-        iam.put_user_policy(UserName=user, PolicyName="read-only", PolicyDocument=json.dumps({
-            "Version": "2012-10-17", "Statement": [
+        if prefix_only:
+            statements = [
+                {"Effect": "Allow", "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::{self.bucket}/manuals/*"},
+                {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": f"arn:aws:s3:::{self.bucket}",
+                 "Condition": {"StringLike": {"s3:prefix": "manuals/*"}}},
+                {"Effect": "Deny", "Action": "s3:PutObject", "Resource": "*"}]
+        else:
+            statements = [
                 {"Effect": "Allow", "Action": ["s3:GetObject"] if objects_only else
                  ["s3:GetObject", "s3:ListBucket"],
                  "Resource": f"arn:aws:s3:::{self.bucket}/manuals/*" if objects_only else "*"},
                 {"Effect": "Deny", "Action": ["s3:PutObject", *(["s3:ListBucket"] if objects_only else [])],
-                 "Resource": "*"}]}))
+                 "Resource": "*"}]
+        iam.put_user_policy(UserName=user, PolicyName="read-only", PolicyDocument=json.dumps({
+            "Version": "2012-10-17", "Statement": statements}))
         moto.settings.INITIAL_NO_AUTH_ACTION_COUNT = 0
+        if prefix_only:
+            self.prefix_readers.add(key["AccessKeyId"])
         return key["AccessKeyId"], key["SecretAccessKey"]
 
     def close(self):

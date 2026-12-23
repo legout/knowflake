@@ -12,7 +12,7 @@ import re
 import shutil
 import uuid
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -176,10 +176,11 @@ def _floats(vector: bytes) -> list[Any]:
 
 class LanceDBIndex:
     """The queries `retrieval` needs, over one immutable table. Only numbers enter a filter, and user
-    text only query objects, so neither is ever parsed as LanceDB syntax."""
+    text only query objects, so neither is ever parsed as LanceDB syntax. `engine` turns LanceDB's
+    exceptions into those of the caller."""
 
-    def __init__(self, table: Any):
-        self.table = table
+    def __init__(self, table: Any, engine: Callable[[str], AbstractContextManager[None]] = _engine):
+        self.table, self.engine = table, engine
         self.ids: dict[str, int] = {}  # Of the citations returned so far.
 
     def select(self, inputs: dict[str, dict], eligible: list[str]) -> None:
@@ -191,7 +192,7 @@ class LanceDBIndex:
     def _best(self, search: Callable[[], Any], score: str, sign: int, scope: str, limit: int | None) -> list[str]:
         """Citations by score, ties by citation. LanceDB cuts a tie arbitrarily, so its answer counts
         only if it reaches past the last score that is kept."""
-        with _engine("is unreadable"):
+        with self.engine("is unreadable"):
             total = self.table.count_rows()
             kept = total if limit is None else min(limit, total)
             size = kept + 1
@@ -232,7 +233,7 @@ class LanceDBIndex:
     def passages(self, citations: list[str]) -> Iterable[tuple]:
         if not citations:
             return []
-        with _engine("is unreadable"):
+        with self.engine("is unreadable"):
             rows = {row["citation"]: row for row in self.table.search().where(self._only(citations)).select(
                 ["capture", "citation", "heading", "body", "aliases"]).limit(len(citations)).to_list()}
             return [(c, self.paths[rows[c]["capture"]], *(rows[c][key] for key in ("heading", "body", "aliases")),

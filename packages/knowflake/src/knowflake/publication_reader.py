@@ -1,17 +1,22 @@
-"""Read-only evidence from one committed publication, without a local bundle or its search index.
+"""Read-only evidence and search of one committed publication, without a local bundle.
 
 Every call follows one chain of digests: `current.json`, the catalog it names, the manifest of the selected
-publication, then only the files that the citation needs. The evidence itself is evaluated by the code for a
-working bundle, on a private temporary copy of exactly those files."""
+publication, then only the files that the citation or the hits need. These are evaluated by the code for a
+working bundle, on a private temporary copy of exactly those files. Evidence never needs the search index;
+a search reads that table in place, and only as an aid for finding passages."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from .common import (
     BUNDLE_FILE,
@@ -25,11 +30,35 @@ from .common import (
     stored_passage,
     write_new_record,
 )
-from .publication import Destination, parse_target
-from .publication_s3 import CURRENT, MAX_BYTES, TOTAL, Store, catalog_entries
+from .embedding import LocalE5
+from .index import _SearchCaptures
+from .publication import BACKEND, Destination, parse_target
+from .publication_s3 import (
+    CURRENT,
+    MAX_BYTES,
+    TABLE,
+    TOTAL,
+    Store,
+    Unlisted,
+    catalog_entries,
+)
 from .reader import PassageEvidence, passage_evidence
+from .retrieval import (
+    ANALYZERS,
+    PassageSearchResult,
+    check_mode,
+    check_vectors,
+    miss_warnings,
+    search_hits,
+    select_rows,
+    stored_binding,
+)
+from .retrieval_lancedb import LanceDBIndex, require_lancedb
 
 CURRENT_BYTES = 64 * 1024  # The current record has four short fields.
+UNKNOWN = 1000  # Unknown objects read past in a publication's folder before only the needed ones are asked for.
+# What LanceDB lists itself, below the index folder, to open the table (0.42.1, seen on the wire).
+NATIVE_LISTINGS = ("__manifest/_versions", f"{TABLE}.lance/_versions")
 MALFORMED = (LookupError, TypeError, ValueError, AttributeError, RecursionError)  # From unexpected JSON shapes.
 
 
@@ -38,6 +67,14 @@ class PublishedEvidence(PassageEvidence):
     """Passage evidence as one publication shows it: `preferred` and `warnings` are those of that publication.
     `original_status` is also withheld, for an archived original that was not published. `verified_now` says
     that this call checked all published material of the evidence, never a withheld original."""
+    bundle_id: str = ""
+    publication_id: str = ""
+
+
+@dataclass
+class PublishedSearchResult(PassageSearchResult):
+    """A passage search of one publication, named even without a hit. Give `publication_id` as `version` to
+    repeat it or to resolve its hits as they were."""
     bundle_id: str = ""
     publication_id: str = ""
 
@@ -65,6 +102,29 @@ class Publication:
             code, message = exc.code, str(exc)
         except OSError as exc:
             code, message = "invalid_environment", (f"the evidence could not be checked in the temporary directory "
+                                                    f"({type(exc).__name__}); check its space and permissions, or set TMPDIR")
+        raise KnowflakeError(code, message)
+
+    def search(self, query: str, *, limit: int = 5, show_all: bool = False, source_id: str | None = None,
+               capture_id: str | None = None, history: bool = False, mode: str = "text",
+               model: str | Path | None = None) -> PublishedSearchResult:
+        """Passages of one publication, by the rules and with the options of a local search with
+        `backend="lancedb"`. Mode "hybrid" encodes the query with the local `model` directory. Needs
+        `knowflake[s3,lancedb]`, or `knowflake[s3,lancedb-hybrid]` with a model, and permission to read and list."""
+        try:
+            check_mode(mode, model)
+            if type(limit) is not int or limit < 1:
+                raise KnowflakeError("invalid_request", "the limit must be at least 1")
+            try:
+                query.encode("utf-8")
+            except (AttributeError, UnicodeEncodeError):
+                raise KnowflakeError("invalid_request", "the query must be Unicode text") from None
+            return _search(_Searcher(self._destination), self._version, query, limit, show_all, source_id,
+                           capture_id, history, model)
+        except KnowflakeError as exc:
+            code, message = exc.code, str(exc)
+        except OSError as exc:
+            code, message = "invalid_environment", (f"the hits could not be checked in the temporary directory "
                                                     f"({type(exc).__name__}); check its space and permissions, or set TMPDIR")
         raise KnowflakeError(code, message)
 
@@ -147,13 +207,7 @@ class _Reader(Store):
 
 def _resolve(store: _Reader, version: str | None, citation: str, bundle: str, capture_id: str,
              verify: bool) -> PublishedEvidence:
-    identity, entry = _selected(store, version, bundle)
-    publication_id = entry["publication_id"]
-    root = f"publications/{publication_id}"
-    manifest, problem = store.record(f"{root}/manifest.json", MAX_BYTES, entry["manifest_sha256"])
-    if problem or manifest.get("bundle_id") != identity or any(
-            manifest.get(key) != entry[key] for key in ("publication_id", "operation_id", "fingerprint")):
-        raise _damaged("its manifest is missing or names something else")
+    identity, publication_id, root, manifest = _opened(store, version, bundle)
     try:
         objects = _objects(store, root, manifest)
         source_id, bound, original = _cited(manifest, objects, capture_id)
@@ -213,8 +267,20 @@ def _resolve(store: _Reader, version: str | None, citation: str, bundle: str, ca
                              bundle_id=identity, publication_id=publication_id)
 
 
-def _selected(store: _Reader, version: str | None, bundle: str) -> tuple[str, dict]:
-    """The bundle ID and the catalog entry of the current publication, or of the pinned one."""
+def _opened(store: _Reader, version: str | None, bundle: str | None = None) -> tuple[str, str, str, dict]:
+    """(bundle ID, publication ID, its folder, its manifest) of the current publication, or of the pinned one."""
+    identity, entry = _selected(store, version, bundle)
+    publication_id = entry["publication_id"]
+    root = f"publications/{publication_id}"
+    manifest, problem = store.record(f"{root}/manifest.json", MAX_BYTES, entry["manifest_sha256"])
+    if problem or manifest.get("bundle_id") != identity or any(
+            manifest.get(key) != entry[key] for key in ("publication_id", "operation_id", "fingerprint")):
+        raise _damaged("its manifest is missing or names something else")
+    return identity, publication_id, root, manifest
+
+
+def _selected(store: _Reader, version: str | None, bundle: str | None) -> tuple[str, dict]:
+    """The bundle ID and the catalog entry; `bundle` is the one that a citation names."""
     current, problem = store.record(CURRENT, CURRENT_BYTES)
     if problem:
         raise KnowflakeError("publication_unavailable", "the destination holds no publication")
@@ -226,7 +292,7 @@ def _selected(store: _Reader, version: str | None, bundle: str) -> tuple[str, di
     entries = None if problem else catalog_entries(catalog, identity, latest)
     if entries is None:
         raise _damaged("its catalog is missing or inconsistent")
-    if identity != bundle:
+    if bundle not in (None, identity):
         raise KnowflakeError("unknown_bundle", "the citation names another bundle than this destination")
     entry = next((e for e in entries if e["publication_id"] == (version or latest)), None)
     if entry is None:
@@ -294,3 +360,195 @@ def _temporary() -> str:
         raise KnowflakeError("invalid_environment", "no temporary directory outside a bundle and the working "
                              "directory is usable; set TMPDIR")
     return str(base)
+
+
+def _broken(source_id: str) -> KnowflakeError:
+    return KnowflakeError("broken_preference", f"the published preferred capture of source {source_id!r} is missing or "
+                          "altered; the author can publish again. A search with history or of one capture may still work")
+
+
+def _unusable(why: str) -> KnowflakeError:
+    return KnowflakeError("index_unavailable", f"the search index of the publication cannot be used: {why}. Known "
+                          "citations still resolve; the author can publish again")
+
+
+class _Searcher(_Reader):
+    """Adds the published LanceDB table, opened afresh and only read."""
+    NEEDS = ("searching a publication needs the optional packages of knowflake[s3,lancedb], or "
+             "knowflake[s3,lancedb-hybrid] with a model")
+
+    def __init__(self, destination: Destination):
+        super().__init__(destination)
+        try:
+            self.lancedb = require_lancedb()
+        except KnowflakeError:
+            raise KnowflakeError("publication_unavailable", self.NEEDS) from None
+
+    def listed(self, root: str, folder: str, limit: int) -> list[tuple[str, int]] | None:
+        """(path below `root`, size) of all objects in `folder`, or None if a key there is impossible or
+        there are more than `limit`."""
+        self._in_time()
+        found = []
+        try:
+            for path, size in self.entries(root + folder):
+                if len(found) == limit:
+                    return None
+                found.append((f"{folder}/{path}".lstrip("/"), size))
+        except Unlisted as exc:
+            if exc.problem == "denied":
+                raise KnowflakeError("access_denied", "the store refused to list the publication; a search needs "
+                                     "ListBucket for the prefix as well as GetObject") from None
+            if exc.problem == "foreign":
+                return None
+            self._refuse("failed")
+        return found
+
+    def check_preferences(self, root: str, objects: dict[str, _File],
+                          preferred: dict[str, list[_File]]) -> list[tuple[str, int]] | None:
+        """Every file of these preferred captures must be there with its listed size; `preferred` is by source
+        ID. Returns the listing of the index folder, which the same request answers."""
+        found = self.listed(root, "", len(objects) + UNKNOWN) if preferred else None
+        present = set(found or ())
+        for source_id, files in preferred.items():
+            # Unknown objects outside the index may prevent the listing, but never a search.
+            if any(self.file(root, file)[1] != "available" if found is None else (file.path, file.bytes) not in present
+                   for file in files):
+                raise _broken(source_id)
+        if found is None:
+            return self.listed(root, "/index", len(objects))
+        # The client drops the slash of the folder object `index/`.
+        return [(path, size) for path, size in found if path == "index" or path.startswith("index/")]
+
+    def check_index(self, listed: list[tuple[str, int]] | None, files: dict[str, _File]) -> None:
+        """The index folder holds exactly the listed objects, each with its listed size. One with other bytes
+        of the same size is not noticed here."""
+        missing = {file.path: file.bytes for file in files.values()}
+        if listed is None or any(missing.pop(path, None) != size for path, size in listed):
+            raise _unusable("it holds an altered or unknown object")
+        if missing:
+            raise _unusable("an object is missing")
+
+    def open_index(self, root: str, files: dict[str, _File]) -> LanceDBIndex:
+        @contextmanager
+        def engine(_: str) -> Iterator[None]:
+            self._in_time()
+            try:
+                yield
+            except (KnowflakeError, UnicodeEncodeError):
+                raise
+            except Exception:  # LanceDB tells the cause only in prose. Repeating its requests tells it reliably.
+                for folder in NATIVE_LISTINGS:
+                    self.listed(root, f"/index/{folder}", len(files))
+                for file in files.values():
+                    if (status := self.file(root, file)[1]) != "available":
+                        raise _unusable(f"an object is {status}") from None
+                raise KnowflakeError("publication_unavailable", "reading the search index failed, although its objects "
+                                     "are intact; check the network and repeat the call") from None
+
+        with engine(""):
+            database = self.lancedb.connect(self.lance_uri(f"{root}/index"), storage_options=self.lance_options())
+            return LanceDBIndex(database.open_table(TABLE), engine)
+
+
+def _search(store: _Searcher, version: str | None, query: str, limit: int, show_all: bool, source_id: str | None,
+            capture_id: str | None, history: bool, model: str | Path | None) -> PublishedSearchResult:
+    encoder = None if model is None else LocalE5(model)  # Before the first request.
+    identity, publication_id, root, manifest = _opened(store, version)
+    try:
+        objects = _objects(store, root, manifest)
+        captures = {f"sources/{source['source_id']}/{capture['capture_id']}/capture.md":
+                    (source["source_id"], capture["capture_id"])
+                    for source in manifest["sources"] for capture in source["captures"]}
+        preferences = {source["source_id"]: source["preferred_capture_id"] for source in manifest["sources"]
+                       if source["preferred_capture_id"] is not None}
+        if not set(preferences.items()) <= set(captures.values()):
+            raise _damaged("a preferred capture is not part of it")
+        # As locally, a preference matters only to a search that follows it.
+        current = {} if history or capture_id is not None else preferences
+        preferred = {source["source_id"]: [objects[f"files/{item['path']}"] for item in (source["record"], *capture["files"])]
+                     for source in manifest["sources"] for capture in source["captures"]
+                     if current.get(source["source_id"]) == capture["capture_id"]}
+    except KnowflakeError:
+        raise
+    except MALFORMED:
+        raise _damaged("its manifest is malformed") from None
+
+    listed = store.check_preferences(root, objects, preferred)  # Before the index, as locally.
+    table = manifest.get("table")
+    if not isinstance(table, dict) or table.get("path") != f"index/{TABLE}.lance":
+        raise _unusable("its description is malformed")
+    remedy = "the author must publish again with this version of Knowflake"
+    binding = stored_binding(json.dumps(table.get("build")), BACKEND, identity, remedy)
+    if encoder:
+        check_vectors(binding, BACKEND, f"{remedy} and the local model")
+    inputs = binding["inputs"]
+    if {path: (item["source_id"], item["capture_id"]) for path, item in inputs.items()} != captures:
+        raise _unusable("it was built from other captures")
+    files = {path: file for path, file in objects.items() if path.startswith("index/")}
+    store.check_index(listed, files)
+    index = store.open_index(root, files)
+    with index.engine(""):
+        count = index.table.count_rows()
+    if count != table.get("targets"):
+        raise _unusable("its number of passages is not the published one")
+    eligible, rows = select_rows(index, inputs, preferences, query, limit, show_all, source_id, capture_id, history,
+                                 encoder and encoder.query)
+
+    with tempfile.TemporaryDirectory(prefix="knowflake-search-", dir=_temporary()) as private:
+        vault, checked = Path(private).resolve(), _SearchCaptures()
+        scoped = source_id is not None or capture_id is not None
+        concerned: dict[str, set[str]] = {path: set() for path in eligible} if scoped and not rows else {}
+        for citation, path, _, _ in rows:
+            match = CITATION_RE.fullmatch(citation)
+            if not match or path not in eligible or (match[1], match[2]) != (identity, inputs[path]["capture_id"]):
+                raise _unusable("it names a passage outside the searched captures")
+            concerned.setdefault(path, set()).add(match[3])
+        for path, passages in concerned.items():
+            try:
+                _fetch(store, root, manifest, objects, vault, path, passages, checked.validate)
+            except KnowflakeError as exc:
+                source = inputs[path]["source_id"]
+                if exc.code == "damaged_publication" and current.get(source) == inputs[path]["capture_id"]:
+                    raise _broken(source) from None
+                raise
+        hits = search_hits(vault, rows, inputs, preferences, checked)
+        warnings = miss_warnings(vault, list(concerned), checked) if not hits else ()
+    return PublishedSearchResult(hits, warnings=warnings, backend=BACKEND, mode="hybrid" if encoder else "text",
+                                 analyzer=ANALYZERS[BACKEND], bundle_id=identity, publication_id=publication_id)
+
+
+def _fetch(store: _Reader, root: str, manifest: dict, objects: dict[str, _File], vault: Path, path: str,
+           passages: set[str], validate: Callable[[Path, bytes], object]) -> None:
+    """Put one capture with the CSV tables of these passages and rows into `vault`, all checked by digest."""
+    folder = PurePosixPath(path).parent
+    try:
+        source_id, bound, _ = _cited(manifest, objects, folder.name)
+
+        def put(name: str, digest: str | None = None) -> bytes:
+            file = bound.get(f"{folder}/{name}")
+            if file is None or digest not in (None, file.sha256):
+                raise _damaged("a table of a capture is not listed as it is bound")
+            data, status = store.file(root, file)
+            if status != "available":
+                raise _damaged(f"a required file is {status}")
+            _put(vault / folder / name, data)
+            return data
+
+        put("capture.json")
+        stored: Any = validate(vault / path, put("capture.md"))
+        if stored is None or (stored.source_id, stored.capture_id) != (source_id, folder.name):
+            raise _damaged("a capture names something else")
+        targets = {target["passage_id"]: table or target for target, table in stored.targets()}
+        if not passages <= targets.keys():
+            raise _unusable("it names a passage that its capture does not have")
+        for table in {id(targets[passage]): targets[passage] for passage in sorted(passages)}.values():
+            if table.get("kind") == "table" and "byte_range" not in table:
+                put(table["path"], table.get("sha256") or "")
+    except KnowflakeError as exc:
+        if exc.code == "damaged_capture" or exc.code.startswith("unreadable_"):
+            raise _damaged("a capture does not match its own binding") from None
+        if exc.code.startswith("unsupported_"):
+            raise _unsupported() from None
+        raise
+    except MALFORMED:
+        raise _damaged("its manifest or a companion is malformed") from None
