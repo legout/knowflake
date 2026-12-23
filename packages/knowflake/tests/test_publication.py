@@ -848,3 +848,77 @@ class PublicationUploadTest(unittest.TestCase):
         for value in outputs:
             for marker in ("fixture-key", "fixture-secret", str(self.f.root)):
                 self.assertNotIn(marker, value)
+
+    def test_too_large_file_is_refused_before_any_write(self):
+        from unittest.mock import patch
+
+        fingerprint = self.fingerprint()
+        largest = max(p.stat().st_size for p in (self.f.vault / self.f.a.path).parent.iterdir())
+        # First a bundle file is too large, then only a file of the index built from them.
+        for limit, named in ((largest - 1, "sources/"), (largest, "index/")):
+            with self.subTest(named=named), patch("knowflake.publication_s3.MAX_BYTES", limit):
+                error = self.assert_no_write("file_too_large", lambda: self.publish(fingerprint, self.operation()))
+                self.assertTrue(str(error).startswith(named), error)
+
+    def test_environment_cannot_change_the_approved_connection(self):
+        from unittest.mock import patch
+
+        from s3_service import S3Service
+
+        listener = S3Service()
+        self.addCleanup(listener.close)
+        listener.requests.clear()
+        fingerprint, other = self.fingerprint(), listener.endpoint
+        for settings in ({"AWS_ENDPOINT": other}, {"aws_endpoint_url": other}, {"TOKEN": "stray-value"},
+                         {"AWS_TOKEN": "stray-value"}, {"AWS_SESSION_TOKEN": ""}, {"AWS_PROXY_URL": other},
+                         {"PROXY_URL": other}, {"HTTP_PROXY": other}, {"all_proxy": other},
+                         {"HTTP_PROXY": other, "NO_PROXY": "*"}, {"AWS_REGION": "example.org/"}):
+            name, value = next(iter(settings.items()))
+            with self.subTest(settings=sorted(settings)), patch.dict(os.environ, settings):
+                start = len(self.service.requests)
+                error = self.assert_error("invalid_environment", lambda: self.publish(fingerprint, self.operation()))
+                self.assertEqual(self.service.requests[start:], [])
+                self.assertIn(name, str(error))
+                if value:
+                    self.assertNotIn(value, str(error))
+        # Settings without effect: the signed read succeeds, then one conditional write to this bucket is denied.
+        key, secret = self.service.enforce_read_only()
+        with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret,
+                                     "AWS_SKIP_SIGNATURE": "true", "AWS_CONDITIONAL_PUT": "disabled",
+                                     "AWS_BUCKET": "other", "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "true",
+                                     "HTTP_PROXY": other, "NO_PROXY": "127.0.0.1"}):
+            start = len(self.service.requests)
+            self.assert_error("access_denied", lambda: self.publish(fingerprint, self.operation()))
+        write, = self.writes(start)
+        self.assertTrue(write[1].startswith(f"/{self.service.bucket}/manuals/publications/"))
+        self.assertEqual(write[2], {"if-none-match": "*"})
+        self.assertEqual(listener.requests, [])
+
+    def test_second_writer_is_not_overwritten(self):
+        for later in (False, True):
+            with self.subTest(later=later):
+                self.target = f"s3://{self.service.bucket}/writers-{later}?endpoint={self.service.endpoint}"
+                if later:
+                    self.publish(self.fingerprint(), self.operation())
+                other = []
+
+                def second(method, path, other=other):
+                    if method == "PUT" and path.endswith("/manifest.json") and not other:
+                        other.append(None)
+                        other[0] = self.publish(self.fingerprint(), self.operation()).publication_id
+
+                fingerprint, operation = self.fingerprint(), self.operation()
+                self.service.fault = second
+                self.assert_error("publication_incomplete", lambda f=fingerprint, o=operation: self.publish(f, o))
+                self.service.fault = None
+                current = json.loads(self.objects()[f"writers-{later}/current.json"])
+                self.assertEqual(current["publication_id"], other[0])
+                result = self.publish(fingerprint, operation)
+                self.assertEqual(result.status, "created")
+                catalog = self.objects()[f"writers-{later}/publications/{result.publication_id}/catalog.json"].decode()
+                self.assertIn(other[0], catalog)
+
+    def test_prefix_is_used_literally(self):
+        self.target = self.target.replace("/manuals?", "/a%20b ü?")
+        self.assertEqual(self.publish(self.fingerprint(), self.operation()).status, "created")
+        self.assertIn("a%20b ü/current.json", self.objects())
