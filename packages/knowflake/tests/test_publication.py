@@ -1827,7 +1827,9 @@ class PublishedSearchTest(unittest.TestCase):
         key = f"{folder}files/sources/manual/{self.f.a.capture_id}/capture.md"
         data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
         client.put_object(Bucket=bucket, Key=key, Body=data[:-1] + b"~")
-        self.assert_error("damaged_publication", lambda: reader.search("Blue"))
+        self.assert_error("broken_preference", lambda: reader.search("Blue"))
+        for options in ({"history": True}, {"capture_id": self.f.a.capture_id}):
+            self.assert_error("damaged_publication", lambda options=options: reader.search("Blue", **options))
 
     def test_text_publication_rejects_hybrid_but_still_resolves(self):
         published = self.publish(self.fingerprint(), self.operation())
