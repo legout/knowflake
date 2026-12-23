@@ -134,6 +134,34 @@ class PassageContext:
     context: str | dict | None
 
 
+def passage_evidence(vault: Path, citation: str, found: tuple[Path, StructuredCapture, dict],
+                     verify: bool) -> PassageEvidence:
+    """The evidence of a citation that `stored_passage` found in `vault`."""
+    path, stored, passage = found
+    capture_id, passage_id = stored.capture_id, passage["passage_id"]
+    figure = (write.figure_status(path.parent, passage, verify=verify)
+              if passage.get("kind") == "figure" else "")
+    table = stored.table_of(passage)
+    enclosing = table or (passage if passage.get("kind") == "table" else None)
+    csv = enclosing is not None and "byte_range" not in enclosing
+    names = tuple(stored.section_path(enclosing or passage))
+    start, end = passage.get("byte_range", (0, 0))
+    # A CSV row without its own supplied location keeps its table's location; none is guessed.
+    locations = passage.get("locations") or (table or {}).get("locations", ()) if csv else \
+        passage.get("locations", ())
+    limits = table_limits(path.parent, enclosing) if enclosing is not None and table is None else []
+    return PassageEvidence(path.relative_to(vault).as_posix(), None, names[-1] if names else None,
+                           target_text(path.parent, stored, passage, table), citation, stored.source_id,
+                           capture_id, passage_id, (start, end), names,
+                           stored.fields.get("capture_scope", ""), tuple(locations),
+                           original_status(vault, stored.fields, verify), verify, figure,
+                           source_preferences(vault).get(stored.source_id) == capture_id,
+                           tuple(capture_warnings(stored) + limits),
+                           enclosing["passage_id"] if enclosing is not None else None,
+                           passage.get("row"),
+                           stored_table(path.parent, enclosing)[1] if csv and enclosing else "")
+
+
 CONTEXT_SCOPES = ("section", "parent", "neighbors")
 
 
@@ -490,26 +518,4 @@ class Bundle:
         return markdown_link(page, path, label)[:-1] + f' "{citation}")'
 
     def _resolve_passage(self, citation: str, verify: bool = False) -> Evidence:
-        path, stored, passage = self._stored_passage(citation)
-        capture_id, passage_id = stored.capture_id, passage["passage_id"]
-        figure = (write.figure_status(path.parent, passage, verify=verify)
-                  if passage.get("kind") == "figure" else "")
-        table = stored.table_of(passage)
-        enclosing = table or (passage if passage.get("kind") == "table" else None)
-        csv = enclosing is not None and "byte_range" not in enclosing
-        names = tuple(stored.section_path(enclosing or passage))
-        start, end = passage.get("byte_range", (0, 0))
-        # A CSV row without its own supplied location keeps its table's location; none is guessed.
-        locations = passage.get("locations") or (table or {}).get("locations", ()) if csv else \
-            passage.get("locations", ())
-        limits = table_limits(path.parent, enclosing) if enclosing is not None and table is None else []
-        return PassageEvidence(path.relative_to(self._root).as_posix(), None, names[-1] if names else None,
-                               target_text(path.parent, stored, passage, table), citation, stored.source_id,
-                               capture_id, passage_id, (start, end), names,
-                               stored.fields.get("capture_scope", ""), tuple(locations),
-                               original_status(self._root, stored.fields, verify), verify, figure,
-                               source_preferences(self._root).get(stored.source_id) == capture_id,
-                               tuple(capture_warnings(stored) + limits),
-                               enclosing["passage_id"] if enclosing is not None else None,
-                               passage.get("row"),
-                               stored_table(path.parent, enclosing)[1] if csv and enclosing else "")
+        return passage_evidence(self._root, citation, self._stored_passage(citation), verify)

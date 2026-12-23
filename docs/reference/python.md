@@ -132,6 +132,27 @@ first publication needs an empty prefix and permission to list it. The
 [CLI reference](cli.md#publish-to-s3) describes the credentials, environment,
 error codes and [published objects](cli.md#published-objects).
 
+## Read a publication
+
+`Publication(target, version=None)` names one S3 destination and sends no request.
+`resolve(citation, verify=False)` returns the evidence of a `knowflake://` citation
+without a local bundle or search index:
+
+```python
+from knowflake import Publication
+
+evidence = Publication("s3://example-bucket/manuals").resolve(citation, verify=True)
+pinned = Publication("s3://example-bucket/manuals", version=evidence.publication_id)
+```
+
+Without `version`, every call reads the current publication afresh; with it, that
+committed publication. The result is a `PublishedEvidence`: all fields of
+`PassageEvidence` with the same meaning, plus `bundle_id` and `publication_id`.
+`original_status` can also be `withheld`. It needs only `knowflake[s3]` and
+permission to read objects. Failures raise `KnowflakeError`. The
+[CLI reference](cli.md#remote-evidence) describes the states, permissions, limits
+and error codes.
+
 ## Sharing
 
 `check_share(path, *, project_root=None)` checks the staged Git candidate.

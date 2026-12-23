@@ -1077,3 +1077,488 @@ class PublicationUploadTest(unittest.TestCase):
         self.target = self.target.replace("/manuals?", "/a%20b ü?")
         self.assertEqual(self.publish(self.fingerprint(), self.operation()).status, "created")
         self.assertIn("a%20b ü/current.json", self.objects())
+
+    def remote_citation(self, capture=None, passage=1):
+        bundle_id = json.loads((self.f.vault / "bundle.json").read_text())["bundle_id"]
+        return f"knowflake://{bundle_id}/{(capture or self.f.a).capture_id}/p{passage:06}"
+
+    def remote_reader(self, version=None):
+        import knowflake
+        start = len(self.service.requests)
+        publication = cast(Any, knowflake).Publication(self.target, version=version)
+        self.assertEqual(self.service.requests[start:], [])
+        return publication
+
+    def assert_remote_requests(self, start):
+        requests = self.service.requests[start:]
+        prefix = f"/{self.service.bucket}/manuals/"
+        self.assertTrue(requests)
+        for method, path, _ in requests:
+            self.assertIn(method, ("GET", "HEAD"))
+            self.assertTrue(path.startswith(prefix), path)
+            self.assertNotIn("/index/", path)
+
+    def test_remote_evidence_without_bundle_or_index(self):
+        from botocore.exceptions import ClientError
+
+        original = self.f.root / "rows-original.txt"
+        original.write_text("Synthetic original", encoding="utf-8")
+        reading = self.f.root / "rows.md"
+        reading.write_text("# Limits\n\nBlue limit.\n\n![Figure](figure.png)\n", encoding="utf-8")
+        mapping = self.f.root / "rows.json"
+        mapping.write_text(json.dumps({"schema_version": 1, "capture_scope": "excerpt", "items": [
+            {"kind": "table", "path": "limits.csv", "label": "Limits", "locations": [{"pdf_page": 1}],
+             "rows": [{"row": 1, "locations": [{"pdf_page": 1}]}]}]}), encoding="utf-8")
+        capture = self.f.bundle.ingest(original, reading_copy=reading, metadata=mapping,
+                                       assets=["figure.png", "limits.csv"], title="Rows", source_id="rows")
+        self.f.bundle.promote(capture.capture_id)
+        selection = {"sources": {"rows": [capture.capture_id]}}
+        result = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        hits = self.f.bundle.search("blue", passages=True, capture_id=capture.capture_id).hits
+        row_hit, = [h for h in hits if self.f.bundle.resolve(h.citation).row == 1]
+        row = self.f.bundle.resolve(row_hit.citation)
+        self.assertEqual((row.text, row.row), ("blue,12", 1))
+        citations = [self.remote_citation(capture, number) for number in (1, 2)]
+        citations.extend([row_hit.citation.rsplit("/", 1)[0] + "/" + row.table_passage_id, row_hit.citation])
+        local = [json.loads(json.dumps(dataclasses.asdict(self.f.bundle.resolve(c)))) for c in citations]
+        self.assertTrue(any(e["figure_status"] == "available" for e in local))
+        import shutil
+        shutil.rmtree(self.f.vault)
+        self.assertFalse(self.f.vault.exists())
+        key, secret = self.service.enforce_read_only(objects_only=True)
+        reader_client = self.service.client_for(key, secret)
+        self.assertEqual(json.loads(reader_client.get_object(Bucket=self.service.bucket,
+                                                               Key="manuals/current.json")["Body"].read())[
+                             "publication_id"], result.publication_id)
+        with self.assertRaises(ClientError) as denied:
+            reader_client.list_objects_v2(Bucket=self.service.bucket, Prefix="manuals/")
+        self.assertEqual(denied.exception.response["ResponseMetadata"]["HTTPStatusCode"], 403)
+        home, tmp, work = (self.f.root / name for name in ("reader-home", "reader-tmp", "reader-work"))
+        for directory in (home, tmp, work):
+            directory.mkdir()
+        env = {**os.environ, "AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret,
+               "HOME": str(home), "TMPDIR": str(tmp), "PYTHONDONTWRITEBYTECODE": "1"}
+        script = ("import dataclasses,json,sys; from knowflake import Publication; "
+                  "p=Publication(sys.argv[1]); print(json.dumps([dataclasses.asdict(p.resolve(c)) "
+                  "for c in sys.argv[2:]]))")
+        start = len(self.service.requests)
+        run = subprocess.run([sys.executable, "-c", script, self.target, *citations], cwd=work,
+                             env=env, text=True, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        remote = json.loads(run.stdout)
+        for citation, expected, actual in zip(citations, local, remote, strict=True):
+            self.assertEqual(actual.pop("bundle_id"), result.bundle_id)
+            self.assertEqual(actual.pop("publication_id"), result.publication_id)
+            expected["original_status"] = "withheld"
+            self.assertEqual(actual, expected)
+            cli = subprocess.run(["knowflake", "evidence", citation, "--remote", self.target, "--json"],
+                                 cwd=work, env=env, text=True, capture_output=True, timeout=60)
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            payload = json.loads(cli.stdout)
+            self.assertEqual(payload.pop("status"), "ok")
+            self.assertEqual(payload, {**actual, "bundle_id": result.bundle_id,
+                                       "publication_id": result.publication_id})
+        self.assert_remote_requests(start)
+        for directory in (home, tmp, work):
+            self.assertEqual(list(directory.rglob("*")), [])
+
+    def test_remote_current_and_pinned_follow_publication_switch(self):
+        def capture(value, page):
+            original = self.f.root / f"page-{page}.txt"
+            original.write_text("Synthetic original", encoding="utf-8")
+            reading = self.f.root / f"page-{page}.md"
+            reading.write_text(f"# Limits\n\n{value} kB.\n", encoding="utf-8")
+            metadata = self.f.root / f"page-{page}.json"
+            metadata.write_text(json.dumps({"schema_version": 1, "items": [
+                {"kind": "text", "byte_range": [10, 10 + len(f"{value} kB.")],
+                 "locations": [{"pdf_page": page}]}]}), encoding="utf-8")
+            return self.f.bundle.ingest(original, reading_copy=reading, metadata=metadata,
+                                        title=f"Edition {value}", source_id="versions")
+
+        a = capture(100, 28)
+        self.f.bundle.promote(a.capture_id)
+        selection_a = {"sources": {"versions": [a.capture_id]}}
+        first = self.publish(self.fingerprint(selection_a), self.operation(), selection=selection_a)
+        client, bucket = self.service.client, self.service.bucket
+        first_pointer = client.get_object(Bucket=bucket, Key="manuals/current.json")["Body"].read()
+        citation = self.remote_citation(a)
+        reference = self.f.bundle.resolve(citation)
+        self.assertIn("100 kB", reference.text)
+        self.assertIn({"pdf_page": 28}, reference.locations)
+        current, pinned = self.remote_reader(), self.remote_reader(first.publication_id)
+        start = len(self.service.requests)
+        initial = current.resolve(citation)
+        self.assertEqual((initial.publication_id, initial.preferred), (first.publication_id, True))
+        self.assert_remote_requests(start)
+        b = capture(150, 26)
+        self.f.bundle.promote(b.capture_id)
+        selection_b = {"sources": {"versions": [a.capture_id, b.capture_id]}}
+        second = self.publish(self.fingerprint(selection_b), self.operation(), selection=selection_b)
+        start = len(self.service.requests)
+        latest, historical = current.resolve(citation), pinned.resolve(citation)
+        self.assertEqual((latest.publication_id, latest.preferred), (second.publication_id, False))
+        self.assertEqual((historical.publication_id, historical.preferred), (first.publication_id, True))
+        for evidence in (latest, historical):
+            self.assertEqual((evidence.text, evidence.locations), (reference.text, reference.locations))
+        self.assert_remote_requests(start)
+        second_pointer = client.get_object(Bucket=bucket, Key="manuals/current.json")["Body"].read()
+        client.put_object(Bucket=bucket, Key="manuals/current.json", Body=first_pointer)
+        switched = []
+
+        def switch(method, path):
+            if method == "GET" and path.endswith(f"/publications/{first.publication_id}/manifest.json") and not switched:
+                switched.append(True)
+                client.put_object(Bucket=bucket, Key="manuals/current.json", Body=second_pointer)
+
+        self.service.fault = switch
+        start = len(self.service.requests)
+        try:
+            evidence = current.resolve(citation)
+        finally:
+            self.service.fault = None
+        self.assertTrue(switched)
+        self.assertEqual((evidence.publication_id, evidence.preferred, evidence.text, evidence.locations),
+                         (first.publication_id, True, reference.text, reference.locations))
+        wire = self.service.requests[start:]
+        injected = [r for r in wire if r[0] == "PUT"]
+        self.assertEqual(len(injected), 1)
+        self.assertTrue(injected[0][1].endswith("/manuals/current.json"))
+        self.assertTrue(all(method in ("GET", "HEAD") and path.startswith(f"/{bucket}/manuals/")
+                            and "/index/" not in path for method, path, _ in wire if method != "PUT"))
+
+    def test_remote_uncommitted_and_unselected_capture(self):
+        first = self.publish(self.fingerprint(), self.operation())
+        citation = self.remote_citation()
+        original_current = self.service.client.get_object(Bucket=self.service.bucket,
+                                                           Key="manuals/current.json")["Body"].read()
+        selection = {"sources": {"manual": [self.f.a.capture_id, self.f.omitted.capture_id]}}
+        self.f.bundle.promote(self.f.omitted.capture_id)
+        fingerprint, operation = self.fingerprint(selection), self.operation()
+        self.service.fault = lambda method, path: "fail" if method == "PUT" and path.endswith("/catalog.json") else None
+        self.assert_error("publication_incomplete", lambda: self.publish(fingerprint, operation, selection=selection))
+        self.service.fault = None
+        self.assertEqual(self.service.client.get_object(Bucket=self.service.bucket,
+                                                        Key="manuals/current.json")["Body"].read(), original_current)
+        objects = self.objects()
+        staged, = {key.split("/")[2] for key in objects if key.endswith("/manifest.json")} - {first.publication_id}
+        for version in (staged, self.operation()):
+            with self.subTest(version=version):
+                start = len(self.service.requests)
+                self.assert_error("unknown_publication", lambda version=version: self.remote_reader(version).resolve(citation))
+                self.assert_remote_requests(start)
+        start = len(self.service.requests)
+        self.assert_error("invalid_request", lambda: self.remote_reader("NOT-A-UUID").resolve(citation))
+        self.assertEqual(self.service.requests[start:], [])
+        start = len(self.service.requests)
+        self.assertEqual(self.remote_reader().resolve(citation).publication_id, first.publication_id)
+        self.assert_error("unknown_capture", lambda: self.remote_reader().resolve(self.remote_citation(self.f.omitted)))
+        self.assert_remote_requests(start)
+        paths = [path for _, path, _ in self.service.requests[start:]]
+        self.assertTrue(all("/publications/" not in path or f"/publications/{first.publication_id}/" in path
+                            for path in paths))
+        later = self.publish(fingerprint, operation, selection=selection)
+        self.assertNotEqual(later.publication_id, first.publication_id)
+        start = len(self.service.requests)
+        self.assert_error("unknown_capture", lambda: self.remote_reader(first.publication_id).resolve(
+            self.remote_citation(self.f.omitted)))
+        self.assert_remote_requests(start)
+        self.assertTrue(all("/publications/" not in path or f"/publications/{first.publication_id}/" in path or
+                            f"/publications/{later.publication_id}/catalog.json" in path
+                            for _, path, _ in self.service.requests[start:]))
+
+    def test_remote_original_status_and_access(self):
+        selection = {"sources": {"manual": [self.f.a.capture_id], "no-archive": [self.f.c.capture_id]}}
+        first = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        citation, never = self.remote_citation(), self.remote_citation(self.f.c)
+        original_path = self.f.bundle.read(self.f.a.path).metadata["preserved_original"]
+        start = len(self.service.requests)
+        withheld = self.remote_reader().resolve(citation, verify=True)
+        self.assertEqual(withheld.original_status, "withheld")
+        self.assertEqual(self.remote_reader().resolve(never, verify=True).original_status, "not_archived")
+        self.assertFalse(any(path.endswith("/files/" + original_path) for _, path, _ in self.service.requests[start:]))
+        self.assert_remote_requests(start)
+        selection = {**selection, "originals": [self.f.shared]}
+        second = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        key = f"manuals/publications/{second.publication_id}/files/{original_path}"
+        client, bucket = self.service.client, self.service.bucket
+        data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), self.f.shared)
+        start = len(self.service.requests)
+        available = self.remote_reader().resolve(citation, verify=True)
+        self.assertEqual((available.original_status, available.verified_now), ("available", True))
+        self.assert_remote_requests(start)
+        client.put_object(Bucket=bucket, Key=key, Body=b"altered")
+        start = len(self.service.requests)
+        self.assertEqual(self.remote_reader().resolve(citation).original_status, "available")
+        self.assertEqual(self.remote_reader().resolve(citation, verify=True).original_status, "damaged")
+        self.assert_remote_requests(start)
+        client.delete_object(Bucket=bucket, Key=key)
+        start = len(self.service.requests)
+        self.assertEqual(self.remote_reader().resolve(citation, verify=True).original_status, "missing")
+        self.assert_remote_requests(start)
+        client.put_object(Bucket=bucket, Key=key, Body=data)
+        self.service.fault = lambda method, path: "echo" if path.endswith("/" + key) else None
+        start = len(self.service.requests)
+        self.assert_error("access_denied", lambda: self.remote_reader().resolve(citation, verify=True))
+        self.assert_remote_requests(start)
+        self.service.fault = None
+        self.assertNotEqual(first.publication_id, second.publication_id)
+
+    def test_remote_integrity_of_records_and_bound_files(self):
+        from botocore.exceptions import ClientError
+
+        published = self.publish(self.fingerprint(), self.operation())
+        client, bucket = self.service.client, self.service.bucket
+        prefix = f"manuals/publications/{published.publication_id}/"
+        base = str(Path(self.f.a.path).parent)
+        keys = ["manuals/current.json", prefix + "catalog.json", prefix + "manifest.json",
+                prefix + "files/sources/manual/source.json", prefix + "files/" + self.f.a.path,
+                prefix + "files/" + base + "/capture.json"]
+        citation = self.remote_citation()
+        for key in keys:
+            data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+            for change in ("altered", "removed"):
+                with self.subTest(key=key, change=change):
+                    if change == "altered":
+                        client.put_object(Bucket=bucket, Key=key, Body=b"damaged")
+                    else:
+                        client.delete_object(Bucket=bucket, Key=key)
+                    try:
+                        if change == "altered":
+                            self.assertEqual(client.get_object(Bucket=bucket, Key=key)["Body"].read(), b"damaged")
+                        else:
+                            with self.assertRaises(ClientError) as missing:
+                                client.head_object(Bucket=bucket, Key=key)
+                            self.assertEqual(missing.exception.response["ResponseMetadata"]["HTTPStatusCode"], 404)
+                        start = len(self.service.requests)
+                        code = ("publication_unavailable" if key == "manuals/current.json" and change == "removed"
+                                else "damaged_publication")
+                        self.assert_error(code, lambda: self.remote_reader().resolve(citation, verify=True))
+                        self.assert_remote_requests(start)
+                    finally:
+                        client.put_object(Bucket=bucket, Key=key, Body=data)
+        for name, passage, field in (("limits.csv", 3, "table_status"), ("figure.png", 2, "figure_status")):
+            key = prefix + "files/" + base + "/" + name
+            data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+            for change in ("altered", "removed"):
+                with self.subTest(name=name, change=change):
+                    if change == "altered":
+                        client.put_object(Bucket=bucket, Key=key, Body=b"damaged")
+                    else:
+                        client.delete_object(Bucket=bucket, Key=key)
+                    try:
+                        if change == "altered":
+                            self.assertEqual(client.get_object(Bucket=bucket, Key=key)["Body"].read(), b"damaged")
+                        else:
+                            with self.assertRaises(ClientError) as missing:
+                                client.head_object(Bucket=bucket, Key=key)
+                            self.assertEqual(missing.exception.response["ResponseMetadata"]["HTTPStatusCode"], 404)
+                        start = len(self.service.requests)
+                        try:
+                            evidence = self.remote_reader().resolve(self.remote_citation(passage=passage), verify=True)
+                        except KnowflakeError as error:
+                            self.assertEqual(error.code, "damaged_publication")
+                        else:
+                            self.assertEqual(getattr(evidence, field), "damaged" if change == "altered" else "missing")
+                            if field == "table_status":
+                                self.assertFalse(evidence.text)
+                        self.assert_remote_requests(start)
+                    finally:
+                        client.put_object(Bucket=bucket, Key=key, Body=data)
+
+    def test_remote_resolution_does_not_read_index(self):
+        published = self.publish(self.fingerprint(), self.operation())
+        objects = self.objects()
+        index = [key for key in objects if key.startswith(f"manuals/publications/{published.publication_id}/index/")]
+        self.assertTrue(index)
+        for key in index:
+            self.service.client.delete_object(Bucket=self.service.bucket, Key=key)
+        start = len(self.service.requests)
+        result = self.remote_reader().resolve(self.remote_citation(), verify=True)
+        self.assertEqual(result.text, self.f.bundle.resolve(self.remote_citation(), verify=True).text)
+        self.assert_remote_requests(start)
+
+    def test_remote_refuses_unknown_schema_and_escaping_manifest_path(self):
+        published = self.publish(self.fingerprint(), self.operation())
+        client, bucket = self.service.client, self.service.bucket
+        prefix = f"manuals/publications/{published.publication_id}/"
+        current_key, catalog_key, manifest_key = "manuals/current.json", prefix + "catalog.json", prefix + "manifest.json"
+        saved = {key: client.get_object(Bucket=bucket, Key=key)["Body"].read()
+                 for key in (current_key, catalog_key, manifest_key)}
+        current = json.loads(saved[current_key])
+        current["schema_version"] = 999
+        client.put_object(Bucket=bucket, Key=current_key, Body=json.dumps(current).encode())
+        start = len(self.service.requests)
+        self.assert_error("unsupported_publication", lambda: self.remote_reader().resolve(self.remote_citation()))
+        self.assert_remote_requests(start)
+        manifest = json.loads(saved[manifest_key])
+        entry = next(item for item in manifest["objects"] if item["path"].endswith("/capture.json"))
+        entry["path"] = "../../outside-secret"
+        manifest_bytes = json.dumps(manifest).encode()
+        catalog = json.loads(saved[catalog_key])
+        item = next(item for item in catalog["publications"] if item["publication_id"] == published.publication_id)
+        item["manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        catalog_bytes = json.dumps(catalog).encode()
+        current = json.loads(saved[current_key])
+        current["catalog_sha256"] = hashlib.sha256(catalog_bytes).hexdigest()
+        for key, data in ((manifest_key, manifest_bytes), (catalog_key, catalog_bytes),
+                          (current_key, json.dumps(current).encode())):
+            client.put_object(Bucket=bucket, Key=key, Body=data)
+        start = len(self.service.requests)
+        self.assert_error("damaged_publication", lambda: self.remote_reader().resolve(self.remote_citation()))
+        self.assert_remote_requests(start)
+        self.assertFalse(any("outside-secret" in path for _, path, _ in self.service.requests[start:]))
+        reading_path = self.f.a.path
+        companion_path = str(Path(reading_path).with_name("capture.json"))
+        companion_key, reading_key = prefix + "files/" + companion_path, prefix + "files/" + reading_path
+        companion = json.loads(client.get_object(Bucket=bucket, Key=companion_key)["Body"].read())
+        next(p for p in companion["passages"] if p["kind"] == "figure")["path"] = "../../outside-secret"
+        companion_bytes = json.dumps(companion).encode()
+        reading_bytes = client.get_object(Bucket=bucket, Key=reading_key)["Body"].read()
+        reading_bytes, count = re.subn(rb"(?m)^companion_sha256: [0-9a-f]{64}$",
+                                       b"companion_sha256: " + hashlib.sha256(companion_bytes).hexdigest().encode(),
+                                       reading_bytes)
+        self.assertEqual(count, 1)
+        manifest = json.loads(saved[manifest_key])
+        for path, data in ((companion_path, companion_bytes), (reading_path, reading_bytes)):
+            entries = [item for item in manifest["objects"] if item["path"] == "files/" + path]
+            entries += [item for source in manifest["sources"] for capture in source["captures"]
+                        for item in capture["files"] if item["path"] == path]
+            self.assertEqual(len(entries), 2)
+            for entry in entries:
+                entry["sha256"], entry["bytes"] = hashlib.sha256(data).hexdigest(), len(data)
+        manifest_bytes = json.dumps(manifest).encode()
+        catalog = json.loads(saved[catalog_key])
+        next(item for item in catalog["publications"] if item["publication_id"] == published.publication_id)[
+            "manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        catalog_bytes = json.dumps(catalog).encode()
+        current = json.loads(saved[current_key])
+        current["catalog_sha256"] = hashlib.sha256(catalog_bytes).hexdigest()
+        for key, data in ((companion_key, companion_bytes), (reading_key, reading_bytes),
+                          (manifest_key, manifest_bytes), (catalog_key, catalog_bytes),
+                          (current_key, json.dumps(current).encode())):
+            client.put_object(Bucket=bucket, Key=key, Body=data)
+        start = len(self.service.requests)
+        self.assert_error("damaged_publication", lambda: self.remote_reader().resolve(
+            self.remote_citation(passage=2), verify=True))
+        self.assert_remote_requests(start)
+        self.assertFalse(any("outside-secret" in path for _, path, _ in self.service.requests[start:]))
+
+    def test_remote_refusals_do_not_disclose_or_redirect(self):
+        from unittest.mock import patch
+
+        published = self.publish(self.fingerprint(), self.operation())
+        citation = self.remote_citation()
+        foreign = citation.replace(published.bundle_id, self.operation())
+        cases = [(foreign, "unknown_bundle"), (self.remote_citation(passage=999999), "unknown_passage")]
+        for value, code in cases:
+            with self.subTest(code=code):
+                start = len(self.service.requests)
+                error = self.assert_error(code, lambda value=value: self.remote_reader().resolve(value))
+                self.assert_remote_requests(start)
+                forbidden = ("fixture-key", "fixture-secret", self.f.omitted.capture_id,
+                             "OmittedSecretTitle", str(self.f.root))
+                for secret in forbidden:
+                    self.assertNotIn(secret, str(error))
+                for json_output in (False, True):
+                    args = ["knowflake", "evidence", value, "--remote", self.target]
+                    if json_output:
+                        args.append("--json")
+                    start = len(self.service.requests)
+                    run = subprocess.run(args, cwd=self.f.root, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(run.returncode, 1)
+                    if json_output:
+                        self.assertEqual(json.loads(run.stdout)["code"], code)
+                    for secret in forbidden:
+                        self.assertNotIn(secret, run.stdout + run.stderr)
+                    self.assert_remote_requests(start)
+        for action in ("echo", "echo-path"):
+            self.service.fault = lambda method, path, action=action: action if path.endswith("/capture.json") else None
+            for json_output in (False, True):
+                args = ["knowflake", "evidence", citation, "--remote", self.target]
+                if json_output:
+                    args.append("--json")
+                start = len(self.service.requests)
+                run = subprocess.run(args, cwd=self.f.root, capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, 1)
+                if json_output:
+                    self.assertEqual(json.loads(run.stdout)["code"], "access_denied")
+                for forbidden in ("fixture-key", "fixture-secret", self.f.omitted.capture_id,
+                                  "OmittedSecretTitle", str(self.f.root)):
+                    self.assertNotIn(forbidden, run.stdout + run.stderr)
+                self.assert_remote_requests(start)
+        self.service.fault = None
+        empty_target = self.target.replace("/manuals?", "/empty?")
+        start = len(self.service.requests)
+        with patch.object(self, "target", empty_target):
+            self.assert_error("publication_unavailable", lambda: self.remote_reader().resolve(citation))
+        self.assertTrue(all(method in ("GET", "HEAD") and path.startswith(f"/{self.service.bucket}/empty/")
+                            for method, path, _ in self.service.requests[start:]))
+        unreachable = self.target.replace(self.service.endpoint, "http://127.0.0.1:1")
+        with patch.object(self, "target", unreachable):
+            self.assert_error("publication_unavailable", lambda: self.remote_reader().resolve(citation))
+        for env, code in (({"AWS_ENDPOINT_URL": "http://wrong.invalid"}, "invalid_environment"),
+                          ({"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": ""}, "credentials_unavailable")):
+            with self.subTest(code=code), patch.dict(os.environ, env):
+                start = len(self.service.requests)
+                error = self.assert_error(code, lambda: self.remote_reader().resolve(citation))
+                self.assertEqual(self.service.requests[start:], [])
+                for json_output in (False, True):
+                    args = ["knowflake", "evidence", citation, "--remote", self.target]
+                    if json_output:
+                        args.append("--json")
+                    run = subprocess.run(args, cwd=self.f.root, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(run.returncode, 1)
+                    if json_output:
+                        self.assertEqual(json.loads(run.stdout)["code"], code)
+                    for secret in ("fixture-key", "fixture-secret", self.f.omitted.capture_id,
+                                   "OmittedSecretTitle", str(self.f.root)):
+                        self.assertNotIn(secret, str(error) + run.stdout + run.stderr)
+                self.assertEqual(self.service.requests[start:], [])
+        refusals = [(self.remote_citation(self.f.omitted), ("--remote", self.target), "unknown_capture"),
+                    (citation, ("--remote", empty_target), "publication_unavailable"),
+                    (citation, ("--remote", unreachable), "publication_unavailable"),
+                    (citation, ("--publication", published.publication_id), "invalid_request"),
+                    ("not-a-citation", ("--remote", self.target), "invalid_request")]
+        for value, options, code in refusals:
+            for json_output in (False, True):
+                args = ["knowflake", "evidence", value, *options, *(["--json"] if json_output else [])]
+                start = len(self.service.requests)
+                run = subprocess.run(args, cwd=self.f.root, capture_output=True, text=True, timeout=60)
+                prefix = "empty" if empty_target in options else "manuals"
+                self.assertTrue(all(method in ("GET", "HEAD") and path.startswith(f"/{self.service.bucket}/{prefix}/")
+                                    and "/index/" not in path for method, path, _ in self.service.requests[start:]))
+                self.assertEqual(run.returncode, 1)
+                if json_output:
+                    self.assertEqual(json.loads(run.stdout)["code"], code)
+                for secret in ("fixture-key", "fixture-secret", self.f.unselected.capture_id,
+                               "UnselectedSecretTitle", "OmittedSecretTitle", str(self.f.root)):
+                    self.assertNotIn(secret, run.stdout + run.stderr)
+
+    def test_remote_reads_only_what_the_citation_needs(self):
+        selection = {**self.selection, "originals": [self.f.shared]}
+        published = self.publish(self.fingerprint(selection), self.operation(), selection=selection)
+        folder = f"/{self.service.bucket}/manuals/publications/{published.publication_id}/"
+        files, base = folder + "files/", str(Path(self.f.a.path).parent)
+        always = [("GET", path) for path in (
+            f"/{self.service.bucket}/manuals/current.json", folder + "catalog.json", folder + "manifest.json",
+            files + "sources/manual/source.json", files + self.f.a.path, files + base + "/capture.json")]
+        original = files + self.f.bundle.read(self.f.a.path).metadata["preserved_original"]
+        for verify, checked in ((False, "HEAD"), (True, "GET")):
+            for passage, needed in ((1, []), (2, [(checked, f"{files}{base}/figure.png")]),
+                                    (3, [("GET", f"{files}{base}/limits.csv")])):
+                with self.subTest(verify=verify, passage=passage):
+                    start = len(self.service.requests)
+                    evidence = self.remote_reader().resolve(self.remote_citation(passage=passage), verify=verify)
+                    self.assertEqual((evidence.original_status, evidence.verified_now), ("available", verify))
+                    self.assertEqual([(method, path) for method, path, _ in self.service.requests[start:]],
+                                     [*always, *needed, (checked, original)])
+        # Reading works without the packages of the search index.
+        code = ("import sys; sys.modules['lancedb'] = None; from knowflake import Publication; "
+                "print(Publication(sys.argv[1]).resolve(sys.argv[2]).publication_id)")
+        run = subprocess.run([sys.executable, "-c", code, self.target, self.remote_citation()],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual((run.returncode, run.stdout.strip()), (0, published.publication_id), run.stderr)
+        # Material that is gone was not verified.
+        self.service.client.delete_object(Bucket=self.service.bucket, Key=original.split("/", 2)[2])
+        self.assertFalse(self.remote_reader().resolve(self.remote_citation(), verify=True).verified_now)
