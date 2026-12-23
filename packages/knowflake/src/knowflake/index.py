@@ -472,11 +472,12 @@ def search_bundle(vault: Path, query: str, limit: int, show_all: bool,
     captures or `capture_id` targets one regardless of preference (D4, D12). An explicit `backend`
     answers from its own refreshed index, never from this one."""
     if backend is not None:
-        from .retrieval import check_backend, search_sqlite
+        from .retrieval import check_backend, search_passages
         check_backend(backend)
         if not passages or raw:
             raise KnowflakeError("invalid_request", "a backend needs passage search with plain terms, not raw FTS5")
-        return search_sqlite(vault, query, limit, show_all, source_id, capture_id, history, mode or "text", model)
+        return search_passages(vault, backend, query, limit, show_all, source_id, capture_id, history,
+                               mode or "text", model)
     if mode is not None or model is not None:
         raise KnowflakeError("invalid_request", "mode and model need a backend")
     require_complete(vault)

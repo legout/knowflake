@@ -44,7 +44,7 @@ class LocalE5:
             from tokenizers import Tokenizer
         except ImportError:
             raise KnowflakeError("model_unavailable", "hybrid search needs the optional packages of "
-                                 "knowflake[sqlite-hybrid]") from None
+                                 "knowflake[sqlite-hybrid] or knowflake[lancedb-hybrid]") from None
         self._numpy = numpy
         try:
             self._tokenizer = Tokenizer.from_str(tokenizer.decode("utf-8"))

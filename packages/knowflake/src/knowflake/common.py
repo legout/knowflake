@@ -20,7 +20,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DB_NAME = "index.db"
-SQLITE_SEARCH_DB = "search-sqlite.db"  # Optional passage index; written only by an explicit refresh.
+# Optional passage indexes; written only by an explicit refresh.
+SQLITE_SEARCH_DB = "search-sqlite.db"
+LANCEDB_SEARCH_DIR = "search-lancedb"
 
 # One FTS layout for create, insert, select and drift checks.
 FTS_COLUMNS = ("path", "title", "type", "tags", "status", "stale_after", "verified", "body", "aliases")

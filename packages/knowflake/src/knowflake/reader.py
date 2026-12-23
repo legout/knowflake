@@ -64,7 +64,7 @@ from .maintenance import (
 from .page_jobs import PageResult, apply_pages, resume_pages
 from .pages import PagePreview, page_paths, preview_pages
 from .repair import RepairReport, repair_bundle, write_mapping
-from .retrieval import SearchBuild, check_backend, refresh_sqlite
+from .retrieval import SearchBuild, check_backend, refresh_passages
 from .write import IngestResult, WriteResult, _ingest, _promote, evidence_set
 
 
@@ -213,12 +213,12 @@ class Bundle:
 
     def refresh_search(self, *, backend: str, model: str | Path | None = None) -> SearchBuild:
         """Build or replace the optional local passage index from the completed structured captures.
-        `model` names the local E5-small directory and adds vectors for hybrid search; without it the
+        `backend` is "sqlite" or "lancedb"; each has its own index and optional packages. `model` names the local E5-small directory and adds vectors for hybrid search; without it the
         new index is full text only. Nothing is downloaded.
         A failed refresh keeps the previous one; `search(..., passages=True, backend=...)` reads it."""
         check_backend(backend)
         with write_lock(self._root):
-            return refresh_sqlite(self._root, model)
+            return refresh_passages(self._root, backend, model)
 
     @staticmethod
     def _source_path(source: str) -> Path:
@@ -316,7 +316,7 @@ class Bundle:
         """`source_id` restricts passage hits to one source and requires `passages=True`. Passage
         search covers each source's preferred capture only; `history=True` includes all captures and
         `capture_id` targets one regardless of preference. Neither widens private scope or `show_all`.
-        `backend="sqlite"` searches the index of `refresh_search` instead, structured captures only, and
+        `backend` ("sqlite" or "lancedb") searches that index of `refresh_search` instead, structured captures only, and
         raises `stale_index` once those captures changed; a promotion alone needs no refresh.
         `mode` is "text" by default; "hybrid" also ranks by the vectors and needs the local `model` directory."""
         return search_bundle(self._root, query, limit, show_all, raw, personal, passages, source_id,
