@@ -1,5 +1,7 @@
 # 0001 · Source ingest and verifiable citations — implementation plan
 
+> **Status 2026-12-23:** Integrated; [Epic #1](https://github.com/legout/knowflake/issues/1) is closed. “Execution not authorized” below is history.
+
 **Plan R1 · Approved by the owner on 2026-12-17 · Execution not authorized.** The owner accepted [Spec 0001 R4](../specs/2026-12-16-0001-document-ingest.md) for planning on 2026-12-16. The owner's approval covers the eight-step plan and its prerequisites, not their execution. The owner separately approved Foreman configuration and tracker preparation for [Epic #1](https://github.com/legout/knowflake/issues/1). This does not authorize dispatch, implementation, Gate A probes, new dependencies, merges or publication.
 
 ## Target and limits
