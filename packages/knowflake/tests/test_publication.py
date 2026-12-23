@@ -1811,6 +1811,24 @@ class PublishedSearchTest(unittest.TestCase):
                     for key in affected:
                         client.put_object(Bucket=bucket, Key=key, Body=objects[key])
 
+    def test_foreign_index_object_unreachable_index_and_altered_capture(self):
+        published = self.publish(self.fingerprint(), self.operation())
+        client, bucket, reader = self.service.client, self.service.bucket, self.remote_reader()
+        folder = f"manuals/publications/{published.publication_id}/"
+        # LanceDB would open this name as a newer version of the table.
+        newer = folder + "index/passages.lance/_versions/18446744073709551000.manifest"
+        client.put_object(Bucket=bucket, Key=newer, Body=b"foreign")
+        self.assert_error("index_unavailable", lambda: reader.search("Blue"))
+        client.delete_object(Bucket=bucket, Key=newer)
+        self.service.fault = lambda method, path: "fail" if "/index/" in path else None
+        self.assert_error("publication_unavailable", lambda: reader.search("Blue"))
+        self.service.fault = None
+        self.assertTrue(reader.search("Blue").hits)
+        key = f"{folder}files/sources/manual/{self.f.a.capture_id}/capture.md"
+        data = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        client.put_object(Bucket=bucket, Key=key, Body=data[:-1] + b"~")
+        self.assert_error("damaged_publication", lambda: reader.search("Blue"))
+
     def test_text_publication_rejects_hybrid_but_still_resolves(self):
         published = self.publish(self.fingerprint(), self.operation())
         reader = self.remote_reader()
