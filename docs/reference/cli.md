@@ -21,7 +21,8 @@ and constraints.
 | `sources` | List each source with its title, number of captures and preferred capture. |
 | `source ID` | Inspect one source: addresses, preferred capture, and each capture with edition, capture time, scope, archive state, preference and retained coverage warnings. |
 | `promote CAPTURE_ID` | Make a finished capture the preferred one of its source and print it with its retained warnings. Saved citations keep their capture; an interrupted intake is rejected (`incomplete_capture`) until repeated. |
-| `publish --to TARGET --selection FILE --preview` | List exactly what a [publication](#publication-preview) would disclose, offline and without writing. `--model DIR` states an index with vectors. Uploading is not supported yet. |
+| `publish --to TARGET --selection FILE --preview` | List exactly what a [publication](#publication-preview) would disclose, offline and without writing. `--model DIR` states an index with vectors. |
+| `publish --to TARGET --selection FILE --expect FINGERPRINT --operation-id UUID` | [Publish](#publish-to-s3) exactly the previewed selection with its own LanceDB index and make it current in one step. `--model DIR` as in the preview. Needs `knowflake[s3,lancedb]`. |
 | `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original and any figure image now (`figure_status`); a table row adds `row` and `table_passage_id`, and a supplied CSV table or row adds `table_status`. |
 | `context CITATION --scope section\|parent\|neighbors` | Print the passage's `citation`, unchanged `text`, `scope` and separate same-capture `context` as JSON. |
 | `cite CITATION --from-page PAGE` | Print the Markdown link to a `knowflake://` passage relative to `PAGE`; with `--json` the link is `markdown`. |
@@ -184,8 +185,8 @@ The preview lists the destination, sources with addresses, captures with edition
 and coverage, every file with size and SHA-256, archive decisions, the index
 recipe and a fingerprint. It reads only the selected material, writes nothing and
 makes no network request. `--json` prints the fields of the
-[Python result](python.md#preview-a-publication). Without `--preview` the
-command is an `invalid_request`.
+[Python result](python.md#preview-a-publication). To upload the approved listing,
+see [Publish to S3](#publish-to-s3).
 
 The selection file names every source and capture. Nothing is added implicitly:
 
@@ -211,7 +212,7 @@ A capture with a stored image name that contains a percent escape, such as
 
 | Code | Meaning |
 | --- | --- |
-| `invalid_request` | The target is not supported, or `--preview` is missing. |
+| `invalid_request` | The target is not supported, or `--preview` is combined with `--expect` or `--operation-id`. |
 | `unreadable_input` | The selection file cannot be read. |
 | `selection_invalid` | The selection is malformed, repeats an entry, names something that is not a capture of that source, omits a preferred capture, or names an original that no selected capture archived. |
 | `incomplete_capture` | The intake of a selected capture did not finish. |
@@ -220,6 +221,101 @@ A capture with a stored image name that contains a percent escape, such as
 | `broken_preference` | As in the default passage search. |
 | `original_unavailable` | The archive of an approved original is lost or altered, or the archive of any selected capture cannot be read. |
 | `model_unavailable`, `model_mismatch` | A file of `--model` is missing or not the supported one. |
+
+## Publish to S3
+
+```sh
+pip install "knowflake[s3,lancedb]"   # or knowflake[s3,lancedb-hybrid] with --model
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=eu-central-1
+knowflake publish --to "s3://example-bucket/manuals" --selection selection.json \
+  --expect FINGERPRINT --operation-id "$(uuidgen | tr A-Z a-z)" --json
+```
+
+`--expect` is the fingerprint of the preview you approved, with the same target,
+selection and `--model`. The operation ID is a lowercase UUID that you choose once
+per publication. **Repeat it on every retry**: a committed operation is returned
+as `reused` with its original publication ID, without uploading again, even after
+local changes or a later publication.
+
+The result has `status` (`created` or `reused`), `publication_id`, `bundle_id`,
+`operation_id` and `fingerprint`; with `--json`, this `status` replaces `ok`.
+The bundle is not changed. The command works on a private temporary copy, builds
+the index from that copy, uploads it as a new version, reads every object back,
+reopens the index from S3 and only then makes the version current. If the process
+is killed, delete a leftover `knowflake-publish-*` folder from the temporary
+directory. An interrupted upload stays in the bucket but is never current; nothing
+is deleted automatically.
+
+### Destination requirements
+
+Use one trusted publisher, one bundle and one readership per prefix. Anyone who
+can read the bucket can read every version, including interrupted uploads. The
+store must honor `If-None-Match` and `If-Match` on single-object writes, return
+ETags and show a replaced object at once. The credentials need `GetObject`,
+`PutObject` and `ListBucket` for the prefix. Each file may have at most 256 MiB,
+including index files, and is held in memory while it is sent. Path-style
+addressing is used; without `endpoint` the host is `s3.REGION.amazonaws.com`.
+
+### Credentials and environment
+
+Credentials come only from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, if
+needed, `AWS_SESSION_TOKEN`. Profiles, web identity and instance roles are not
+used. The region is `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1`.
+Certificates are always verified; `SSL_CERT_FILE` or `SSL_CERT_DIR` can name a
+private CA.
+
+These variables stop the command with `invalid_environment` before any request,
+because they would change the approved connection (letter case is ignored):
+
+| Variable | Refused |
+| --- | --- |
+| `AWS_ENDPOINT`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3` | If it is not the endpoint of the target; always for a target without one. |
+| `AWS_SESSION_TOKEN` (empty), `AWS_TOKEN`, `SESSION_TOKEN`, `TOKEN` | Unless `AWS_SESSION_TOKEN` holds a token. |
+| `AWS_PROXY_URL`, `PROXY_URL` | Always. `HTTPS_PROXY` works for an `https` endpoint. |
+| `HTTP_PROXY`, `ALL_PROXY` | For an `http` endpoint, unless `NO_PROXY` lists its host; `*` does not count. |
+| `AWS_ALLOW_HTTP` | For an `http` endpoint, unless it is `true` or `1`. |
+| `AWS_REGION`, `AWS_DEFAULT_REGION` | If it is not a plain region name. |
+
+Settings for signing, addressing, certificate checks, conditional writes, bucket
+and timeouts, such as `AWS_SKIP_SIGNATURE` or `AWS_ALLOW_INVALID_CERTIFICATES`,
+have no effect.
+
+### Publication errors
+
+In addition to the preview's codes:
+
+| Code | Meaning |
+| --- | --- |
+| `preview_changed` | The files, selection, target or index recipe no longer match `--expect`. Nothing was sent; review a new preview. |
+| `operation_conflict` | This operation ID already published another fingerprint. |
+| `destination_conflict` | The prefix belongs to another bundle or holds an unknown or damaged record. |
+| `publication_incomplete` | Not published, or it cannot be determined. Repeat with the same operation ID. |
+| `publication_unavailable` | The store cannot be reached, the bucket does not exist, or an optional package is missing. |
+| `access_denied` | The store refused the credentials. Without write permission this shows at the first upload. |
+| `credentials_unavailable`, `invalid_environment` | See above. |
+| `file_too_large` | A file exceeds 256 MiB. Nothing was sent. |
+| `invalid_request` | Also: a malformed fingerprint or operation ID, or a file name that S3 cannot store below this prefix. |
+
+### Published objects
+
+Schema version 1. All keys are below the prefix, all records are JSON.
+
+| Key | Content |
+| --- | --- |
+| `current.json` | The only object that is ever replaced: `schema_version`, `bundle_id`, `publication_id` and `catalog_sha256`, the digest of that publication's catalog. |
+| `publications/ID/catalog.json` | `schema_version`, `bundle_id` and `publications`: every committed publication up to and including this one, oldest first, each with `publication_id`, `operation_id`, `fingerprint` and `manifest_sha256`. An operation ID occurs once. |
+| `publications/ID/manifest.json` | `schema_version`, `publication_id`, `operation_id`, all fields of the [preview](python.md#preview-a-publication), `objects` and `table`. |
+| `publications/ID/files/PATH` | Unchanged bytes of each approved file and approved original at its bundle path. |
+| `publications/ID/index/passages.lance/` | The LanceDB table with exactly the passages of the selected captures, one row each, with its full `citation`. |
+
+In the manifest, `objects` lists `path` (relative to `publications/ID/`),
+`sha256` and `bytes` of every file and index object. `table` has the `path` of the
+table, `targets` (its row count) and `build`: `format`, `backend`, `analyzer`,
+`bundle_id`, `vectors` if present, and `inputs`, the indexed captures by path. A
+row's `capture` is the position of its path among the sorted `inputs`.
+
+A version is published only if the catalog named by `current.json` lists it.
+Neither a listing of the bucket nor the presence of a folder proves that.
 
 ## Sharing check
 
