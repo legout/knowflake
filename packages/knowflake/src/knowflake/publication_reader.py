@@ -56,6 +56,9 @@ from .retrieval import (
 from .retrieval_lancedb import LanceDBIndex, require_lancedb
 
 CURRENT_BYTES = 64 * 1024  # The current record has four short fields.
+UNKNOWN = 1000  # Unknown objects read past in a publication's folder before only the needed ones are asked for.
+# What LanceDB lists itself, below the index folder, to open the table (0.42.1, seen on the wire).
+NATIVE_LISTINGS = ("__manifest/_versions", f"{TABLE}.lance/_versions")
 MALFORMED = (LookupError, TypeError, ValueError, AttributeError, RecursionError)  # From unexpected JSON shapes.
 
 
@@ -359,6 +362,11 @@ def _temporary() -> str:
     return str(base)
 
 
+def _broken(source_id: str) -> KnowflakeError:
+    return KnowflakeError("broken_preference", f"the published preferred capture of source {source_id!r} is missing or "
+                          "altered; the author can publish again. A search with history or of one capture may still work")
+
+
 def _unusable(why: str) -> KnowflakeError:
     return KnowflakeError("index_unavailable", f"the search index of the publication cannot be used: {why}. Known "
                           "citations still resolve; the author can publish again")
@@ -376,22 +384,47 @@ class _Searcher(_Reader):
         except KnowflakeError:
             raise KnowflakeError("publication_unavailable", self.NEEDS) from None
 
-    def check_index(self, root: str, files: dict[str, _File]) -> None:
-        """The index folder holds exactly the listed objects, each with its listed size. One with other bytes
-        of the same size is not noticed here."""
+    def listed(self, root: str, folder: str, limit: int) -> list[tuple[str, int]] | None:
+        """(path below `root`, size) of all objects in `folder`, or None if a key there is impossible or
+        there are more than `limit`."""
         self._in_time()
-        missing = {file.path: file.bytes for file in files.values()}
+        found = []
         try:
-            for path, size in self.entries(f"{root}/index"):
-                if missing.pop(f"index/{path}", None) != size:
-                    raise _unusable("it holds an altered or unknown object")
+            for path, size in self.entries(root + folder):
+                if len(found) == limit:
+                    return None
+                found.append((f"{folder}/{path}".lstrip("/"), size))
         except Unlisted as exc:
             if exc.problem == "denied":
-                raise KnowflakeError("access_denied", "the store refused to list the search index; a search needs "
+                raise KnowflakeError("access_denied", "the store refused to list the publication; a search needs "
                                      "ListBucket for the prefix as well as GetObject") from None
             if exc.problem == "foreign":
-                raise _unusable("it holds an unknown object") from None
+                return None
             self._refuse("failed")
+        return found
+
+    def check_preferences(self, root: str, objects: dict[str, _File],
+                          preferred: dict[str, list[_File]]) -> list[tuple[str, int]] | None:
+        """Every file of these preferred captures must be there with its listed size; `preferred` is by source
+        ID. Returns the listing of the index folder, which the same request answers."""
+        found = self.listed(root, "", len(objects) + UNKNOWN) if preferred else None
+        present = set(found or ())
+        for source_id, files in preferred.items():
+            # Unknown objects outside the index may prevent the listing, but never a search.
+            if any(self.file(root, file)[1] != "available" if found is None else (file.path, file.bytes) not in present
+                   for file in files):
+                raise _broken(source_id)
+        if found is None:
+            return self.listed(root, "/index", len(objects))
+        # The client drops the slash of the folder object `index/`.
+        return [(path, size) for path, size in found if path == "index" or path.startswith("index/")]
+
+    def check_index(self, listed: list[tuple[str, int]] | None, files: dict[str, _File]) -> None:
+        """The index folder holds exactly the listed objects, each with its listed size. One with other bytes
+        of the same size is not noticed here."""
+        missing = {file.path: file.bytes for file in files.values()}
+        if listed is None or any(missing.pop(path, None) != size for path, size in listed):
+            raise _unusable("it holds an altered or unknown object")
         if missing:
             raise _unusable("an object is missing")
 
@@ -403,7 +436,9 @@ class _Searcher(_Reader):
                 yield
             except (KnowflakeError, UnicodeEncodeError):
                 raise
-            except Exception:  # LanceDB tells the cause only in prose. Reading its objects here tells it reliably.
+            except Exception:  # LanceDB tells the cause only in prose. Repeating its requests tells it reliably.
+                for folder in NATIVE_LISTINGS:
+                    self.listed(root, f"/index/{folder}", len(files))
                 for file in files.values():
                     if (status := self.file(root, file)[1]) != "available":
                         raise _unusable(f"an object is {status}") from None
@@ -428,11 +463,17 @@ def _search(store: _Searcher, version: str | None, query: str, limit: int, show_
                        if source["preferred_capture_id"] is not None}
         if not set(preferences.items()) <= set(captures.values()):
             raise _damaged("a preferred capture is not part of it")
+        # As locally, a preference matters only to a search that follows it.
+        current = {} if history or capture_id is not None else preferences
+        preferred = {source["source_id"]: [objects[f"files/{item['path']}"] for item in (source["record"], *capture["files"])]
+                     for source in manifest["sources"] for capture in source["captures"]
+                     if current.get(source["source_id"]) == capture["capture_id"]}
     except KnowflakeError:
         raise
     except MALFORMED:
         raise _damaged("its manifest is malformed") from None
 
+    listed = store.check_preferences(root, objects, preferred)  # Before the index, as locally.
     table = manifest.get("table")
     if not isinstance(table, dict) or table.get("path") != f"index/{TABLE}.lance":
         raise _unusable("its description is malformed")
@@ -444,7 +485,7 @@ def _search(store: _Searcher, version: str | None, query: str, limit: int, show_
     if {path: (item["source_id"], item["capture_id"]) for path, item in inputs.items()} != captures:
         raise _unusable("it was built from other captures")
     files = {path: file for path, file in objects.items() if path.startswith("index/")}
-    store.check_index(root, files)
+    store.check_index(listed, files)
     index = store.open_index(root, files)
     with index.engine(""):
         count = index.table.count_rows()
@@ -463,7 +504,13 @@ def _search(store: _Searcher, version: str | None, query: str, limit: int, show_
                 raise _unusable("it names a passage outside the searched captures")
             concerned.setdefault(path, set()).add(match[3])
         for path, passages in concerned.items():
-            _fetch(store, root, manifest, objects, vault, path, passages, checked.validate)
+            try:
+                _fetch(store, root, manifest, objects, vault, path, passages, checked.validate)
+            except KnowflakeError as exc:
+                source = inputs[path]["source_id"]
+                if exc.code == "damaged_publication" and current.get(source) == inputs[path]["capture_id"]:
+                    raise _broken(source) from None
+                raise
         hits = search_hits(vault, rows, inputs, preferences, checked)
         warnings = miss_warnings(vault, list(concerned), checked) if not hits else ()
     return PublishedSearchResult(hits, warnings=warnings, backend=BACKEND, mode="hybrid" if encoder else "text",
@@ -472,7 +519,7 @@ def _search(store: _Searcher, version: str | None, query: str, limit: int, show_
 
 def _fetch(store: _Reader, root: str, manifest: dict, objects: dict[str, _File], vault: Path, path: str,
            passages: set[str], validate: Callable[[Path, bytes], object]) -> None:
-    """Put one capture with the CSV tables among these passages into `vault`, all checked by digest."""
+    """Put one capture with the CSV tables of these passages and rows into `vault`, all checked by digest."""
     folder = PurePosixPath(path).parent
     try:
         source_id, bound, _ = _cited(manifest, objects, folder.name)
@@ -491,13 +538,12 @@ def _fetch(store: _Reader, root: str, manifest: dict, objects: dict[str, _File],
         stored: Any = validate(vault / path, put("capture.md"))
         if stored is None or (stored.source_id, stored.capture_id) != (source_id, folder.name):
             raise _damaged("a capture names something else")
-        targets = {target["passage_id"]: target for target, _ in stored.targets()}
+        targets = {target["passage_id"]: table or target for target, table in stored.targets()}
         if not passages <= targets.keys():
             raise _unusable("it names a passage that its capture does not have")
-        for passage_id in sorted(passages):
-            target = targets[passage_id]
-            if target.get("kind") == "table" and "byte_range" not in target:
-                put(target["path"], target.get("sha256") or "")
+        for table in {id(targets[passage]): targets[passage] for passage in sorted(passages)}.values():
+            if table.get("kind") == "table" and "byte_range" not in table:
+                put(table["path"], table.get("sha256") or "")
     except KnowflakeError as exc:
         if exc.code == "damaged_capture" or exc.code.startswith("unreadable_"):
             raise _damaged("a capture does not match its own binding") from None

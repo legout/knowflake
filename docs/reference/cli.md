@@ -402,10 +402,17 @@ current publication afresh, stays within it and keeps nothing for the next call.
 
 ### What a search checks
 
-Records, preferences and the files behind each hit are checked against their digests, as
-for evidence. The index folder must hold exactly the published objects with their
-published sizes, and the table must have the published number of passages. Every hit
-must name a passage of a searched capture.
+Records and the files behind each hit are checked against their digests, as for evidence.
+For a hit on a table row, that includes its table. The index folder must hold exactly the
+published objects with their published sizes, and the table must have the published number
+of passages. Every hit must name a passage of a searched capture.
+
+One listing of the publication folder also shows whether the source record and every file
+of each preferred capture are there with their published size. If not, the search fails
+with `broken_preference`, also without a match and before any index error. `--history` and
+`--capture-id` skip this check, as in a local search. **A preferred capture altered
+without changing its size is noticed only if the search reads the altered file**;
+`evidence` always checks what it returns. Unknown objects outside the index folder are ignored.
 
 **An index object altered without changing its size may go unnoticed.** It can then
 hide a passage, or change the order, heading or snippet of a hit. A snippet is not
@@ -414,7 +421,7 @@ evidence: resolve the citation before you quote it.
 ### Search permissions and cost
 
 A search needs `GetObject` and `ListBucket` for the prefix, nothing else. It sends only
-`GET`, `HEAD` and, for the index folder of the selected publication, list requests.
+`GET`, `HEAD` and, for the folder of the selected publication, list requests.
 
 A search reads parts of the table, not all of it. Hybrid search is the exception: it
 compares all eligible vectors, about 1.5 KB per passage. Example with 4000 passages
@@ -428,12 +435,18 @@ of 60 words from 8 captures and an index of 8 MB:
 
 In this example the process needed about 200 MB of memory, or 800 MB with the model.
 
-Each capture with a hit adds two requests for its files. A miss limited with
+Each capture with a hit adds two requests for its files, and one for each table with a
+hit on it or its rows. A miss limited with
 `--source-id` or `--capture-id` fetches the searched captures for their warnings; any
 other miss fetches none.
 
-LanceDB repeats a failed read a few times. If reading still fails, the index objects
-are downloaded once to tell damage from a network failure. The
+Listing takes one request per 1000 objects. If the folder holds more than 1000 unknown
+objects, or a key that the client cannot name, only the index is listed and the files of
+the preferred captures are downloaded instead.
+
+LanceDB repeats a failed request a few times. If it still fails, its listings are repeated
+and the index objects are downloaded once, to tell denied access and damage from a network
+failure. The
 [time limits](#read-permissions) apply, except that a request for the index may still
 start after 20 minutes. If the process is killed, delete a leftover
 `knowflake-search-*` folder from the temporary directory.
@@ -446,6 +459,7 @@ The codes of [remote evidence](#remote-evidence-errors) that do not concern a ci
 | --- | --- |
 | `invalid_request` | Also: a refused option combination, `--remote` without `--passages`, or a model without `--mode hybrid`. |
 | `index_unavailable` | The index is missing, damaged or does not fit the publication, or has no vectors for a hybrid search. Known citations still resolve. |
+| `broken_preference` | A file of a preferred capture is missing or altered. The author can publish again; `--history` or `--capture-id` may still find other captures. |
 | `stale_index` | The index format, analyzer or vector recipe is not the one of this Knowflake version. The author must publish again. |
 | `model_unavailable`, `model_mismatch` | As for local [hybrid search](#hybrid-search). |
 | `access_denied` | Also: the store refused to list or read the index. |

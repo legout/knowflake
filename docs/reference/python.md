@@ -167,7 +167,8 @@ for `Bundle.search(..., passages=True, backend="lancedb")`, plus `bundle_id` and
 `publication_id`, also without a hit. It needs `knowflake[s3,lancedb]`, or
 `knowflake[s3,lancedb-hybrid]` with a `model` directory and `mode="hybrid"`, and
 permission to read and list. The [CLI reference](cli.md#remote-search) describes the
-checks, cost and error codes.
+checks, cost and error codes, such as `broken_preference` when a preferred capture
+is missing or altered.
 
 ## Sharing
 
