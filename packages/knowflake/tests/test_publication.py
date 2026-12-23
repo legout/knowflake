@@ -2,6 +2,7 @@
 
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -479,3 +480,368 @@ class PublicationTest(unittest.TestCase):
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout)["status"], "ok")
+
+
+OPTIONAL_PUBLICATION = all(importlib.util.find_spec(name) for name in ("obstore", "lancedb", "moto", "boto3"))
+
+
+class PublicationTargetOracleTest(unittest.TestCase):
+    def test_selected_fixture_has_three_publicly_resolvable_targets(self):
+        fixture = PublicationTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        bundle_id = json.loads((fixture.vault / "bundle.json").read_text())["bundle_id"]
+        prefix = f"knowflake://{bundle_id}/{fixture.a.capture_id}/p"
+        for number in (1, 2, 3):
+            self.assertEqual(fixture.bundle.resolve(f"{prefix}{number:06}").capture_id, fixture.a.capture_id)
+        with self.assertRaises(KnowflakeError):
+            fixture.bundle.resolve(f"{prefix}000004")
+
+
+@unittest.skipUnless(OPTIONAL_PUBLICATION, "publication tests need obstore, lancedb, moto and boto3")
+class S3HarnessTest(unittest.TestCase):
+    def test_wire_faults_and_iam_are_real(self):
+        from botocore.exceptions import ClientError, ConnectionClosedError
+        from s3_service import S3Service
+
+        service = S3Service()
+        self.addCleanup(service.close)
+        client, bucket = service.client, service.bucket
+        client.put_object(Bucket=bucket, Key="conditional", Body=b"first", IfNoneMatch="*")
+        with self.assertRaises(ClientError) as duplicate:
+            client.put_object(Bucket=bucket, Key="conditional", Body=b"second", IfNoneMatch="*")
+        self.assertEqual(duplicate.exception.response["ResponseMetadata"]["HTTPStatusCode"], 412)
+        self.assertEqual(client.get_object(Bucket=bucket, Key="conditional")["Body"].read(), b"first")
+        service.fault = lambda method, path: "drop" if method == "PUT" and path.endswith("/lost") else None
+        with self.assertRaises(ConnectionClosedError):
+            client.put_object(Bucket=bucket, Key="lost", Body=b"stored")
+        service.fault = None
+        self.assertEqual(client.get_object(Bucket=bucket, Key="lost")["Body"].read(), b"stored")
+        key, secret = service.enforce_read_only()
+        reader = service.client_for(key, secret)
+        self.assertEqual(reader.get_object(Bucket=bucket, Key="conditional")["Body"].read(), b"first")
+        with self.assertRaises(ClientError) as denied:
+            reader.put_object(Bucket=bucket, Key="denied", Body=b"denied")
+        self.assertEqual(denied.exception.response["ResponseMetadata"]["HTTPStatusCode"], 403)
+
+
+@unittest.skipUnless(OPTIONAL_PUBLICATION, "publication tests need obstore, lancedb, moto and boto3")
+class PublicationUploadTest(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+
+        from s3_service import S3Service
+
+        self.fixture = PublicationTest()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.f = self.fixture
+        self.service = S3Service()
+        self.addCleanup(self.service.close)
+        self.target = f"s3://{self.service.bucket}/manuals?endpoint={self.service.endpoint}"
+        self.selection = {"sources": {"manual": [self.f.a.capture_id]}}
+        env = patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "fixture-key", "AWS_SECRET_ACCESS_KEY": "fixture-secret",
+                                      "AWS_DEFAULT_REGION": "us-east-1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def fingerprint(self, selection=None, target=None, model=None):
+        return self.f.bundle.preview_publication(target or self.target, selection or self.selection,
+                                                 model=model).fingerprint
+
+    def publish(self, fingerprint, operation, *, selection=None, target=None, model=None):
+        return self.f.bundle.publish(target or self.target, selection or self.selection, model=model,
+                                     expect=fingerprint, operation_id=operation)
+
+    def operation(self):
+        import uuid
+        return str(uuid.uuid4())
+
+    def writes(self, start=0):
+        return [r for r in self.service.requests[start:] if r[0] in ("PUT", "POST", "DELETE", "PATCH")]
+
+    def objects(self):
+        return self.service.objects()
+
+    def assert_error(self, code, call):
+        with self.assertRaises(KnowflakeError) as caught:
+            call()
+        self.assertEqual(caught.exception.code, code)
+        return caught.exception
+
+    def assert_no_write(self, code, call):
+        start = len(self.service.requests)
+        error = self.assert_error(code, call)
+        self.assertEqual(self.writes(start), [])
+        return error
+
+    def cli(self, expect=None, operation=None, *, json_output=True, target=None, selection=None):
+        self.f.selection_file.write_text(json.dumps(selection or self.selection), encoding="utf-8")
+        args = ["knowflake", "--vault", str(self.f.vault), "publish", "--to", target or self.target,
+                "--selection", str(self.f.selection_file)]
+        if expect is not None:
+            args += ["--expect", expect]
+        if operation is not None:
+            args += ["--operation-id", operation]
+        if json_output:
+            args.append("--json")
+        return subprocess.run(args, capture_output=True, text=True, timeout=60)
+
+    def assert_disclosure(self, *, original=False, model=None, use_cli=False):
+        from types import SimpleNamespace
+
+        import lancedb
+
+        selection = {**self.selection, **({"originals": [self.f.shared]} if original else {})}
+        before = self.f.snapshot()
+        fingerprint, operation = self.fingerprint(selection, model=model), self.operation()
+        if use_cli:
+            run = self.cli(fingerprint, operation, selection=selection)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            result = SimpleNamespace(**json.loads(run.stdout))
+        else:
+            result = self.publish(fingerprint, operation, selection=selection, model=model)
+        self.assertEqual((result.status, result.operation_id, result.fingerprint), ("created", operation, fingerprint))
+        self.assertEqual(self.f.snapshot(), before)
+        objects = self.objects()
+        prefix = f"manuals/publications/{result.publication_id}/"
+        base = Path(self.f.a.path).parent
+        approved = ["sources/manual/source.json", self.f.a.path, f"{base}/capture.json",
+                    f"{base}/figure.png", f"{base}/limits.csv"]
+        if original:
+            approved.append(self.f.bundle.read(self.f.a.path).metadata["preserved_original"])
+        expected = {prefix + "files/" + path: (self.f.vault / path).read_bytes() for path in approved}
+        for key, data in expected.items():
+            self.assertEqual(objects[key], data)
+        index_keys = {k for k in objects if k.startswith(prefix + "index/")}
+        self.assertTrue(index_keys)
+        self.assertEqual(set(objects), set(expected) | index_keys |
+                         {"manuals/current.json", prefix + "manifest.json", prefix + "catalog.json"})
+        if original:
+            archived = objects[prefix + "files/" + approved[-1]]
+            self.assertEqual(hashlib.sha256(archived).hexdigest(), self.f.shared)
+        else:
+            self.assertNotIn((self.f.root / "shared.txt").read_bytes(), objects.values())
+        for marker in ("OmittedSecretText", "OmittedSecretTitle", self.f.omitted.capture_id,
+                       "UnselectedSecretText", "UnselectedSecretTitle", self.f.unselected.capture_id,
+                       "PrivateSecretText", str(self.f.root), "fixture-key", "fixture-secret"):
+            needle = marker.encode()
+            for key, data in objects.items():
+                self.assertNotIn(needle, key.encode())
+                self.assertNotIn(needle, data)
+            self.assertNotIn(marker, repr(self.service.requests))
+        index = self.f.root / "downloaded-index"
+        for key in index_keys:
+            path = index / key.removeprefix(prefix + "index/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(objects[key])
+        tables = list(index.rglob("*.lance"))
+        self.assertEqual(len(tables), 1)
+        table = lancedb.connect(str(tables[0].parent)).open_table(tables[0].stem)
+        rows = table.to_arrow().to_pylist()
+        bundle = result.bundle_id
+        citations = {f"knowflake://{bundle}/{self.f.a.capture_id}/p{i:06}" for i in (1, 2, 3)}
+        for citation in citations:
+            self.assertEqual(self.f.bundle.resolve(citation).capture_id, self.f.a.capture_id)
+        with self.assertRaises(KnowflakeError):
+            self.f.bundle.resolve(f"knowflake://{bundle}/{self.f.a.capture_id}/p000004")
+        self.assertEqual({row["citation"] for row in rows}, citations)
+        self.assertEqual(len(rows), len(citations))
+        if model:
+            self.assertTrue(all(len(row["vector"]) == 384 for row in rows))
+
+    def test_exact_disclosure_and_approved_original(self):
+        self.assert_disclosure()
+        # A separate destination shows the default did not imply permission for the archive.
+        from s3_service import S3Service
+        other = S3Service()
+        self.addCleanup(other.close)
+        self.service = other
+        self.target = f"s3://{other.bucket}/manuals?endpoint={other.endpoint}"
+        self.assert_disclosure(original=True, use_cli=True)
+
+    @unittest.skipUnless(os.environ.get("KNOWFLAKE_TEST_E5_DIR"), "local E5 model not supplied")
+    def test_hybrid_disclosure_has_the_same_rows_and_vectors(self):
+        self.assert_disclosure(model=os.environ["KNOWFLAKE_TEST_E5_DIR"])
+
+    def test_confirmation_is_bound_and_missing_inputs_are_invalid(self):
+        original = self.fingerprint()
+        operation = self.operation()
+        self.f.bundle.verify(self.f.a.path, by="agent:synthetic")
+        self.assert_no_write("preview_changed", lambda: self.publish(original, operation))
+        current = self.fingerprint()
+        changed_selection = {"sources": {"manual": [self.f.a.capture_id, self.f.omitted.capture_id]}}
+        self.assert_no_write("preview_changed", lambda: self.publish(current, operation, selection=changed_selection))
+        self.assert_no_write("preview_changed", lambda: self.publish(current, operation,
+                                                                      target=self.target.replace("/manuals?", "/other?")))
+        self.f.bundle.promote(self.f.omitted.capture_id)
+        self.assert_no_write("preview_changed", lambda: self.publish(current, operation, selection=changed_selection))
+        if os.environ.get("KNOWFLAKE_TEST_E5_DIR"):
+            self.f.bundle.promote(self.f.a.capture_id)
+            current = self.fingerprint()
+            self.assert_no_write("preview_changed", lambda: self.publish(current, operation,
+                            model=os.environ["KNOWFLAKE_TEST_E5_DIR"]))
+        for expect, op in ((None, operation), (current, None)):
+            start = len(self.service.requests)
+            run = self.cli(expect, op)
+            self.assertEqual((run.returncode, json.loads(run.stdout)["code"]), (1, "invalid_request"))
+            self.assertEqual(self.writes(start), [])
+
+    def test_commit_is_immutable_and_creates_are_conditional(self):
+        first_op = self.operation()
+        first = self.publish(self.fingerprint(), first_op)
+        first_writes = self.writes()
+        first_end = len(self.service.requests)
+        first_objects = self.objects()
+        self.assertTrue(first_writes)
+        self.assertTrue(all(r[2].get("if-none-match") == "*" for r in first_writes if r[0] == "PUT"))
+        selection = {"sources": {"manual": [self.f.a.capture_id, self.f.omitted.capture_id]}}
+        self.f.bundle.promote(self.f.omitted.capture_id)
+        before = self.f.snapshot()
+        second_op = self.operation()
+        second = self.publish(self.fingerprint(selection), second_op, selection=selection)
+        self.assertEqual((first.status, second.status), ("created", "created"))
+        self.assertNotEqual(first.publication_id, second.publication_id)
+        after = self.objects()
+        self.assertEqual(self.f.snapshot(), before)
+        self.assertNotEqual(first_objects["manuals/current.json"], after["manuals/current.json"])
+        for key, value in first_objects.items():
+            if key != "manuals/current.json":
+                self.assertEqual(after[key], value)
+        catalog = after[f"manuals/publications/{second.publication_id}/catalog.json"].decode()
+        for value in (first.publication_id, second.publication_id, first_op, second_op):
+            self.assertIn(value, catalog)
+        second_writes = [r for r in self.writes(first_end) if r[0] == "PUT"]
+        for _, path, conditions in second_writes:
+            if not path.endswith("/current.json"):
+                self.assertEqual(conditions.get("if-none-match"), "*")
+
+    def test_interruptions_do_not_switch_and_same_operation_retries(self):
+        for later, cut_at in ((False, "files/"), (False, "current.json"),
+                              (True, "files/"), (True, "current.json")):
+            with self.subTest(later=later, cut_at=cut_at):
+                from s3_service import S3Service
+                service = S3Service()
+                self.addCleanup(service.close)
+                self.service = service
+                self.target = f"s3://{service.bucket}/manuals?endpoint={service.endpoint}"
+                if later:
+                    self.publish(self.fingerprint(), self.operation())
+                previous = self.objects().get("manuals/current.json")
+                op, fingerprint = self.operation(), self.fingerprint()
+                before = self.f.snapshot()
+                hit = []
+                def fail(method, path, cut_at=cut_at, hit=hit):
+                    if method == "PUT" and cut_at in path and not hit:
+                        hit.append(path)
+                        return "fail"
+                    return None
+                service.fault = fail
+                self.assert_error("publication_incomplete", lambda fingerprint=fingerprint, op=op: self.publish(fingerprint, op))
+                self.assertTrue(hit)
+                service.fault = None
+                self.assertEqual(self.objects().get("manuals/current.json"), previous)
+                self.assertEqual(self.f.snapshot(), before)
+                result = self.publish(fingerprint, op)
+                self.assertEqual(result.status, "created")
+                catalog = self.objects()[f"manuals/publications/{result.publication_id}/catalog.json"].decode()
+                self.assertEqual(catalog.count(op), 1)
+                self.assertEqual(self.f.snapshot(), before)
+
+    def test_lost_ack_retry_never_rolls_back_newer_publication(self):
+        hit = []
+        def drop(method, path):
+            if method == "PUT" and path.endswith("/current.json") and not hit:
+                hit.append(path)
+                return "drop"
+            return None
+        self.service.fault = drop
+        op, fingerprint = self.operation(), self.fingerprint()
+        try:
+            first = self.publish(fingerprint, op)
+            self.assertEqual(first.status, "created")
+            first_id = first.publication_id
+        except KnowflakeError as error:
+            self.assertEqual(error.code, "publication_incomplete")
+            first_id = None
+        self.assertTrue(hit)
+        self.service.fault = None
+        first_objects = self.objects()
+        self.assertIn("manuals/current.json", first_objects)
+        next_result = self.publish(self.fingerprint(), self.operation())
+        current = self.objects()["manuals/current.json"]
+        self.f.bundle.verify(self.f.a.path, by="agent:synthetic")
+        start = len(self.service.requests)
+        retried = self.publish(fingerprint, op)
+        self.assertEqual(retried.status, "reused")
+        if first_id is not None:
+            self.assertEqual(retried.publication_id, first_id)
+        self.assertNotEqual(retried.publication_id, next_result.publication_id)
+        self.assertIn(retried.publication_id, first_objects["manuals/current.json"].decode())
+        self.assertEqual(self.writes(start), [])
+        self.assertEqual(self.objects()["manuals/current.json"], current)
+
+    def test_refusals_do_not_write_or_redirect(self):
+        from unittest.mock import patch
+
+        from s3_service import S3Service
+
+        op, fingerprint = self.operation(), self.fingerprint()
+        self.publish(fingerprint, op)
+        other = {**self.selection, "originals": [self.f.shared]}
+        self.assert_no_write("operation_conflict", lambda: self.publish(self.fingerprint(other), op, selection=other))
+        foreign = self.f.root / "foreign"
+        other_bundle = cast(Any, Bundle.init(foreign))
+        capture = other_bundle.ingest(text="Foreign evidence", title="Foreign", source_id="foreign")
+        foreign_selection = {"sources": {"foreign": [capture.capture_id]}}
+        foreign_fingerprint = other_bundle.preview_publication(self.target, foreign_selection).fingerprint
+        self.assert_no_write("destination_conflict", lambda: other_bundle.publish(
+            self.target, foreign_selection, expect=foreign_fingerprint, operation_id=self.operation()))
+        self.service.client.put_object(Bucket=self.service.bucket, Key="foreign/current.json", Body=b"foreign")
+        target = self.target.replace("/manuals?", "/foreign?")
+        self.assert_no_write("destination_conflict", lambda: self.publish(self.fingerprint(target=target),
+                                                                          self.operation(), target=target))
+        with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": ""}):
+            self.assert_no_write("credentials_unavailable", lambda: self.publish(fingerprint, self.operation()))
+        listener = S3Service()
+        self.addCleanup(listener.close)
+        listener.requests.clear()
+        with patch.dict(os.environ, {"AWS_ENDPOINT_URL_S3": listener.endpoint}):
+            self.assert_no_write("invalid_environment", lambda: self.publish(fingerprint, self.operation()))
+        self.assertEqual(listener.requests, [])
+        stopped = S3Service()
+        target = f"s3://{stopped.bucket}/manuals?endpoint={stopped.endpoint}"
+        stopped.close()
+        self.assert_no_write("publication_unavailable", lambda: self.publish(self.fingerprint(target=target),
+                                                                               self.operation(), target=target))
+        before = self.objects()
+        key, secret = self.service.enforce_read_only()
+        denied = self.service.client_for(key, secret)
+        from botocore.exceptions import ClientError
+        with self.assertRaises(ClientError) as caught:
+            denied.put_object(Bucket=self.service.bucket, Key="denial-probe", Body=b"no")
+        self.assertEqual(caught.exception.response["ResponseMetadata"]["HTTPStatusCode"], 403)
+        self.service.client = denied
+        start = len(self.service.requests)
+        with patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret}):
+            self.assert_error("access_denied", lambda: self.publish(fingerprint, self.operation()))
+        writes = self.writes(start)
+        self.assertLessEqual(len(writes), 1)
+        self.assertTrue(all(request[0] == "PUT" for request in writes))
+        self.assertEqual(self.objects(), before)
+
+    def test_error_output_redacts_paths_and_credentials(self):
+        self.service.client.put_object(Bucket=self.service.bucket, Key="manuals/current.json", Body=b"{}")
+        self.service.fault = lambda method, path: "echo" if method == "GET" else None
+        fingerprint = self.fingerprint()
+        error = self.assert_error("access_denied", lambda: self.publish(fingerprint, self.operation()))
+        outputs = [str(error), repr(error)]
+        for json_output in (False, True):
+            run = self.cli(fingerprint, self.operation(), json_output=json_output)
+            self.assertEqual(run.returncode, 1)
+            if json_output:
+                self.assertEqual(json.loads(run.stdout)["code"], "access_denied")
+            outputs += [run.stdout, run.stderr]
+        for value in outputs:
+            for marker in ("fixture-key", "fixture-secret", str(self.f.root)):
+                self.assertNotIn(marker, value)

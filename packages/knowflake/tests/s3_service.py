@@ -1,0 +1,90 @@
+"""Loopback S3 fixture: Moto storage, independent boto3 client, and wire faults."""
+
+import json
+import socket
+import threading
+import uuid
+from collections.abc import Callable
+from urllib.parse import unquote
+
+import boto3
+import moto.settings
+from botocore.config import Config
+from moto.moto_server.werkzeug_app import (
+    DomainDispatcherApplication,
+    create_backend_app,
+)
+from werkzeug.serving import make_server
+
+
+class S3Service:
+    def __init__(self):
+        self.requests = []
+        self.fault: Callable[[str, str], str | None] | None = None
+        self.app = DomainDispatcherApplication(create_backend_app)
+        self.server = make_server("127.0.0.1", 0, self._record, threaded=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
+        self.bucket = "publication-" + uuid.uuid4().hex
+        self.client = self.client_for("fixture-key", "fixture-secret")
+        self.client.create_bucket(Bucket=self.bucket)
+        self.requests.clear()
+
+    def client_for(self, key, secret, service="s3"):
+        return boto3.client(service, endpoint_url=self.endpoint, region_name="us-east-1",
+                            aws_access_key_id=key, aws_secret_access_key=secret,
+                            config=Config(retries={"max_attempts": 0}, s3={"addressing_style": "path"}))
+
+    def _record(self, environ, start_response):
+        method = environ["REQUEST_METHOD"]
+        path = unquote(environ["PATH_INFO"])
+        conditions = {name: environ[key] for name, key in
+                      (("if-match", "HTTP_IF_MATCH"), ("if-none-match", "HTTP_IF_NONE_MATCH")) if key in environ}
+        self.requests.append((method, path, conditions))
+        action = self.fault(method, path) if self.fault else None
+        if action in ("fail", "echo"):
+            body = b"<Error><Code>AccessDenied</Code><Message>fixture-key</Message></Error>" if action == "echo" else b"failure"
+            start_response("403 Forbidden" if action == "echo" else "500 Internal Server Error", [("Content-Length", str(len(body)))])
+            return [body]
+        if action == "cut":
+            environ["wsgi.input"].read(min(32, int(environ.get("CONTENT_LENGTH") or 0)))
+            environ["werkzeug.socket"].shutdown(socket.SHUT_RDWR)
+            raise ConnectionAbortedError("injected upload cut")
+        if action == "drop":
+            response = self.app(environ, lambda status, headers, exc_info=None: None)
+            try:
+                list(response)
+            finally:
+                if hasattr(response, "close"):
+                    response.close()
+            environ["werkzeug.socket"].shutdown(socket.SHUT_RDWR)
+            raise ConnectionAbortedError("injected lost response")
+        return self.app(environ, start_response)
+
+    def objects(self):
+        result = {}
+        pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket)
+        for page in pages:
+            for item in page.get("Contents", []):
+                key = item["Key"]
+                result[key] = self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+        return result
+
+    def enforce_read_only(self):
+        iam = self.client_for("fixture-key", "fixture-secret", "iam")
+        user = "reader-" + uuid.uuid4().hex
+        iam.create_user(UserName=user)
+        key = iam.create_access_key(UserName=user)["AccessKey"]
+        iam.put_user_policy(UserName=user, PolicyName="read-only", PolicyDocument=json.dumps({
+            "Version": "2012-10-17", "Statement": [
+                {"Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": "*"},
+                {"Effect": "Deny", "Action": "s3:PutObject", "Resource": "*"}]}))
+        moto.settings.INITIAL_NO_AUTH_ACTION_COUNT = 0
+        return key["AccessKeyId"], key["SecretAccessKey"]
+
+    def close(self):
+        moto.settings.INITIAL_NO_AUTH_ACTION_COUNT = float("inf")
+        self.server.shutdown()
+        self.thread.join(timeout=10)
+        self.server.server_close()
