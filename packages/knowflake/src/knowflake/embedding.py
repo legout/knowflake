@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
@@ -38,13 +39,14 @@ class LocalE5:
     def __init__(self, directory: str | Path):
         tokenizer = _verified(Path(directory), TOKENIZER)
         weights = _verified(Path(directory), WEIGHTS)
+        os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")  # importing onnxruntime would try the network
         try:
             import numpy
             import onnxruntime
             from tokenizers import Tokenizer
         except ImportError:
             raise KnowflakeError("model_unavailable", "hybrid search needs the optional packages of "
-                                 "knowflake[sqlite-hybrid]") from None
+                                 "knowflake[sqlite-hybrid] or knowflake[lancedb-hybrid]") from None
         self._numpy = numpy
         try:
             self._tokenizer = Tokenizer.from_str(tokenizer.decode("utf-8"))

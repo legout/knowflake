@@ -1,5 +1,6 @@
 """Independent public-surface checks for the optional local SQLite search."""
 
+import importlib.util
 import json
 import os
 import shutil
@@ -14,6 +15,8 @@ from knowflake import Bundle, KnowflakeError
 
 
 class SQLiteRetrievalTest(unittest.TestCase):
+    backend = "sqlite"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -27,7 +30,7 @@ class SQLiteRetrievalTest(unittest.TestCase):
                               capture_output=True, text=True, check=check)
 
     def search(self, query, **kwargs):
-        return self.bundle.search(query, passages=True, backend="sqlite", **kwargs)
+        return self.bundle.search(query, passages=True, backend=self.backend, **kwargs)
 
     def mapped_capture(self, edition, text, page):
         original = self.root / (edition + ".txt")
@@ -42,7 +45,7 @@ class SQLiteRetrievalTest(unittest.TestCase):
         a = self.mapped_capture("A", "Memory limit 100 kB", 28)
         b = self.mapped_capture("B", "Memory limit 150 kB", 26)
         self.bundle.promote(a.capture_id)
-        self.bundle.refresh_search(backend="sqlite")
+        self.bundle.refresh_search(backend=self.backend)
         hit, = self.search("Memory", source_id="manual").hits
         saved = hit.citation
         self.assertEqual(self.bundle.resolve(saved).text, "Memory limit 100 kB")
@@ -56,7 +59,7 @@ class SQLiteRetrievalTest(unittest.TestCase):
                          {a.capture_id, b.capture_id})
         self.assertEqual([h.capture_id for h in self.search("Memory", capture_id=a.capture_id).hits], [a.capture_id])
         self.assertEqual(self.search("Memory", capture_id=a.capture_id, source_id="other").hits, [])
-        cli = json.loads(self.cli("search", "Memory", "--passages", "--backend", "sqlite",
+        cli = json.loads(self.cli("search", "Memory", "--passages", "--backend", self.backend,
                                    "--source-id", "manual", "--json").stdout)
         self.assertEqual([h["citation"] for h in cli["hits"]], [current.citation])
         resolved = json.loads(self.cli("evidence", saved, "--json").stdout)
@@ -65,16 +68,16 @@ class SQLiteRetrievalTest(unittest.TestCase):
 
     def test_added_changed_and_removed_inputs_require_refresh(self):
         a = self.bundle.ingest(text="Memory original", title="Manual", source_id="manual")
-        self.bundle.refresh_search(backend="sqlite")
+        self.bundle.refresh_search(backend=self.backend)
         c = self.bundle.ingest(text="Memory newly added", title="Another", source_id="another")
         self.assertEqual([h.capture_id for h in self.bundle.search("Memory", passages=True, capture_id=c.capture_id).hits],
                          [c.capture_id])
         with self.assertRaises(KnowflakeError) as stale:
             self.search("Memory")
         self.assertEqual(stale.exception.code, "stale_index")
-        failed = self.cli("search", "Memory", "--passages", "--backend", "sqlite", "--json", check=False)
+        failed = self.cli("search", "Memory", "--passages", "--backend", self.backend, "--json", check=False)
         self.assertEqual((failed.returncode, json.loads(failed.stdout)["code"]), (1, "stale_index"))
-        self.cli("index", "--backend", "sqlite", "--json")
+        self.cli("index", "--backend", self.backend, "--json")
         self.assertEqual({h.capture_id for h in self.search("Memory").hits}, {a.capture_id, c.capture_id})
         capture = self.vault / c.path
         original = capture.read_bytes()
@@ -86,26 +89,26 @@ class SQLiteRetrievalTest(unittest.TestCase):
         with self.assertRaises(KnowflakeError) as stale:
             self.search("Memory")
         self.assertEqual(stale.exception.code, "stale_index")
-        self.bundle.refresh_search(backend="sqlite")
+        self.bundle.refresh_search(backend=self.backend)
         self.assertEqual([h.capture_id for h in self.search("Memory").hits], [a.capture_id])
-        self.bundle.refresh_search(backend="sqlite")
+        self.bundle.refresh_search(backend=self.backend)
         self.assertEqual([h.capture_id for h in self.search("Memory").hits], [a.capture_id])
 
     def test_failed_refresh_leaves_prior_complete_build_after_reopen(self):
         a = self.bundle.ingest(text="Memory original", title="Manual", source_id="manual")
-        self.bundle.refresh_search(backend="sqlite")
+        self.bundle.refresh_search(backend=self.backend)
         saved, = self.search("Memory").hits
         capture = self.vault / a.path
         original = capture.read_bytes()
         capture.write_bytes(original + b"\ndamaged")
         with self.assertRaises((KnowflakeError, ValueError)):
-            self.bundle.refresh_search(backend="sqlite")
+            self.bundle.refresh_search(backend=self.backend)
         capture.write_bytes(original)
         reopened = cast(Any, Bundle(self.vault))
-        self.assertEqual([h.citation for h in reopened.search("Memory", passages=True, backend="sqlite").hits],
+        self.assertEqual([h.citation for h in reopened.search("Memory", passages=True, backend=self.backend).hits],
                          [saved.citation])
-        reopened.refresh_search(backend="sqlite")
-        self.assertEqual([h.citation for h in reopened.search("Memory", passages=True, backend="sqlite").hits],
+        reopened.refresh_search(backend=self.backend)
+        self.assertEqual([h.citation for h in reopened.search("Memory", passages=True, backend=self.backend).hits],
                          [saved.citation])
 
     def test_scope_rows_warnings_literals_and_read_only_search(self):
@@ -117,7 +120,7 @@ class SQLiteRetrievalTest(unittest.TestCase):
         private = self.vault / "personal" / "note.md"
         private.parent.mkdir(exist_ok=True)
         private.write_text("storage private", encoding="utf-8")
-        self.bundle.refresh_search(backend="sqlite")
+        self.bundle.refresh_search(backend=self.backend)
         before = {p.relative_to(self.vault): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()}
         hits = self.search("storage", source_id="selected", limit=5).hits
         self.assertTrue(hits)
@@ -131,9 +134,9 @@ class SQLiteRetrievalTest(unittest.TestCase):
         miss = self.search("no-such-token", source_id="selected")
         self.assertEqual(miss.hits, [])
         self.assertIn("excerpt: coverage of the source is partial", miss.warnings)
-        self.cli("search", "storage", "--passages", "--backend", "sqlite", "--json")
-        plain = self.cli("search", "no-such-token", "--passages", "--backend", "sqlite", check=False)
-        structured = self.cli("search", "no-such-token", "--passages", "--backend", "sqlite", "--json", check=False)
+        self.cli("search", "storage", "--passages", "--backend", self.backend, "--json")
+        plain = self.cli("search", "no-such-token", "--passages", "--backend", self.backend, check=False)
+        structured = self.cli("search", "no-such-token", "--passages", "--backend", self.backend, "--json", check=False)
         self.assertEqual(plain.returncode, 1)
         self.assertEqual((structured.returncode, json.loads(structured.stdout)["hits"]), (0, []))
         self.assertEqual({p.relative_to(self.vault): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()}, before)
@@ -142,12 +145,12 @@ class SQLiteRetrievalTest(unittest.TestCase):
         a = self.bundle.ingest(text="Memory original", title="Manual", source_id="manual", edition="A")
         b = self.bundle.ingest(text="Memory revised", title="Manual", source_id="manual", edition="B")
         self.bundle.promote(b.capture_id)
-        self.bundle.refresh_search(backend="sqlite")
+        self.bundle.refresh_search(backend=self.backend)
         shutil.rmtree((self.vault / b.path).parent)
         with self.assertRaises(KnowflakeError) as broken:
             self.search("no-such-token", source_id="manual")
         self.assertEqual(broken.exception.code, "broken_preference")
-        failed = self.cli("search", "no-such-token", "--passages", "--backend", "sqlite",
+        failed = self.cli("search", "no-such-token", "--passages", "--backend", self.backend,
                           "--source-id", "manual", "--json", check=False)
         self.assertEqual((failed.returncode, json.loads(failed.stdout)["code"]), (1, "broken_preference"))
         # Explicit and historical selection do not require the missing preference.
@@ -160,6 +163,7 @@ class SQLiteRetrievalTest(unittest.TestCase):
 class SQLiteHybridRetrievalTest(unittest.TestCase):
     """Independent E5/cosine oracle; no optional imports during test discovery."""
 
+    backend = "sqlite"
     root: Path
     vault: Path
     bundle: Any
@@ -178,7 +182,7 @@ class SQLiteHybridRetrievalTest(unittest.TestCase):
             "orchard apples and pears", "orchard diesel engine", "orchard storage temperature"]
         self.bundle.ingest(text="\n\n".join(passages), title="Selected", source_id="selected")
         self.bundle.ingest(text="\n\n".join(["orchard"] * 30), title="Excluded", source_id="excluded")
-        self.bundle.refresh_search(backend="sqlite")
+        self.bundle.refresh_search(backend=self.backend)
         lexical = self.search("orchard", source_id="selected", limit=100).hits
         self.assertEqual(len(lexical), 33)
         self.assertEqual(len({h.citation for h in lexical}), 33)
@@ -210,7 +214,7 @@ class SQLiteHybridRetrievalTest(unittest.TestCase):
         self.assertEqual(len({float(scores[i]) for i in range(len(lexical))
                               if self.bundle.resolve(lexical[i].citation).text == repeated}), 1)
 
-        self.bundle.refresh_search(backend="sqlite", model=model)
+        self.bundle.refresh_search(backend=self.backend, model=model)
         for limit in (5, 28):
             budget = max(25, limit)
             lex_ranks = {h.citation: i + 1 for i, h in enumerate(lexical[:budget])}
@@ -223,7 +227,7 @@ class SQLiteHybridRetrievalTest(unittest.TestCase):
             actual = self.search("orchard", source_id="selected", mode="hybrid", model=model, limit=limit).hits
             self.assertEqual([h.citation for h in actual], expected)
             self.assertTrue(all(h.source_id == "selected" for h in actual))
-        cli = json.loads(self.cli("search", "orchard", "--passages", "--backend", "sqlite", "--mode", "hybrid",
+        cli = json.loads(self.cli("search", "orchard", "--passages", "--backend", self.backend, "--mode", "hybrid",
                                    "--model", str(model), "--source-id", "selected", "--limit", "28", "--json").stdout)
         self.assertEqual([h["citation"] for h in cli["hits"]], expected)
 
@@ -232,7 +236,7 @@ class SQLiteHybridRetrievalTest(unittest.TestCase):
         exact = "A part identified as 102-IN-38 is used in the memory module"
         self.bundle.ingest(text="\n\n".join(["102_IN_38", "E0257.1", "X/E0257", exact, "Memory module"]),
                            title="Parts", source_id="parts")
-        self.cli("index", "--backend", "sqlite", "--model", str(model), "--json")
+        self.cli("index", "--backend", self.backend, "--model", str(model), "--json")
         for query in ("E0257", "16#8382"):
             self.assertEqual(self.search(query, mode="hybrid", model=model).hits, [])
         identifier = self.search("102-IN-38", mode="hybrid", model=model, limit=30).hits
@@ -245,7 +249,7 @@ class SQLiteHybridRetrievalTest(unittest.TestCase):
 
     def test_missing_and_incompatible_models_do_not_break_text(self):
         self.bundle.ingest(text="Memory module", title="Manual", source_id="manual")
-        self.bundle.refresh_search(backend="sqlite", model=Path(os.environ["KNOWFLAKE_TEST_E5_DIR"]))
+        self.bundle.refresh_search(backend=self.backend, model=Path(os.environ["KNOWFLAKE_TEST_E5_DIR"]))
         missing = self.root / "missing-model"
         incompatible = self.root / "incompatible-model"
         incompatible.mkdir()
@@ -259,7 +263,7 @@ class SQLiteHybridRetrievalTest(unittest.TestCase):
 
     def test_cli_missing_and_incompatible_models_do_not_break_text(self):
         self.bundle.ingest(text="Memory module", title="Manual", source_id="manual")
-        self.bundle.refresh_search(backend="sqlite", model=Path(os.environ["KNOWFLAKE_TEST_E5_DIR"]))
+        self.bundle.refresh_search(backend=self.backend, model=Path(os.environ["KNOWFLAKE_TEST_E5_DIR"]))
         missing = self.root / "missing-model"
         incompatible = self.root / "incompatible-model"
         incompatible.mkdir()
@@ -267,10 +271,120 @@ class SQLiteHybridRetrievalTest(unittest.TestCase):
         for model in (missing, incompatible):
             with self.subTest(model=model.name):
                 self.assertEqual(len(self.search("Memory").hits), 1)
-                cli = self.cli("search", "Memory", "--passages", "--backend", "sqlite", "--mode", "hybrid",
+                cli = self.cli("search", "Memory", "--passages", "--backend", self.backend, "--mode", "hybrid",
                                "--model", str(model), "--json", check=False)
                 self.assertEqual(cli.returncode, 1)
                 self.assertIn(json.loads(cli.stdout)["code"], {"model_unavailable", "model_mismatch"})
+
+    def test_hybrid_leaves_no_telemetry_state(self):
+        model = os.environ["KNOWFLAKE_TEST_E5_DIR"]
+        self.bundle.ingest(text="Memory module", title="Manual", source_id="manual")
+        home = self.root / "home"
+        home.mkdir()
+        # Nothing else is inherited: ONNX Runtime also stays silent when it sees a CI variable.
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache")}
+        for args in (("index", "--backend", self.backend, "--model", model),
+                     ("search", "Memory", "--passages", "--backend", self.backend, "--mode", "hybrid",
+                      "--model", model, "--json")):
+            result = subprocess.run(["knowflake", "--vault", str(self.vault), *args],
+                                    capture_output=True, text=True, check=True, env=env)
+        self.assertEqual(len(json.loads(result.stdout)["hits"]), 1)
+        self.assertEqual([str(p.relative_to(home)) for p in home.rglob("*") if p.is_file()], [])
+
+
+@unittest.skipUnless(importlib.util.find_spec("lancedb"), "install lancedb to exercise the LanceDB backend")
+class LanceDBRetrievalTest(SQLiteRetrievalTest):
+    backend = "lancedb"
+
+    def test_explicit_backend_errors_and_text_metadata(self):
+        self.bundle.ingest(text="Memory module", title="Manual", source_id="manual")
+        self.bundle.refresh_search(backend="sqlite")
+        with self.assertRaises(KnowflakeError) as missing:
+            self.search("Memory")
+        self.assertEqual(missing.exception.code, "index_unavailable")
+        failed = self.cli("search", "Memory", "--passages", "--backend", self.backend, "--json", check=False)
+        self.assertEqual((failed.returncode, json.loads(failed.stdout)["code"]), (1, "index_unavailable"))
+        self.cli("index", "--backend", self.backend, "--json")
+        reopened = cast(Any, Bundle(self.vault))
+        result = reopened.search("Memory", passages=True, backend=self.backend)
+        self.assertEqual((result.backend, result.mode), ("lancedb", "text"))
+        self.assertTrue(result.analyzer)
+        self.assertEqual(len(result.hits), 1)
+        cli = json.loads(self.cli("search", "Memory", "--passages", "--backend", self.backend, "--json").stdout)
+        self.assertEqual((cli["backend"], cli["mode"]), ("lancedb", "text"))
+        self.assertTrue(cli["analyzer"])
+        with self.assertRaises(KnowflakeError) as invalid:
+            reopened.search("Memory", passages=True, backend=self.backend, raw=True)
+        self.assertEqual(invalid.exception.code, "invalid_request")
+        failed = self.cli("search", "Memory", "--passages", "--backend", self.backend, "--fts", "--json", check=False)
+        self.assertEqual((failed.returncode, json.loads(failed.stdout)["code"]), (1, "invalid_request"))
+
+    def test_unpreferred_source_keeps_all_captures_before_limit(self):
+        a = self.bundle.ingest(text="Memory alpha", title="M", source_id="m", edition="A", scope="excerpt")
+        b = self.bundle.ingest(text="Memory beta", title="M", source_id="m", edition="B", scope="excerpt")
+        self.bundle.ingest(text="\n\n".join(["Memory Memory Memory"] * 40), title="Other", source_id="other")
+        self.assertIsNone(self.bundle.source("m").preferred_capture_id)
+        self.bundle.refresh_search(backend=self.backend)
+        result = self.search("Memory", source_id="m", limit=2)
+        self.assertEqual({h.capture_id for h in result.hits}, {a.capture_id, b.capture_id})
+
+    def test_text_does_not_consult_core_index(self):
+        self.bundle.ingest(text="Memory module", title="Manual", source_id="manual")
+        self.bundle.refresh_search(backend=self.backend)
+        (self.vault / "index.db").write_bytes(b"not a sqlite database")
+        reopened = cast(Any, Bundle(self.vault))
+        hits = reopened.search("Memory", passages=True, backend=self.backend).hits
+        self.assertEqual([reopened.resolve(h.citation).text for h in hits], ["Memory module"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("lancedb"), "install lancedb to exercise the LanceDB backend")
+class LanceDBHybridRetrievalTest(SQLiteHybridRetrievalTest):
+    backend = "lancedb"
+
+    def test_unpreferred_scope_before_both_limits(self):
+        model = Path(os.environ["KNOWFLAKE_TEST_E5_DIR"])
+        a = self.bundle.ingest(text="Memory alpha", title="M", source_id="m", edition="A", scope="excerpt")
+        b = self.bundle.ingest(text="Memory beta", title="M", source_id="m", edition="B", scope="excerpt")
+        self.bundle.ingest(text="\n\n".join(["Memory Memory Memory"] * 40), title="Other", source_id="other")
+        self.assertIsNone(self.bundle.source("m").preferred_capture_id)
+        self.bundle.refresh_search(backend=self.backend, model=model)
+        result = self.search("Memory", source_id="m", mode="hybrid", model=model, limit=2)
+        self.assertEqual({h.capture_id for h in result.hits}, {a.capture_id, b.capture_id})
+
+    def test_preference_and_capture_before_both_limits(self):
+        model = Path(os.environ["KNOWFLAKE_TEST_E5_DIR"])
+        old = self.bundle.ingest(text="\n\n".join(["Memory Memory Memory"] * 40),
+                                 title="M", source_id="m", edition="A")
+        new = self.bundle.ingest(text="Memory revised", title="M", source_id="m", edition="B")
+        self.bundle.promote(new.capture_id)
+        self.bundle.refresh_search(backend=self.backend, model=model)
+        for options in ({}, {"mode": "hybrid", "model": model}):
+            with self.subTest(options=options):
+                hit, = self.search("Memory", source_id="m", limit=1, **options).hits
+                self.assertEqual(hit.capture_id, new.capture_id)
+                hits = self.search("Memory", source_id="m", capture_id=old.capture_id, limit=1, **options).hits
+                self.assertEqual([h.capture_id for h in hits], [old.capture_id])
+                hits = self.search("Memory", source_id="m", history=True, limit=50, **options).hits
+                self.assertEqual({h.capture_id for h in hits}, {old.capture_id, new.capture_id})
+
+    def test_literal_priority_with_more_than_a_branch_budget(self):
+        model = Path(os.environ["KNOWFLAKE_TEST_E5_DIR"])
+        exact = "orchard part 102-IN-38"
+        self.bundle.ingest(text="\n\n".join(["orchard fruit"] * 30 + [exact]), title="M", source_id="m")
+        self.bundle.refresh_search(backend=self.backend, model=model)
+        lexical = self.search("102-IN-38 orchard", limit=25).hits
+        self.assertIn(exact, [self.bundle.resolve(h.citation).text for h in lexical])
+        hit, = self.search("102-IN-38 orchard", mode="hybrid", model=model, limit=1).hits
+        self.assertEqual(self.bundle.resolve(hit.citation).text, exact)
+
+    def test_hybrid_does_not_consult_core_index(self):
+        model = Path(os.environ["KNOWFLAKE_TEST_E5_DIR"])
+        self.bundle.ingest(text="Memory module", title="Manual", source_id="manual")
+        self.bundle.refresh_search(backend=self.backend, model=model)
+        (self.vault / "index.db").write_bytes(b"not a sqlite database")
+        reopened = cast(Any, Bundle(self.vault))
+        hits = reopened.search("Memory", passages=True, backend=self.backend, mode="hybrid", model=model).hits
+        self.assertEqual([reopened.resolve(h.citation).text for h in hits], ["Memory module"])
 
 
 class SQLiteRetrievalRulesTest(unittest.TestCase):

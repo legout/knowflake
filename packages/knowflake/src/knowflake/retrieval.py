@@ -8,10 +8,12 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from typing import Any
 
 from .common import (
     INTAKE_MARKER,
@@ -45,8 +47,9 @@ from .index import (
 )
 
 FORMAT = 1  # Raise when stored targets or their search representation change.
-ANALYZER = "porter unicode61"
-REFRESH = 'run `index --backend sqlite` or Bundle.refresh_search(backend="sqlite")'
+SQLITE_TOKENIZER = "porter unicode61"
+# The two supported backends and how each splits text; a changed analyzer makes older builds stale.
+ANALYZERS = {"sqlite": SQLITE_TOKENIZER, "lancedb": "simple, English stemming, ASCII folding"}
 # Bundle-local table names as `stored_table` accepts them, and openable: no NUL or lone surrogate.
 TABLE_PATH_RE = re.compile(r"(?!\.)[^/\\\0\ud800-\udfff]+(?:/(?!\.)[^/\\\0\ud800-\udfff]+)*")
 # The FTS index drives the join; eligibility applies before the limit, ties follow the citation.
@@ -87,8 +90,12 @@ class PassageSearchResult(SearchResult):
 
 
 def check_backend(backend: str) -> None:
-    if backend != "sqlite":
-        raise KnowflakeError("invalid_request", "backend must be sqlite")
+    if backend not in ANALYZERS:
+        raise KnowflakeError("invalid_request", "backend must be sqlite or lancedb")
+
+
+def refresh_hint(backend: str) -> str:
+    return f'run `index --backend {backend}` or Bundle.refresh_search(backend="{backend}")'
 
 
 def check_mode(mode: str, model: str | Path | None) -> None:
@@ -151,9 +158,12 @@ def _digests(path: Path, data: bytes, tables: list[str]) -> dict:
             "tables": {table: file_sha256(path.parent / table) for table in tables}}
 
 
-def refresh_sqlite(vault: Path, model: str | Path | None = None) -> SearchBuild:
+def refresh_passages(vault: Path, backend: str, model: str | Path | None = None) -> SearchBuild:
     """Build from the portable captures and replace the index whole, within the caller's write lock.
-    With a `model` the same file also holds one vector per passage."""
+    With a `model` the same index also holds one vector per passage."""
+    if backend == "lancedb":
+        from .retrieval_lancedb import require_lancedb
+        require_lancedb()  # Before the captures are read or encoded.
     encoder = None if model is None else LocalE5(model)
     identity = bundle_id(vault)
     inputs: dict[str, dict] = {}
@@ -174,10 +184,21 @@ def refresh_sqlite(vault: Path, model: str | Path | None = None) -> SearchBuild:
         tables = [p["path"] for p in stored.passages if p.get("kind") == "table" and "byte_range" not in p]
         inputs[name] = {"capture_id": stored.capture_id, "source_id": stored.source_id,
                         "status": meta["status"], **_digests(path, data, tables)}
-    binding = json.dumps({"format": FORMAT, "backend": "sqlite", "analyzer": ANALYZER,
+    binding = json.dumps({"format": FORMAT, "backend": backend, "analyzer": ANALYZERS[backend],
                           "bundle_id": identity, "inputs": inputs,
                           **({"vectors": RECIPE} if encoder else {})}, sort_keys=True)
     entries = passage_entries(vault, metas)
+    if backend == "lancedb":
+        from .retrieval_lancedb import write_lancedb
+        write_lancedb(vault, binding, sorted(inputs), entries, encoder)
+    else:
+        _write_sqlite(vault, binding, entries, encoder)
+    return SearchBuild(hashlib.sha256(binding.encode()).hexdigest(), backend,
+                       ("text", "hybrid") if encoder else ("text",), ANALYZERS[backend], len(inputs), len(entries))
+
+
+def _write_sqlite(vault: Path, binding: str, entries: list[tuple[tuple[str, ...], tuple]],
+                  encoder: LocalE5 | None) -> None:
     # One fixed name: a killed refresh leaves at most this file, which the next one replaces.
     temp = vault / ".index.db.sqlite.tmp"
     temp.unlink(missing_ok=True)
@@ -188,7 +209,8 @@ def refresh_sqlite(vault: Path, model: str | Path | None = None) -> SearchBuild:
             if encoder:
                 _load_vec0(con)
             with con:
-                con.execute(f"CREATE VIRTUAL TABLE passages USING fts5(heading, body, aliases, tokenize='{ANALYZER}')")
+                con.execute("CREATE VIRTUAL TABLE passages USING fts5(heading, body, aliases, "
+                            f"tokenize='{SQLITE_TOKENIZER}')")
                 con.execute("CREATE TABLE targets(id INTEGER PRIMARY KEY, citation TEXT NOT NULL UNIQUE, "
                             "path TEXT NOT NULL)")
                 con.execute("CREATE TABLE build(binding TEXT NOT NULL)")
@@ -208,12 +230,10 @@ def refresh_sqlite(vault: Path, model: str | Path | None = None) -> SearchBuild:
         raise KnowflakeError("index_unavailable", f"the sqlite search index could not be built: {exc}") from None
     finally:
         temp.unlink(missing_ok=True)
-    return SearchBuild(hashlib.sha256(binding.encode()).hexdigest(), "sqlite",
-                       ("text", "hybrid") if encoder else ("text",), ANALYZER, len(inputs), len(entries))
 
 
 def _valid_input(name: str, item: object) -> bool:
-    """The fields `refresh_sqlite` records per capture; freshness and eligibility rely on them."""
+    """The fields `refresh_passages` records per capture; freshness and eligibility rely on them."""
     if not isinstance(item, dict) or not isinstance(item.get("tables"), dict):
         return False
     digests = (item.get("capture"), item.get("companion"), *item["tables"].values())
@@ -223,16 +243,17 @@ def _valid_input(name: str, item: object) -> bool:
             and all(TABLE_PATH_RE.fullmatch(table) for table in item["tables"]))
 
 
-def _stored_binding(con: sqlite3.Connection, identity: str | None) -> dict:
+def _stored_binding(record: object, backend: str, identity: str | None) -> dict:
     """What the index is bound to, with checked inputs. A damaged record is unavailable; an intact one of another
     format, backend, analyzer or bundle is stale."""
-    damaged = KnowflakeError("index_unavailable", f"the sqlite search index has damaged build metadata; {REFRESH}")
-    stale = KnowflakeError("stale_index", f"the sqlite search index is incompatible; {REFRESH}")
-    records = con.execute("SELECT binding FROM build LIMIT 2").fetchall()
-    if len(records) != 1 or not isinstance(records[0][0], str):
+    damaged = KnowflakeError("index_unavailable", f"the {backend} search index has damaged build metadata; "
+                             f"{refresh_hint(backend)}")
+    stale = KnowflakeError("stale_index", f"the {backend} search index is incompatible; "
+                           f"{refresh_hint(backend)}")
+    if not isinstance(record, str):
         raise damaged
     try:
-        binding = json.loads(records[0][0])
+        binding = json.loads(record)
     except (ValueError, RecursionError):
         raise damaged from None
     if not isinstance(binding, dict) or type(binding.get("format")) is not int:
@@ -244,22 +265,22 @@ def _stored_binding(con: sqlite3.Connection, identity: str | None) -> dict:
             or not (bundle is None or isinstance(bundle, str) and UUID_RE.fullmatch(bundle))
             or not isinstance(inputs, dict) or not all(_valid_input(*entry) for entry in inputs.items())):
         raise damaged
-    if (binding["backend"], binding["analyzer"], bundle) != ("sqlite", ANALYZER, identity):
+    if (binding["backend"], binding["analyzer"], bundle) != (backend, ANALYZERS[backend], identity):
         raise stale
     return binding
 
 
-def _check_vectors(binding: dict) -> None:
+def _check_vectors(binding: dict, backend: str) -> None:
     """Only a hybrid search depends on the vectors; full text ignores them."""
     if "vectors" not in binding:
-        raise KnowflakeError("index_unavailable", "the sqlite search index holds full text only; "
+        raise KnowflakeError("index_unavailable", f"the {backend} search index holds full text only; "
                              "refresh it with the local model")
     if binding["vectors"] != RECIPE:
         raise KnowflakeError("stale_index", "the vectors were made with another model or preprocessing; "
-                             "refresh the sqlite search index with the local model")
+                             f"refresh the {backend} search index with the local model")
 
 
-def _check_current(vault: Path, inputs: dict[str, dict]) -> None:
+def _check_current(vault: Path, inputs: dict[str, dict], backend: str) -> None:
     """Compare content, not timestamps. A damaged capture is reported as such, not as stale."""
     paths = _capture_paths(vault)
     stale = bool(inputs.keys() - paths.keys())
@@ -273,10 +294,11 @@ def _check_current(vault: Path, inputs: dict[str, dict]) -> None:
             pass  # A missing companion or table is named by the full check.
         stale |= _attested(name, path, data) is not None or known is not None
     if stale:
-        raise KnowflakeError("stale_index", f"captures changed since the last sqlite refresh; {REFRESH}")
+        raise KnowflakeError("stale_index", f"captures changed since the last {backend} refresh; "
+                             f"{refresh_hint(backend)}")
 
 
-def _literal_snippet(body: str, codes: list[str]) -> str:
+def literal_snippet(body: str, codes: list[str]) -> str:
     """Mark only whole identifiers; FTS5 would also highlight `102_IN_38` for `102-IN-38`."""
     pattern = re.compile("|".join(map(literal_pattern, codes)), re.I)
     first = pattern.search(body)
@@ -286,34 +308,60 @@ def _literal_snippet(body: str, codes: list[str]) -> str:
     return ("…" if begin else "") + marked[begin:end] + ("…" if end < len(marked) else "")
 
 
-def _ranked(con: sqlite3.Connection, query: str, eligible: list[str], limit: int) -> list[tuple]:
+class _SQLiteIndex:
+    """The queries of one backend. `LanceDBIndex` answers the same calls; every rule above the
+    candidates is shared. Rows are (citation, path, heading, body, aliases, snippet)."""
+
+    def __init__(self, con: sqlite3.Connection):
+        self.con = con
+
+    def select(self, inputs: dict[str, dict], eligible: list[str]) -> None:
+        self.scope = json.dumps(eligible)
+
+    def matches(self, query: str, limit: int | None) -> Iterable[tuple]:
+        return self.con.execute(SEARCH, (fts_query(query, False), self.scope, -1 if limit is None else limit))
+
+    def nearest(self, vector: bytes, budget: int) -> list[str]:
+        """Citations by exact cosine distance over the eligible rows, ties by citation. vec0 cuts a tie
+        arbitrarily, so its answer counts only if it reaches past the last distance that is kept."""
+        _load_vec0(self.con)
+        for k in (min(budget + 1, KNN_LIMIT), KNN_LIMIT):
+            rows = self.con.execute(NEAREST, (vector, k, self.scope)).fetchall()
+            if len(rows) < k or len(rows) > budget and rows[-1][1] > rows[budget - 1][1]:
+                return [citation for citation, _ in rows[:budget]]
+        # A tie or limit beyond KNN_LIMIT: compare every eligible row, slower but still inside SQLite.
+        return [citation for citation, in self.con.execute(NEAREST_SCAN, (self.scope, vector, budget))]
+
+    def passages(self, citations: list[str]) -> Iterable[tuple]:
+        """Rows without a match; the snippet is the start of the passage."""
+        return self.con.execute(
+            "SELECT t.citation, t.path, p.heading, p.body, p.aliases, substr(p.body, 1, 140) FROM targets t"
+            " JOIN passages p ON p.rowid = t.id WHERE t.citation IN (SELECT value FROM json_each(?))",
+            (json.dumps(citations),))
+
+    def worded(self, words: str, citations: list[str]) -> dict[str, str]:
+        """Which of these passages match a word, with that snippet."""
+        return dict(self.con.execute(
+            "SELECT t.citation, snippet(passages, 1, '>>', '<<', '…', 16) FROM passages p"
+            " CROSS JOIN targets t ON t.id = p.rowid WHERE passages MATCH ?"
+            " AND t.citation IN (SELECT value FROM json_each(?))", (fts_query(words, False), json.dumps(citations))))
+
+
+def _ranked(index: Any, query: str, limit: int) -> list[tuple]:
     """(citation, path, heading, snippet). Literal identifiers come first, then plain-word matches."""
-    scope = json.dumps(eligible)
     codes = exact_terms(query)
     if not codes:
-        return [(c, path, heading, snippet) for c, path, heading, _, _, snippet
-                in con.execute(SEARCH, (fts_query(query, False), scope, limit))]
-    # Not limited in SQL: a literal match may rank behind any number of other spellings.
-    rows = list(islice(((c, path, heading, _literal_snippet(body, codes)) for c, path, heading, body, aliases, _
-                        in con.execute(SEARCH, (fts_query(query, False), scope, -1))
+        return [(c, path, heading, snippet) for c, path, heading, _, _, snippet in index.matches(query, limit)]
+    # Not limited by the backend: a literal match may rank behind any number of other spellings.
+    rows = list(islice(((c, path, heading, literal_snippet(body, codes))
+                        for c, path, heading, body, aliases, _ in index.matches(query, None)
                         if any(literal_match(f"{heading}\n{body}\n{aliases}", code) for code in codes)), limit))
     words = " ".join(term for term in query.split() if not exact_terms(term))
     if words and len(rows) < limit:
         taken = {row[0] for row in rows}
         rows += [(c, path, heading, snippet) for c, path, heading, _, _, snippet
-                 in con.execute(SEARCH, (fts_query(words, False), scope, limit + len(taken))) if c not in taken]
+                 in index.matches(words, limit + len(taken)) if c not in taken]
     return rows[:limit]
-
-
-def _nearest(con: sqlite3.Connection, vector: bytes, scope: str, budget: int) -> list[str]:
-    """Citations by exact cosine distance over the eligible rows, ties by citation. vec0 cuts a tie
-    arbitrarily, so its answer counts only if it reaches past the last distance that is kept."""
-    for k in (min(budget + 1, KNN_LIMIT), KNN_LIMIT):
-        rows = con.execute(NEAREST, (vector, k, scope)).fetchall()
-        if len(rows) < k or len(rows) > budget and rows[-1][1] > rows[budget - 1][1]:
-            return [citation for citation, _ in rows[:budget]]
-    # A tie or limit beyond KNN_LIMIT: compare every eligible row, slower but still inside SQLite.
-    return [citation for citation, in con.execute(NEAREST_SCAN, (scope, vector, budget))]
 
 
 def fuse(lexical: list[str], vector: list[str]) -> list[str]:
@@ -324,38 +372,45 @@ def fuse(lexical: list[str], vector: list[str]) -> list[str]:
         ranks[0].get(citation, float("inf")), citation))
 
 
-def _hybrid(con: sqlite3.Connection, query: str, vector: bytes, eligible: list[str], limit: int) -> list[tuple]:
+def _hybrid(index: Any, query: str, vector: bytes, limit: int) -> list[tuple]:
     """Rows as in `_ranked`. Literal identifiers are put first after fusion, before the limit."""
-    scope, budget = json.dumps(eligible), max(BRANCH, limit)
-    found = {row[0]: row[1:] for row in con.execute(SEARCH, (fts_query(query, False), scope, budget))}
-    lexical, nearest = list(found), _nearest(con, vector, scope, budget)
-    for citation in nearest:
-        if citation not in found:  # Nothing matched, so the snippet is the start of the passage.
-            found[citation] = con.execute(
-                "SELECT t.path, p.heading, p.body, p.aliases, substr(p.body, 1, 140) FROM targets t"
-                " JOIN passages p ON p.rowid = t.id WHERE t.citation = ?", (citation,)).fetchone()
+    budget = max(BRANCH, limit)
+    found = {row[0]: row[1:] for row in index.matches(query, budget)}
+    lexical, nearest = list(found), index.nearest(vector, budget)
+    found |= {row[0]: row[1:] for row in index.passages([c for c in nearest if c not in found])}
     order = fuse(lexical, nearest)
     snippets = {citation: row[-1] for citation, row in found.items()}
     if codes := exact_terms(query):
         literal = [c for c in order if any(literal_match("\n".join(found[c][1:4]), code) for code in codes)]
         words = " ".join(term for term in query.split() if re.search(r"\w", term) and not exact_terms(term))
         # Another spelling of an identifier is neither a match nor marked as one.
-        worded = dict(con.execute(
-            "SELECT t.citation, snippet(passages, 1, '>>', '<<', '…', 16) FROM passages p"
-            " CROSS JOIN targets t ON t.id = p.rowid WHERE passages MATCH ?"
-            " AND t.citation IN (SELECT value FROM json_each(?))", (fts_query(words, False), json.dumps(order))))
+        worded = index.worded(words, order)
         snippets = {c: found[c][2][:140] for c in order} | worded
-        snippets |= {c: _literal_snippet(found[c][2], codes) for c in literal}
+        snippets |= {c: literal_snippet(found[c][2], codes) for c in literal}
         others = worded.keys() | set(nearest) if words else set()
         order = literal + [c for c in order if c in others and c not in literal]
     return [(c, *found[c][:2], snippets[c]) for c in order[:limit]]
 
 
-def search_sqlite(vault: Path, query: str, limit: int, show_all: bool, source_id: str | None,
-                  capture_id: str | None, history: bool, mode: str = "text",
-                  model: str | Path | None = None) -> PassageSearchResult:
+def _read_sqlite(vault: Path, answer: Callable[[object, Any], tuple]) -> tuple:
+    """`answer(build record, index)` on a read-only connection."""
+    hint = refresh_hint("sqlite")
+    db = vault / SQLITE_SEARCH_DB
+    if not db.is_file():
+        raise KnowflakeError("index_unavailable", f"no sqlite search index yet; {hint}")
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            records = con.execute("SELECT binding FROM build LIMIT 2").fetchall()
+            return answer(records[0][0] if len(records) == 1 else None, _SQLiteIndex(con))
+    except sqlite3.Error as exc:
+        raise KnowflakeError("index_unavailable", f"the sqlite search index is unreadable ({exc}); {hint}") from None
+
+
+def search_passages(vault: Path, backend: str, query: str, limit: int, show_all: bool, source_id: str | None,
+                    capture_id: str | None, history: bool, mode: str = "text",
+                    model: str | Path | None = None) -> PassageSearchResult:
     """Read-only search over the refreshed index, scoped by the live source records. Only `hybrid`
-    loads the model and the vector extension."""
+    loads the model and the vectors."""
     check_mode(mode, model)
     require_complete(vault)
     identity = bundle_id(vault)
@@ -365,29 +420,28 @@ def search_sqlite(vault: Path, query: str, limit: int, show_all: bool, source_id
     # Before the index: a broken preference is not repaired by a refresh.
     preferences = source_preferences(vault, current=capture_id is None and not history,
                                      validate=captures.validate)
-    db = vault / SQLITE_SEARCH_DB
-    if not db.is_file():
-        raise KnowflakeError("index_unavailable", f"no sqlite search index yet; {REFRESH}")
-    try:
-        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            binding = _stored_binding(con, identity)
-            inputs = binding["inputs"]
-            _check_current(vault, inputs)
-            eligible = [
-                path for path, item in inputs.items()
-                if (show_all or item["status"] not in ("deprecated", "replaced"))
-                and source_id in (None, item["source_id"])
-                and (item["capture_id"] == capture_id if capture_id is not None else
-                     history or preferences.get(item["source_id"], item["capture_id"]) == item["capture_id"])]
-            if model is None:
-                rows = _ranked(con, query, eligible, limit)
-            else:
-                _check_vectors(binding)
-                vector = LocalE5(model).query(query)
-                _load_vec0(con)
-                rows = _hybrid(con, query, vector, eligible, limit)
-    except sqlite3.Error as exc:
-        raise KnowflakeError("index_unavailable", f"the sqlite search index is unreadable ({exc}); {REFRESH}") from None
+
+    def answer(record: object, index: Any) -> tuple[dict[str, dict], list[str], list[tuple]]:
+        binding = _stored_binding(record, backend, identity)
+        inputs = binding["inputs"]
+        _check_current(vault, inputs, backend)
+        eligible = [
+            path for path, item in inputs.items()
+            if (show_all or item["status"] not in ("deprecated", "replaced"))
+            and source_id in (None, item["source_id"])
+            and (item["capture_id"] == capture_id if capture_id is not None else
+                 history or preferences.get(item["source_id"], item["capture_id"]) == item["capture_id"])]
+        index.select(inputs, eligible)
+        if model is None:
+            return inputs, eligible, _ranked(index, query, limit)
+        _check_vectors(binding, backend)
+        return inputs, eligible, _hybrid(index, query, LocalE5(model).query(query), limit)
+
+    if backend == "lancedb":
+        from .retrieval_lancedb import read_lancedb
+        inputs, eligible, rows = read_lancedb(vault, answer)
+    else:
+        inputs, eligible, rows = _read_sqlite(vault, answer)
     now = dt.datetime.now(dt.timezone.utc)
     hits = []
     for citation, path, heading, snippet in rows:
@@ -401,4 +455,4 @@ def search_sqlite(vault: Path, query: str, limit: int, show_all: bool, source_id
     warnings: tuple[str, ...] = ()
     if not hits and (source_id is not None or capture_id is not None):
         warnings = tuple(dict.fromkeys(w for path in eligible for w in captures.limits(vault / path)))
-    return PassageSearchResult(hits, warnings=warnings, backend="sqlite", mode=mode, analyzer=ANALYZER)
+    return PassageSearchResult(hits, warnings=warnings, backend=backend, mode=mode, analyzer=ANALYZERS[backend])

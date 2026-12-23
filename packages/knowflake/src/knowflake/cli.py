@@ -325,7 +325,7 @@ def main() -> int:
     ap_init.add_argument("--search-languages",
                          help="comma-separated languages readers search in, e.g. de,en (alias upkeep)")
     ap_index = sub.add_parser("index", help="rebuild Markdown directory indexes and the FTS5 index")
-    ap_index.add_argument("--backend", choices=("sqlite",),
+    ap_index.add_argument("--backend", choices=("sqlite", "lancedb"),
                           help="refresh only the optional local passage index that `search --backend` reads")
     ap_index.add_argument("--model", metavar="DIR",
                           help="with --backend: also store vectors of this local E5-small directory for "
@@ -346,7 +346,7 @@ def main() -> int:
     sp.add_argument("--capture-id", help="with --passages: only this capture, whether preferred or not")
     sp.add_argument("--history", action="store_true",
                     help="with --passages: include captures other than each source's preferred one")
-    sp.add_argument("--backend", choices=("sqlite",),
+    sp.add_argument("--backend", choices=("sqlite", "lancedb"),
                     help="with --passages: search the optional index of `index --backend` (structured captures "
                          "only, plain terms, no partial words); a stale one is an error, never a fallback")
     sp.add_argument("--mode", choices=("text", "hybrid"),
