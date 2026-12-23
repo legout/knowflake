@@ -45,6 +45,9 @@ only when its matching Git tag exists.
   fingerprint as a version and search it, or `knowflake[s3,lancedb-hybrid]`
   for vectors. Reuse the operation ID on retries. Use one trusted publisher
   and an initially empty prefix; bucket readers can see interrupted uploads too.
+- Everyone who can read the bucket can see the full text in reading copies and
+  the index even if you withhold the originals; [preview](docs/reference/cli.md#publication-preview)
+  neither scans for secrets nor redacts them.
 - Use `search --passages --remote` and `evidence --remote` without a local
   bundle. For evidence alone, install `knowflake[s3]`. Pin `--publication ID`
   to revisit the same version. Resolve citations before quoting: index damage
@@ -52,14 +55,16 @@ only when its matching Git tag exists.
 
 ### Changed
 
-- No breaking changes found comparing the 0.2.2 CLI output and exit paths,
-  public Python signatures, bundle and index readers, and Python requirement.
+- After upgrading from 0.2.2, run `knowflake index` once for each existing
+  bundle. Until then, `lint` and `doctor` report an outdated index and exit 1.
+  Rebuilding also enables source and capture filters.
+- The public Python signatures and bundle and index readers remain compatible
+  with 0.2.2.
   Python 3.12+ is still required. Existing calls, captures and path citations
   need no migration. New search options are keyword-only in Python. A plain
   search miss still exits 1; the new `--json` form exits 0 with no hits.
 - New bundles have a `bundle.json` identity. Older bundles get one on first
-  structured intake, not on read. Run `index` before using source or capture
-  filters with a 0.2.2 index that lacks source identities.
+  structured intake, not on read.
 
 Release checks exercised only Linux aarch64 with Python 3.12 and a local S3
 simulator, not a real S3 provider.

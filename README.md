@@ -5,6 +5,10 @@ Ingest reading copies, search passages and cite the exact edition, figure or
 table row. Preview a selection offline before publishing it to S3. Readers
 can search published versions and resolve citations without a local bundle.
 
+Everyone who can read the bucket can see the full text in reading copies and
+the index even if you withhold the originals; [preview](docs/reference/cli.md#publication-preview)
+neither scans for secrets nor redacts them.
+
 ## Install
 
 Requires Python 3.12+ and SQLite with FTS5. The base package uses only the Python
