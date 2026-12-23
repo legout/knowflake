@@ -24,6 +24,7 @@ and constraints.
 | `publish --to TARGET --selection FILE --preview` | List exactly what a [publication](#publication-preview) would disclose, offline and without writing. `--model DIR` states an index with vectors. |
 | `publish --to TARGET --selection FILE --expect FINGERPRINT --operation-id UUID` | [Publish](#publish-to-s3) exactly the previewed selection with its own LanceDB index and make it current in one step. `--model DIR` as in the preview. Needs `knowflake[s3,lancedb]`. |
 | `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original and any figure image now (`figure_status`); a table row adds `row` and `table_passage_id`, and a supplied CSV table or row adds `table_status`. |
+| `evidence CITATION --remote TARGET [--publication ID]` | Resolve a citation in a [publication](#remote-evidence), read-only and without a local bundle. `--verify` also hashes a published original and figure image. Needs `knowflake[s3]`. |
 | `context CITATION --scope section\|parent\|neighbors` | Print the passage's `citation`, unchanged `text`, `scope` and separate same-capture `context` as JSON. |
 | `cite CITATION --from-page PAGE` | Print the Markdown link to a `knowflake://` passage relative to `PAGE`; with `--json` the link is `markdown`. |
 | `page` | Create or revise one canonical page. |
@@ -311,7 +312,68 @@ In addition to the preview's codes:
 | `file_too_large` | A file exceeds 256 MiB. Nothing was sent. |
 | `invalid_request` | Also: a malformed fingerprint or operation ID, or a file name that S3 cannot store below this prefix. |
 
-### Published objects
+## Remote evidence
+
+```sh
+pip install "knowflake[s3]"
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=eu-central-1
+knowflake evidence "knowflake://BUNDLE/CAPTURE/p000001" \
+  --remote "s3://example-bucket/manuals" --verify --json
+```
+
+This prints the fields of local evidence plus `bundle_id` and `publication_id`. No
+local bundle is needed, opened or searched for, and `--vault` is refused. The
+target, credentials and refused environment variables are those of
+[publishing](#credentials-and-environment). The search index is not used.
+
+Each call reads the current publication afresh and stays within it. `--publication ID`
+pins a committed one, so the evidence stays as it was then: `preferred` and
+`warnings` are those of that publication. Pinning still needs `current.json`, whose
+catalog proves that the ID was committed.
+
+Records, reading copies and tables are always checked against their digests. An
+altered table quotes nothing. `original_status` is:
+
+| Value | Meaning |
+| --- | --- |
+| `not_archived` | No original was ever archived. |
+| `withheld` | An original was archived, but not published. It is never requested. |
+| `available` | The published original exists; with `--verify`, its bytes match. |
+| `missing`, `damaged` | The published original is gone, or with `--verify` altered. If it was not published because the author's archive was already lost or altered, that state is reported. |
+
+`verified_now` is true if `--verify` checked all published material of this evidence.
+It is false if the original, image or table is missing, and never means that a
+withheld original was checked.
+
+### Read permissions
+
+`GetObject` for the keys below the prefix is enough. Only `GET` and `HEAD` requests
+for exact keys are sent. **Without `ListBucket`, S3 answers 403 for an object that does
+not exist**, so a lost file or an empty prefix is reported as `access_denied`. Add
+`ListBucket` for the prefix to tell the two apart.
+
+A request ends after 60 seconds without data or 20 minutes in total; no further
+request starts once a call has taken 20 minutes. Nothing is repeated automatically.
+The needed files, but never the original, are held briefly in a private temporary
+folder. If the process is killed, delete a leftover `knowflake-evidence-*` folder
+from the temporary directory.
+
+### Remote evidence errors
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_request` | The target, publication ID or option combination is not supported, or `--remote` is used without a `knowflake://` citation. |
+| `invalid_citation`, `unknown_passage`, `damaged_capture` | As for local evidence. |
+| `unknown_bundle` | The citation names another bundle than the destination. |
+| `unknown_capture` | The capture is not in this publication. |
+| `unknown_publication` | No committed publication has this ID. |
+| `damaged_publication` | A record or required file is missing, altered or inconsistent. |
+| `unsupported_publication` | The publication has another format version. |
+| `publication_unavailable` | The store cannot be reached, holds no publication, or `knowflake[s3]` is not installed. |
+| `access_denied` | The store refused a request. |
+| `credentials_unavailable`, `invalid_environment` | As for publishing. The latter also reports an unusable temporary directory, such as one inside a bundle. |
+
+## Published objects
 
 Schema version 1. All keys are below the prefix, all records are JSON.
 
