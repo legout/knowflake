@@ -341,29 +341,55 @@ def _source(vault: Path, source_id: str, chosen: list[str]) -> tuple[PreviewSour
                          tuple(capture for capture, _ in captures)), [stored for _, stored in captures]
 
 
+@dataclass(frozen=True)
+class Inventory:
+    """A preview with what only the uploader needs: the (state, size) of each capture's archive, and
+    the digest of every approved archive by its bundle path."""
+    preview: PublicationPreview
+    archives: dict[str, tuple[str, int]]
+    originals: dict[str, str]
+
+
 def preview_publication(vault: Path, target: str, selection: object,
                         model: str | Path | None = None) -> PublicationPreview:
-    """Read only what the selection names and what that is bound to; write nothing, contact nothing."""
-    destination = parse_target(target)
-    chosen, approved = _selected(selection)
-    if model is not None:
-        model_files(model)
+    return take_inventory(vault, target, selection, model).preview
+
+
+def publication_identity(vault: Path) -> str:
     with _reading(vault, "unreadable_bundle", vault / "bundle.json"):
         identity = bundle_id(vault)
     if identity is None:
         raise KnowflakeError("unreadable_bundle", "bundle.json is missing; the bundle has no identity to publish")
+    return identity
+
+
+def take_inventory(vault: Path, target: str, selection: object, model: str | Path | None = None,
+                   archives: Mapping[str, tuple[str, int]] | None = None) -> Inventory:
+    """Read only what the selection names and what that is bound to; write nothing, contact nothing.
+    A copy of the approved files lacks the archives that were not approved; `archives` is what the
+    inventory of the bundle found there."""
+    destination = parse_target(target)
+    chosen, approved = _selected(selection)
+    if model is not None:
+        model_files(model)
+    identity = publication_identity(vault)
 
     read = [_source(vault, source_id, captures) for source_id, captures in chosen.items()]
-    archives: dict[tuple, tuple[str, int]] = {}  # Captures share an archive; hash it once.
+    hashed: dict[tuple, tuple[str, int]] = {}  # Captures share an archive; hash it once.
     states: dict[str, tuple[str, int]] = {}
+    kept: dict[str, str] = {}
     holders: dict[str, dict[str, tuple[str, int]]] = {}
     for source, stored in read:
         for capture, fields in zip(source.captures, stored, strict=True):
-            key = (fields.get("preserved_original"), capture.original.sha256)
-            if key not in archives:
-                archives[key] = _archive(vault, fields)
-            states[capture.capture_id] = archives[key]
-            holders.setdefault(capture.original.sha256 or "", {})[capture.capture_id] = archives[key]
+            digest, key = capture.original.sha256, (fields.get("preserved_original"), capture.original.sha256)
+            if archives is not None and digest not in approved:
+                state = archives[capture.capture_id]
+            else:
+                state = hashed[key] = hashed.get(key) or _archive(vault, fields)
+            states[capture.capture_id] = state
+            holders.setdefault(digest or "", {})[capture.capture_id] = state
+            if digest in approved and state[0] == "available":
+                kept[Path(fields["preserved_original"]).as_posix()] = digest
     originals = []
     for digest in approved:
         found = dict(holders.get(digest, {}).values())
@@ -386,7 +412,7 @@ def preview_publication(vault: Path, target: str, selection: object,
                     None if model is None else dict(RECIPE)),
         tuple(replace(source, captures=tuple(map(decided, source.captures))) for source, _ in read),
         tuple(originals))
-    return replace(preview, fingerprint=_fingerprint(preview))
+    return Inventory(replace(preview, fingerprint=_fingerprint(preview)), states, kept)
 
 
 def _fingerprint(preview: PublicationPreview) -> str:

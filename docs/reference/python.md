@@ -114,6 +114,24 @@ preview = bundle.preview_publication(
 `not_retained` (this capture never archived it), or `missing` or `damaged` for a
 lost or altered archive.
 
+## Publish
+
+`bundle.publish(target, selection, model=None, *, expect, operation_id)` uploads
+the approved selection and makes it current in one step:
+
+```python
+operation_id = str(uuid.uuid4())  # Keep it: every retry must repeat it.
+result = bundle.publish(target, selection, expect=preview.fingerprint, operation_id=operation_id)
+```
+
+It returns a `PublicationResult` with `status` (`"created"`, or `"reused"` if this
+operation was already committed), `publication_id`, `bundle_id`, `operation_id`
+and `fingerprint`. Failures raise `KnowflakeError`. It needs
+`knowflake[s3,lancedb]`, or `knowflake[s3,lancedb-hybrid]` with `model`. The
+first publication needs an empty prefix and permission to list it. The
+[CLI reference](cli.md#publish-to-s3) describes the credentials, environment,
+error codes and [published objects](cli.md#published-objects).
+
 ## Sharing
 
 `check_share(path, *, project_root=None)` checks the staged Git candidate.
