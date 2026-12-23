@@ -3,7 +3,7 @@
 import hashlib
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
@@ -63,6 +63,7 @@ from .maintenance import (
 )
 from .page_jobs import PageResult, apply_pages, resume_pages
 from .pages import PagePreview, page_paths, preview_pages
+from .publication import PublicationPreview, preview_publication
 from .repair import RepairReport, repair_bundle, write_mapping
 from .retrieval import SearchBuild, check_backend, refresh_passages
 from .write import IngestResult, WriteResult, _ingest, _promote, evidence_set
@@ -346,6 +347,14 @@ class Bundle:
         capture; the returned capture keeps its scope and coverage `warnings`."""
         with write_lock(self._root):
             return _promote(self._root, capture_id)
+
+    def preview_publication(self, target: str, selection: Mapping,
+                            model: str | Path | None = None) -> PublicationPreview:
+        """What publishing `selection` to `target` would disclose, read-only and offline.
+        `selection` is {"sources": {source_id: [capture_id]}, "originals": [sha256]}; archived originals
+        are withheld unless their digest is listed. `model` adds vectors to the stated index recipe; its
+        files are only verified. The `fingerprint` changes with any bound input."""
+        return preview_publication(self._root, target, selection, model)
 
     def eval(self, cases: list[dict]) -> Evaluation:
         """Evaluate ordinary page ranking with q/gold cases in input order."""

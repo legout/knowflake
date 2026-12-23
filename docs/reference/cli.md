@@ -21,6 +21,7 @@ and constraints.
 | `sources` | List each source with its title, number of captures and preferred capture. |
 | `source ID` | Inspect one source: addresses, preferred capture, and each capture with edition, capture time, scope, archive state, preference and retained coverage warnings. |
 | `promote CAPTURE_ID` | Make a finished capture the preferred one of its source and print it with its retained warnings. Saved citations keep their capture; an interrupted intake is rejected (`incomplete_capture`) until repeated. |
+| `publish --to TARGET --selection FILE --preview` | List exactly what a [publication](#publication-preview) would disclose, offline and without writing. `--model DIR` states an index with vectors. Uploading is not supported yet. |
 | `evidence` | Return capture metadata and sections as JSON, or the exact passage, `locations` and `original_status` for a `knowflake://` citation; `--verify` hashes the archived original and any figure image now (`figure_status`); a table row adds `row` and `table_passage_id`, and a supplied CSV table or row adds `table_status`. |
 | `context CITATION --scope section\|parent\|neighbors` | Print the passage's `citation`, unchanged `text`, `scope` and separate same-capture `context` as JSON. |
 | `cite CITATION --from-page PAGE` | Print the Markdown link to a `knowflake://` passage relative to `PAGE`; with `--json` the link is `markdown`. |
@@ -36,7 +37,7 @@ and constraints.
 | `retract` | Preview removal of a value read from stdin or a hidden prompt; `--apply` writes changes. |
 | `selftest` | Run round-trip checks in temporary bundles; do not pass `--vault`. |
 
-With `--json`, `index --backend`, `ingest`, `search`, `sources`, `source`, `promote`, `evidence`, `context` and `cite` print one JSON object on
+With `--json`, `index --backend`, `ingest`, `search`, `sources`, `source`, `promote`, `publish`, `evidence`, `context` and `cite` print one JSON object on
 stdout: a result, or `{"status": "error", "code": ..., "message": ...}` with
 exit 1. An empty hit list is a success (exit 0). An ingest with coverage
 `warnings` (for example an unmapped passage or a missing page) is a success;
@@ -171,6 +172,54 @@ of Git; do not force-add it. `retract` neither updates nor removes it, even if i
 does not list it. If you built it with the command above, delete the whole
 `search-lancedb` directory yourself after `retract --apply`, while no
 refresh is running. Leave it alone if it is not your Knowflake index.
+
+## Publication preview
+
+```sh
+knowflake publish --to "s3://example-bucket/manuals?endpoint=https://storage.example.org" \
+  --selection selection.json --preview
+```
+
+The preview lists the destination, sources with addresses, captures with edition
+and coverage, every file with size and SHA-256, archive decisions, the index
+recipe and a fingerprint. It reads only the selected material, writes nothing and
+makes no network request. `--json` prints the fields of the
+[Python result](python.md#preview-a-publication). Without `--preview` the
+command is an `invalid_request`.
+
+The selection file names every source and capture. Nothing is added implicitly:
+
+```json
+{"sources": {"manual": ["CAPTURE_UUID"]}, "originals": ["SHA256"]}
+```
+
+If a source has a preferred capture, the selection must include it. Archived
+originals are withheld unless their digest is in `originals`. A
+digest covers every selected capture that has it. A reading copy may still contain
+the full text of a withheld original. The preview is neither a rights clearance nor
+a secret scan.
+
+The target is `s3://BUCKET/PREFIX`, for an S3-compatible service with
+`?endpoint=https://HOST[:PORT]`. `http` is accepted only for `localhost`,
+`127.0.0.0/8` and `[::1]`. Bucket and prefix are taken literally, without
+percent-decoding. Letter case, a default port and IPv6 notation in the endpoint
+make no difference to the fingerprint; `localhost` and `127.0.0.1` are different
+endpoints. Environment settings are never used.
+
+A capture with a stored image name that contains a percent escape, such as
+`a%20b.png`, is refused by the preview.
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_request` | The target is not supported, or `--preview` is missing. |
+| `unreadable_input` | The selection file cannot be read. |
+| `selection_invalid` | The selection is malformed, repeats an entry, names something that is not a capture of that source, omits a preferred capture, or names an original that no selected capture archived. |
+| `incomplete_capture` | The intake of a selected capture did not finish. |
+| `unreadable_source` | The `source.json` of a selected source cannot be read. |
+| `damaged_capture` | A selected capture, its companion, or a required table or image is missing, altered, unreadable or a symlink. |
+| `broken_preference` | As in the default passage search. |
+| `original_unavailable` | The archive of an approved original is lost or altered, or the archive of any selected capture cannot be read. |
+| `model_unavailable`, `model_mismatch` | A file of `--model` is missing or not the supported one. |
 
 ## Sharing check
 

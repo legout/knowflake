@@ -15,6 +15,7 @@ import sys
 from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 from .common import (
     HOOK_BLOCK,
@@ -25,6 +26,7 @@ from .common import (
     KnowflakeError,
     bundle_path,
     is_bundle,
+    page_list,
     vault_lock,
     vault_root,
 )
@@ -41,6 +43,7 @@ from .maintenance import (
     cmd_orphans,
     cmd_share,
 )
+from .publication import PublicationPreview, read_selection
 from .reader import Bundle
 from .repair import cmd_repair
 from .write import (
@@ -249,6 +252,71 @@ def cmd_promote(vault: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def print_publication(preview: PublicationPreview) -> None:
+    to, index = preview.destination, preview.index
+    print("[knowflake] publication preview; nothing was written or sent")
+    print(f"destination: s3://{to.bucket}/{to.prefix}\n  endpoint: {to.endpoint or 'provider default'}")
+    print(f"bundle: {preview.bundle_id}")
+
+    def show(file, indent: str) -> None:
+        print(f"{indent}{file.kind}  {file.path}  {file.bytes} bytes  sha256 {file.sha256}")
+
+    for source in preview.sources:
+        print(f"source: {source.source_id}  {source.title}")
+        for address in source.addresses:
+            print(f"  address: {address.get('address')}{'' if address.get('current') else ' (former)'}")
+        print(f"  preferred capture: {source.preferred_capture_id or 'none'}")
+        show(source.record, "  ")
+        for capture in source.captures:
+            print(f"  capture: {capture.capture_id}  {capture.title}\n"
+                  f"    edition: {capture.edition or 'not stated'}  scope: {capture.scope}  "
+                  f"captured: {capture.captured_at}")
+            coverage = capture.coverage or {}
+            print(f"    coverage: {coverage.get('page_count', 'unknown')} page(s)" if coverage else
+                  "    coverage: not supplied")
+            pages: dict[tuple, list[int]] = {}
+            for page in coverage.get("pages", []):
+                facts = page["status"], page.get("method"), tuple(page.get("issues", []))
+                pages.setdefault(facts, []).append(page["pdf_page"])
+            for (status, method, issues), found in sorted(pages.items(), key=lambda item: min(item[1])):
+                print(f"      {page_list(sorted(found))}: {status}{f', method {method}' if method else ''}"
+                      + (f"; issues: {'; '.join(issues)}" if issues else ""))
+            if capture.extraction:
+                print("    extraction: " + ", ".join(f"{k} {v}" for k, v in capture.extraction.items()))
+            for warning in capture.warnings:
+                print(f"    warning: {warning}")
+            for file in capture.files:
+                show(file, "    ")
+            digest = f"  sha256 {capture.original.sha256}" if capture.original.sha256 else ""
+            print(f"    original: {capture.original.status}{digest}")
+    print(f"archived originals to transfer: {len(preview.originals) or 'none'}")
+    for original in preview.originals:
+        print(f"  sha256 {original.sha256}  {original.bytes} bytes  captures: {', '.join(original.captures)}")
+    print(f"search index: {index.backend}, {'full text and vectors' if index.vectors else 'full text'} "
+          f"({index.analyzer})")
+    for key, value in (index.vectors or {}).items():
+        print(f"  {key}: {value}")
+    print(f"fingerprint: {preview.fingerprint}\n"
+          "note: a reading copy may contain the full text of its original, even when the original is withheld.\n"
+          "note: this preview is neither a rights clearance nor a secret scan.")
+
+
+def cmd_publish(vault: Path, args: argparse.Namespace) -> int:
+    if not args.preview:
+        raise KnowflakeError("invalid_request", "publish needs --preview; uploading is not supported yet")
+    try:
+        data = Path(args.selection).expanduser().read_bytes()
+    except OSError as exc:
+        raise KnowflakeError("unreadable_input", f"cannot read the --selection file ({type(exc).__name__})") from None
+    selection: Any = read_selection(data)
+    preview = Bundle(vault).preview_publication(args.to, selection, model_path(args))
+    if args.json:
+        emit({"status": "ok", **asdict(preview)})
+    else:
+        print_publication(preview)
+    return 0
+
+
 def cmd_evidence(vault: Path, path: str, verify: bool = False) -> int:
     if path.startswith("knowflake://"):
         evidence = Bundle(vault).resolve(path, verify=verify)
@@ -389,6 +457,18 @@ def main() -> int:
                                                 "saved citations are unchanged")
     ap_promote.add_argument("capture_id")
     ap_promote.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
+    ap_publish = sub.add_parser("publish", help="with --preview: list exactly what a publication would disclose, "
+                                                 "offline and read-only")
+    ap_publish.add_argument("--to", metavar="TARGET", required=True,
+                            help="s3://BUCKET/PREFIX, or s3://BUCKET/PREFIX?endpoint=https://HOST[:PORT] for an "
+                                 "S3-compatible service; never credentials")
+    ap_publish.add_argument("--selection", metavar="FILE", required=True,
+                            help='JSON: {"sources": {"SOURCE_ID": ["CAPTURE_UUID"]}, "originals": ["SHA256"]}; '
+                                 "originals are withheld unless listed")
+    ap_publish.add_argument("--model", metavar="DIR",
+                            help="local E5-small directory: state an index with vectors; files are only verified")
+    ap_publish.add_argument("--preview", action="store_true", help="required; uploading is not supported yet")
+    ap_publish.add_argument("--json", action="store_true", help="one JSON result or error on stdout")
     ap_eval = sub.add_parser("eval", help="read-only hit@k and MRR@10 for the current search ranking")
     ap_eval.add_argument("cases", help="JSONL with q and gold vault-relative Markdown paths")
     ap_add = sub.add_parser("add", help="create a dated OKF note with sources and links")
@@ -536,6 +616,7 @@ def main() -> int:
         "sources": lambda: cmd_sources(vault, args),
         "source": lambda: cmd_source(vault, args),
         "promote": lambda: cmd_promote(vault, args),
+        "publish": lambda: cmd_publish(vault, args),
         "ingest": lambda: cmd_ingest(vault, args),
         "eval": lambda: cmd_eval(vault, Path(args.cases).expanduser()),
         "add": lambda: cmd_add(vault, args),

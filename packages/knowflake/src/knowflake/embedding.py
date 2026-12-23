@@ -32,13 +32,17 @@ def _verified(directory: Path, name: str) -> bytes:
     return data
 
 
+def model_files(directory: str | Path) -> tuple[bytes, bytes]:
+    """The verified tokenizer and weights, neither parsed nor loaded."""
+    return _verified(Path(directory), TOKENIZER), _verified(Path(directory), WEIGHTS)
+
+
 class LocalE5:
     """Encodes one text at a time: quantized inference depends on the batch, so only this gives
     equal texts equal vectors."""
 
     def __init__(self, directory: str | Path):
-        tokenizer = _verified(Path(directory), TOKENIZER)
-        weights = _verified(Path(directory), WEIGHTS)
+        tokenizer, weights = model_files(directory)
         os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")  # importing onnxruntime would try the network
         try:
             import numpy
