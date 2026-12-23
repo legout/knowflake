@@ -622,9 +622,12 @@ class PublicationUploadTest(unittest.TestCase):
             self.assertEqual(hashlib.sha256(archived).hexdigest(), self.f.shared)
         else:
             self.assertNotIn((self.f.root / "shared.txt").read_bytes(), objects.values())
-        for marker in ("OmittedSecretText", "OmittedSecretTitle", self.f.omitted.capture_id,
-                       "UnselectedSecretText", "UnselectedSecretTitle", self.f.unselected.capture_id,
-                       "PrivateSecretText", str(self.f.root), "fixture-key", "fixture-secret"):
+        markers = ["OmittedSecretText", "OmittedSecretTitle", self.f.omitted.capture_id,
+                   "UnselectedSecretText", "UnselectedSecretTitle", self.f.unselected.capture_id,
+                   "PrivateSecretText", str(self.f.root), "fixture-key", "fixture-secret"]
+        if model:
+            markers.append(str(model))
+        for marker in markers:
             needle = marker.encode()
             for key, data in objects.items():
                 self.assertNotIn(needle, key.encode())
