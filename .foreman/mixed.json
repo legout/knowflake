@@ -10,7 +10,7 @@
     ],
     "builder-quick": [
       {
-        "model": "zai/glm-5.3-flash",
+        "model": "kimi-coding/k3.2-flash",
         "thinking": "low"
       },
       {
@@ -32,7 +32,7 @@
         "thinking": "high"
       },
       {
-        "model": "claude-code/claude-sonnet-5-5",
+        "model": "claude-code/claude-sonnet-5-6",
         "thinking": "high"
       },
       {
@@ -42,7 +42,7 @@
     ],
     "builder-deep": [
       {
-        "model": "claude-code/claude-opus-5-5",
+        "model": "claude-code/claude-opus-5-6",
         "thinking": "high"
       },
       {
@@ -60,13 +60,13 @@
         "thinking": "high"
       },
       {
-        "model": "claude-code/claude-opus-5-5",
+        "model": "claude-code/claude-opus-5-6",
         "thinking": "high"
       }
     ],
     "writer": [
       {
-        "model": "claude-code/claude-sonnet-5-5",
+        "model": "claude-code/claude-sonnet-5-6",
         "thinking": "medium"
       },
       {
@@ -102,7 +102,7 @@
     ],
     "scout": [
       {
-        "model": "zai/glm-5.3-flash",
+        "model": "kimi-coding/k3.2-flash",
         "thinking": "low"
       },
       {
