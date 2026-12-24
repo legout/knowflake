@@ -15,7 +15,7 @@ from knowflake_convert import InspectionError, inspect_pdf
 from PIL import Image, ImageDraw
 from rapidocr import RapidOCR
 from rapidocr.utils.output import RapidOCROutput
-from test_conversion import line, make_pdf, with_annotation
+from test_conversion import line, make_pdf, outlined_pdf, with_annotation
 from test_conversion_tables import grid
 from test_conversion_visual import scanned_pdf
 
@@ -477,6 +477,276 @@ class ConvertPdfTests(unittest.TestCase):
             self.assertEqual(list(csv.reader(csv_file)), [['Code', 'Value', 'Remark'],
                                                           ['001', '-5', 'cafØ, tea'],
                                                           ['002', '+8', 'say "hi"']])
+
+    def test_bookmarked_heading_above_excluded_table_keeps_gap_without_review(self):
+        from docling.document_converter import DocumentConverter
+
+        content = ' '.join((line('Inventory', 20, 195, 12), grid(variant='missing_parent')))
+        self.source.write_bytes(outlined_pdf([('Easy page', None, 0, 160),
+                                              ('Inventory', 0, 1, 195)],
+                                             [line('Easy page', 20, 160), content]))
+        with (mock.patch.object(DocumentConverter, 'initialize_pipeline', side_effect=AssertionError('model accessed')),
+              mock.patch.object(DocumentConverter, 'convert', side_effect=AssertionError('model accessed')) as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_bytes()
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        page = report['pages'][1]
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(page['second_pass'], 'not_needed')
+        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+        self.assertIn('table_unresolved', page['issues'])
+        self.assertFalse(any(item['kind'] == 'table' and {'pdf_page': 2} in item['locations']
+                             for item in mapping['items']))
+        self.assertTrue(any(block['kind'] == 'notice' and document[slice(*block['byte_range'])].strip()
+                            for block in page['blocks']))
+        self.assertIn(b'## Inventory', document)
+
+    def test_numbered_native_heading_keeps_printed_number(self):
+        content = ' '.join((line('9.10.1 Interface', 20, 195, 12), grid(variant='missing_parent')))
+        self.source.write_bytes(outlined_pdf([('9.10 Controller', None, 0, 160),
+                                              ('Interface', 0, 1, 195)],
+                                             [line('9.10 Controller', 20, 160), content]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        document = (self.output / 'document.md').read_bytes()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
+        self.assertIn(b'## 9.10.1 Interface', document)
+
+    def test_unresolved_page_preserves_section_order(self):
+        content = ' '.join((line('Before new section', 20, 170), line('New section', 20, 140, 12),
+                            line('After new section', 20, 110)))
+        self.source.write_bytes(outlined_pdf([('Previous section', None, 0, 160),
+                                              ('New section', None, 1, 140)],
+                                             [line('Previous section', 20, 160, 12), content]))
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        expected = ('# Previous section', 'Before new section', '# New section', 'After new section')
+        for value in expected:
+            self.assertIn(value, document)
+        self.assertEqual([document.index(value) for value in expected],
+                         sorted(document.index(value) for value in expected))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            native = list(extraction)[1].text.encode('utf-8')
+        raw = document.encode('utf-8')
+        blocks = [b for b in report['pages'][1]['blocks'] if b['method'] == 'native']
+        self.assertEqual([b['kind'] for b in blocks], ['text', 'heading', 'text'])
+        self.assertEqual([raw[slice(*b['byte_range'])].decode().strip() for b in blocks],
+                         ['Before new section', '# New section', 'After new section'])
+        native_parts = [b''.join(native[slice(*r)] for r in b['native_byte_ranges']).strip().replace(b' ', b'')
+                        for b in blocks]
+        self.assertEqual(native_parts, [b'Beforenewsection', b'Newsection', b'Afternewsection'])
+
+    def test_unconfirmed_bookmark_titles_remain_plain_with_notice(self):
+        cases = (
+            ('wrong_parent', [('9.11 Controller', None, 0, 160), ('Interface', 0, 1, 140)],
+             '9.10.1 Interface'),
+            ('wrong_own_number', [('9.10 Controller', None, 0, 160), ('9.10.2 Interface', 0, 1, 140)],
+             '9.10.1 Interface'),
+            ('inside_sentence', [('Interface', None, 1, 140)], 'The Interface is available'),
+            ('shared_line', [('Interface', None, 1, 140), ('Interface', None, 1, 140)], 'Interface'),
+        )
+        for name, entries, title in cases:
+            with self.subTest(case=name):
+                self.output = self.root / name
+                self.source.write_bytes(outlined_pdf(entries, [line(entries[0][0], 20, 160),
+                                                               line(title, 20, 140, 12)]))
+                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+                      self.observed_reviews() as review):
+                    report = self.convert()
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                page = report['pages'][1]
+                self.assertEqual(review.call_count, 1)
+                self.assertFalse(any(block['kind'] == 'heading' for block in page['blocks']))
+                self.assertIn(title, document)
+                self.assertIn('heading_unresolved', page['issues'])
+                self.assertTrue(any(block['kind'] == 'notice' and 'bookmarked heading' in
+                                    document.encode()[slice(*block['byte_range'])].decode()
+                                    for block in page['blocks']))
+
+    def test_bookmark_does_not_change_page_outcome_or_reviews(self):
+        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
+        from docling.datamodel.base_models import ConversionStatus, InputFormat
+        from docling.datamodel.document import ConversionResult, InputDocument
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+
+        pages = [line('Parent', 20, 160, 12),
+                 ' '.join((line('Section title', 20, 160, 12), line('Section body', 20, 130)))]
+        for outcome in ('accepted', 'resolved', 'unresolved'):
+            observations = []
+            for bookmarked in (False, True):
+                self.output = self.root / f'{outcome}-{bookmarked}'
+                data = (outlined_pdf([('Parent', None, 0, 160), ('Section title', 0, 1, 160)], pages)
+                        if bookmarked else make_pdf(pages))
+                self.source.write_bytes(data)
+                source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
+                opinion = DoclingDocument(name='review')
+                opinion.add_page(page_no=2, size=Size(width=200, height=200))
+                if outcome == 'resolved':
+                    for value, (bottom, top) in (('Section title', (157, 176)), ('Section body', (127, 142))):
+                        opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+                            page_no=2, charspan=(0, len(value)), bbox=BoundingBox(
+                                l=18, b=bottom, r=120, t=top, coord_origin=CoordOrigin.BOTTOMLEFT)))
+                result = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
+                first_pass = (self.transform_first_pass(lambda items: [p for p in items if p.page_num != 2])
+                              if outcome != 'accepted' else contextlib.nullcontext())
+                with (first_pass, mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
+                      mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
+                      mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=result) as review):
+                    report = self.convert()
+                document = (self.output / 'document.md').read_bytes()
+                page = report['pages'][1]
+                notices = [document[slice(*b['byte_range'])] for b in page['blocks'] if b['kind'] == 'notice']
+                observations.append((page['status'], page['second_pass'], page['second_pass_reasons'],
+                                     page['issues'], notices, review.call_count))
+                if bookmarked:
+                    with self.subTest(outcome=outcome, check='heading'):
+                        self.assertIn(b'## Section title', document)
+            with self.subTest(outcome=outcome, check='outcome unchanged'):
+                self.assertEqual(observations[0], observations[1])
+                self.assertEqual(observations[1][1], {'accepted': 'not_needed', 'resolved': 'resolved',
+                                                       'unresolved': 'unresolved'}[outcome])
+
+    def test_out_of_order_native_text_makes_boundary_unsafe(self):
+        for name, lines in (
+            ('above_stored_after', (('Title', 140), ('Above title', 170), ('Below title', 110))),
+            ('below_stored_before', (('Below title', 110), ('Title', 140), ('Above title', 170))),
+        ):
+            with self.subTest(case=name):
+                self.output = self.root / name
+                content = ' '.join(line(text, 20, y) for text, y in lines)
+                self.source.write_bytes(outlined_pdf([('Title', None, 1, 140)],
+                                                     [line('First page', 20, 160), content]))
+                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+                      self.observed_reviews() as review):
+                    report = self.convert()
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                self.assertEqual(review.call_count, 1)
+                self.assertFalse(any(block['kind'] == 'heading' for block in report['pages'][1]['blocks']))
+                self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+                self.assertIn('bookmarked heading', document)
+                positions = [document.index(text) for text, _ in lines]
+                self.assertEqual(positions, sorted(positions))
+
+    def test_repeated_margin_and_page_number_do_not_block_safe_heading(self):
+        content = ' '.join((line('2', 20, 10), line('New topic', 20, 150, 12),
+                            line('Body text', 20, 110), line('Running header', 20, 190)))
+        self.source.write_bytes(outlined_pdf([('New topic', None, 1, 150)],
+                                             [line('Running header', 20, 190), content]))
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        self.assertIn('# New topic', document)
+        self.assertIn('Body text', document)
+        self.assertEqual(document.count('Running header'), 2)
+
+    def test_two_line_heading_caps_depth_and_escapes_markdown(self):
+        entries: list[tuple[str, int | None, int | None, int | None]] = [
+            (f'Parent {n}', n - 1 if n else None, None, None) for n in range(6)]
+        entries.append(('Alpha [beta] & gamma', 5, 1, 160))
+        content = ' '.join((line('Before heading', 20, 185), line('Alpha [beta] &', 20, 160, 12),
+                            line('gamma', 20, 148, 12), line('After heading', 20, 110)))
+        self.source.write_bytes(outlined_pdf(entries, [line('First page', 20, 160), content]))
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        self.assertIn(r'###### Alpha \[beta\] \& gamma', document)
+        self.assertEqual(document.count('Alpha'), 1)
+        self.assertLess(document.index('Before heading'), document.index('Alpha'))
+        self.assertLess(document.index('gamma'), document.index('After heading'))
+
+    def test_heading_with_native_line_end_hyphen_has_no_control_character(self):
+        content = ' '.join((line('inter-', 20, 160, 12), line('national', 20, 148, 12),
+                            line('Body text', 20, 110)))
+        self.source.write_bytes(outlined_pdf([('inter-national', None, 1, 160)],
+                                             [line('First page', 20, 160), content]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertIn('inter\x02national', list(extraction)[1].text)
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_bytes()
+        self.assertEqual(review.call_count, 1)
+        headings = [b for b in report['pages'][1]['blocks'] if b['kind'] == 'heading']
+        self.assertEqual(len(headings), 1)
+        title = document[slice(*headings[0]['byte_range'])]
+        self.assertIn(b'inter-', title)
+        self.assertIn(b'national', title)
+        self.assertNotIn(b'\x02', document)
+
+    def test_running_header_bookmark_remains_plain_with_notice(self):
+        self.source.write_bytes(outlined_pdf([('Running title', None, 1, 190)],
+                                             [line('Running title', 20, 190),
+                                              ' '.join((line('Running title', 20, 190),
+                                                        line('Body text', 20, 140)))]))
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(review.call_count, 1)
+        self.assertNotIn('\n# Running title', document)
+        self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+        self.assertIn('bookmarked heading', document)
+        self.assertEqual(document.count('Running title'), 2)
+
+    def test_no_bookmark_does_not_invent_heading(self):
+        self.source.write_bytes(make_pdf([line('An unbookmarked title', 20, 160, 16)]))
+        with self.observed_reviews() as review:
+            self.convert()
+        self.assertEqual(review.call_count, 0)
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertIn('An unbookmarked title', document)
+        self.assertNotIn('\n# An unbookmarked title', document)
+
+    def test_bookmark_matching_only_ocr_does_not_create_heading(self):
+        from test_conversion_visual import controlled_lines, raster
+        from test_outline import outlined_pdf as add_outline
+
+        data = scanned_pdf(raster())
+        with mock.patch('test_outline.make_pdf', return_value=data):
+            self.source.write_bytes(add_outline([('Limit: -5 to +8 mm', None, 0, 130)]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertNotIn('Limit: -5 to +8 mm', next(extraction).text)
+        with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+              mock.patch.object(RapidOCR, '__call__', autospec=True,
+                                side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])),
+              self.observed_reviews()):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertIn('Limit:', document)
+        self.assertFalse(any(b['kind'] == 'heading' for b in report['pages'][0]['blocks']))
+
+    def test_bookmark_without_vertical_position_is_not_a_heading_and_readers_unchanged(self):
+        self.source.write_bytes(outlined_pdf([('Title without position', None, 0, None)],
+                                             [line('Title without position', 20, 160, 12)]))
+        before_inspection = inspect_pdf(self.source)
+        before_analysis = knowflake_convert.analyze_pdf(self.source)
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            before_text = [page.text for page in extraction]
+        with self.observed_reviews() as review:
+            self.convert()
+        self.assertEqual(review.call_count, 0)
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertIn('Title without position', document)
+        self.assertNotIn('\n# Title without position', document)
+        self.assertEqual(inspect_pdf(self.source), before_inspection)
+        self.assertEqual(knowflake_convert.analyze_pdf(self.source), before_analysis)
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertEqual([page.text for page in extraction], before_text)
 
     def test_failed_required_late_call_does_not_publish(self):
         from docling.document_converter import DocumentConverter
