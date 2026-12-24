@@ -21,7 +21,7 @@ Font size, a parser's opinion or a bookmark's target page alone never make a hea
 ## C4b · Where it may be written
 
 - **Independently of the page outcome:** accepted, resolved by a review, unresolved, or excluded under R3. The page's status, reasons, notices and table results do not change; confirming a heading neither triggers nor avoids a review.
-- **Only at a safe boundary.** When a page falls back to native text order, a heading is written only if the text printed above it comes before it and the text printed below it comes after it. Repeated margin lines and bare page numbers in the margin are ignored for this comparison; anything with an unknown position counts as unsafe. Otherwise text of the previous section could end up under the new heading, which C4 forbids. In this comparison only, a margin line is also ignored if the same text, apart from one number at the same end of the line, stands in the same margin on another page and that number advances exactly with the page, as in "20 1 SUMMARY" and "22 1 SUMMARY"; not if a page could not be read (addition owner-approved 2026-12-24).
+- **Only at a safe boundary, by one rule for every page outcome** (tightened, owner-approved 2026-12-24). A heading is written only if everything printed above it comes before it, everything printed below it comes after it, and nothing stands beside it at its own height. No text below it may stand wholly left of it, and no text may stand wholly right of it both above and below, which would be a neighboring column. Text with an unknown position makes the heading unsafe; an unsafe heading stays text at its place, because text of another section could otherwise end up under it, which C4 forbids. Repeated margin lines and bare page numbers are ignored for this comparison if the whole line stands in the margin. In this comparison only, such a line is also ignored if the same text, apart from one number at the same end of the line, stands in the same margin on another page and that number advances exactly with the page, as in "20 1 SUMMARY" and "22 1 SUMMARY"; not if a page could not be read (addition owner-approved 2026-12-24).
 - The heading replaces its line at the same place, once, with the bookmark's depth (at most six). Words, order and native byte ranges of the page stay the same; the text around it becomes separate blocks with their own ranges.
 - A heading does not claim that a disputed table below it is a table.
 
@@ -53,7 +53,7 @@ A prototype of these rules on public manuals (without the parent-number and shar
 | M10, English, 250 pages | 682 | 21 |
 | B04, German record, 82 pages | 216 | 4 |
 
-**Correction, 2026-12-24.** The prototype ignored every digit in repeated margin lines, which these rules never allowed. Headings actually written with these rules, including the addition to C4b, without Docling and OCR: M03 790, M05 2,039, M06 2,010, M07 56, M14 105, M09 52, M10 23, B04 3.
+**Correction, 2026-12-24.** The prototype ignored every digit in repeated margin lines, which these rules never allowed. Headings actually written with these rules, including the tightened C4b and its addition, without Docling and OCR: M03 711, M05 1,851, M06 1,835, M07 56, M14 98, M09 48, M10 20, B04 1. In M03 the headings "A.6 CPU 1214C" and "A.7 CPU 1215C" stay text, because table columns stand right of them both above and below; R4-F is therefore not met.
 
 The low results come mainly from the safe-boundary rule: some manuals store page numbers, tables or columns in another order than printed. They stay text with a notice.
 
