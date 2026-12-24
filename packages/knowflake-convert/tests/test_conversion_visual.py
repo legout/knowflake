@@ -193,6 +193,21 @@ class VisualConversionTests(unittest.TestCase):
         document, _, _ = self.outputs()
         self.assertEqual(document.decode('utf-8').count('Limit: -5 to +8 mm'), 1)
 
+    def test_coincident_line_end_hyphen_is_no_conflict(self):
+        from rapidocr import RapidOCR
+
+        self.source.write_bytes(scanned_pdf(raster(), (
+            b'q 180 0 0 90 10 60 cm /Im1 Do Q BT /F1 11.1 Tf 3 Tr 16 124 Td (Limit: -5 to inter-) Tj ET '
+            b'BT /F1 11.1 Tf 3 Tr 16 106 Td (national 3 mm) Tj ET')))
+        with pypdfium2.PdfDocument(self.source) as pdf:
+            self.assertIn('inter\x02national', pdf[0].get_textpage().get_text_bounded())
+        with mock.patch.object(RapidOCR, '__call__', controlled_lines(['Limit: -5 to inter-', 'national 3 mm'])):
+            self.convert(check_review=0)
+        document, _, report = self.outputs()
+        self.assertEqual(report['pages'][0]['second_pass_reasons'], [])
+        self.assertEqual(document.count(b'inter-\nnational'), 1)
+        self.assertNotIn(b'\x02', document)
+
     def test_coincident_conflict_is_excluded_from_review(self):
         from rapidocr import RapidOCR
 

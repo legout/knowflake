@@ -7,10 +7,12 @@ returned opinion is evidence to check against PDFium's positioned native text, n
 """
 
 import io
+import re
 from importlib.metadata import version
 
 from .inspection import InspectionError, _words
 
+LINE_HYPHEN = "\x02"  # PDFium's one character for a hyphen and the line break after it
 _SLACK = 1.0  # points a native span centre may sit outside the opinion's box
 _LAYOUT_MODEL = "docling-project/docling-layout-heron"
 _TABLE_MODEL = "docling-project/docling-models:model_artifacts/tableformer/accurate"
@@ -104,7 +106,8 @@ def _supported(document, number, native):
         inside = [i for i, s in enumerate(spans) if i not in claimed
                   and left - _SLACK <= (s["box"][0] + s["box"][2]) / 2 <= right + _SLACK
                   and bottom - _SLACK <= (s["box"][1] + s["box"][3]) / 2 <= top + _SLACK]
-        if not inside or _native_words(text, [spans[i] for i in inside]) != _words(item.text):
+        value = _native_words(text, [spans[i] for i in inside])
+        if not inside or not reads_as(value, _words(item.text)):
             return None  # the opinion's text is not the native text, in native order, at its position
         if len(_columns([spans[i] for i in inside])) != 1:
             return None  # fused across a gutter-wide gap: no column assignment
@@ -112,10 +115,16 @@ def _supported(document, number, native):
                   max(spans[i]["box"][2] for i in inside), max(spans[i]["box"][3] for i in inside)]
         placed.append(extent)
         claimed.update(inside)
-        result.append((item.text, [left, bottom, right, top], [spans[i]["byte_range"] for i in inside]))
+        result.append((value, [left, bottom, right, top], [spans[i]["byte_range"] for i in inside]))
     if len(claimed) != len(spans) or not result or not _column_order(placed):
         return None  # unaccounted native text, or an order that is not one column at a time, top-down
     return result
+
+
+def reads_as(native, other):
+    """True when ``other`` is the native words; only at a native line-end hyphen may it join the line parts."""
+    return native == other or (LINE_HYPHEN in native and re.fullmatch(
+        re.escape(native).replace(LINE_HYPHEN, "(?:- ?)?"), other) is not None)
 
 
 def _native_words(text, spans):

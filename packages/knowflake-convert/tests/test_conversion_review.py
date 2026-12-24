@@ -144,6 +144,38 @@ class SelectiveReviewTests(unittest.TestCase):
         self.assert_unresolved_native(self.run_positioned_opinion(lines, opinion),
                                       ['Value 150 kB', 'Value 105 kB'], 'page_unaccounted')
 
+    def test_line_end_hyphen_opinion_keeps_native_hyphen_and_line_break(self):
+        from knowflake_convert import extract_pdf
+
+        lines = [line('A well-known inter-', 20, 160), line('national value', 20, 148)]
+        both = (18, 145, 190, 172)
+        for name, opinion in {
+                'joined': [('A well-known international value', both)],
+                'kept': [('A well-known inter- national value', both)],
+                'closed': [('A well-known inter-national value', both)],
+                'separate': [('A well-known inter-', (18, 158.5, 190, 172)),
+                             ('national value', (18, 145, 190, 157))]}.items():
+            with self.subTest(opinion=name):
+                self.stage = self.root / name
+                self.stage.mkdir()
+                document, _, report = self.run_positioned_opinion(lines, opinion)
+                page = report['pages'][1]
+                self.assertEqual(page['second_pass'], 'resolved')
+                with extract_pdf(self.source, pages=[2]) as extraction:
+                    native = next(extraction).text.encode('utf-8')
+                self.assertIn(b'inter\x02national', native)
+                blocks = [block for block in page['blocks'] if block['method'] == 'native']
+                self.assertEqual(b'\n'.join(document[slice(*block['byte_range'])] for block in blocks),
+                                 b'A well-known inter-\nnational value')
+                self.assertEqual(b''.join(native[slice(*r)] for block in blocks for r in block['native_byte_ranges']),
+                                 b'Awell-knowninter\x02nationalvalue')
+                self.assertNotIn(b'\x02', document)
+        self.stage = self.root / 'lost literal hyphen'
+        self.stage.mkdir()
+        self.assert_unresolved_native(
+            self.run_positioned_opinion(lines, [('A wellknown international value', both)]),
+            ['A well-known inter-\nnational value'], 'page_unaccounted')
+
     def test_spanning_heading_does_not_validate_interleaved_columns(self):
         import pypdfium2
 

@@ -165,8 +165,6 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertNotIn(b'\x02', document)
 
     def test_line_end_hyphen_in_table_cell(self):
-        import csv
-
         content = grid().replace(line(r'caf\351, tea', 125, 130, 8),
                                  line('inter-', 125, 135, 8) + ' ' + line('national', 125, 125, 8))
         self.source.write_bytes(make_pdf([content]))
@@ -175,14 +173,43 @@ class ConvertPdfTests(unittest.TestCase):
         with self.observed_reviews() as review:
             report = self.convert()
         self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][0]['second_pass'], 'not_needed')
+        page = report['pages'][0]
+        self.assertEqual((page['status'], page['second_pass']), ('partial', 'not_needed'))
+        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])  # wrapped cells are unsupported
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
-        tables = [item for item in mapping['items'] if item['kind'] == 'table']
-        self.assertEqual(len(tables), 1, 'the authored grid remains a supported table')
-        with (self.output / tables[0]['path']).open(encoding='utf-8', newline='') as csv_file:
-            rows = list(csv.reader(csv_file))
-        self.assertEqual(rows[1][2], 'inter-\nnational')
-        self.assertTrue(all('\x02' not in cell for row in rows for cell in row))
+        self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
+        self.assertFalse((self.output / 'tables').exists())
+        document = (self.output / 'document.md').read_bytes()
+        self.assertIn(b'inter-\nnational', document)
+        self.assertNotIn(b'\x02', document)
+
+    def test_hyphen_ending_a_table_row_stays_in_its_cell(self):
+        import csv
+
+        self.source.write_bytes(make_pdf([grid().replace(line(r'caf\351, tea', 125, 130, 8),
+                                                         line('tea-', 125, 130, 8))]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertIn('tea\x02002', next(extraction).text)
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'text')
+        with (self.output / 'tables' / '0001.csv').open(encoding='utf-8', newline='') as table:
+            self.assertEqual(list(csv.reader(table))[1:], [['001', '-5', 'tea-'], ['002', '+8', 'say "hi"']])
+        self.assertNotIn(b'\x02', (self.output / 'document.md').read_bytes())
+
+    def test_line_end_hyphen_ranges_stay_unknown_when_not_unique(self):
+        # Two line-end hyphens in a row; "aligned" also stands alone further down.
+        self.source.write_bytes(make_pdf([' '.join((line('A well-', 20, 175), line('known self-', 20, 163),
+                                                    line('aligned', 20, 151), line('aligned', 20, 100)))]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        document = (self.output / 'document.md').read_bytes()
+        blocks = [b for b in report['pages'][0]['blocks'] if b['method'] == 'native']
+        self.assertEqual([document[slice(*b['byte_range'])] for b in blocks],
+                         [b'A well-\nknown self-\naligned', b'aligned'])
+        self.assertEqual([b['native_byte_ranges'] for b in blocks], [None, None])
 
     def test_textless_rule_and_figure_do_not_trigger_review(self):
         drawings = {'rule': '20 110 m 180 110 l S',
