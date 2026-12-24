@@ -211,6 +211,88 @@ class ConvertPdfTests(unittest.TestCase):
                          [b'A well-\nknown self-\naligned', b'aligned'])
         self.assertEqual([b['native_byte_ranges'] for b in blocks], [None, None])
 
+    def test_line_end_hyphen_joins_only_the_items_it_belongs_to(self):
+        joint = ' '.join((line('inter-', 20, 180), line('national 15', 20, 168)))
+        listed = ' '.join((line('-', 20, 100), line('national 15', 30, 100), line('-', 20, 88), line('second', 30, 88)))
+        wrapped = ' '.join((line('-', 20, 100), line('well inter-', 30, 100), line('national 15', 30, 88),
+                            line('-', 20, 76), line('second', 30, 76)))
+        numbered = ' '.join((line('1. well inter-', 20, 100), line('national 15', 30, 88), line('2. second', 20, 76)))
+        # PDFium ends the page with a literal hyphen; LiteParse still reads the second pair as "international".
+        repeated = ' '.join((line('inter-', 20, 180), line('national', 20, 168),
+                             line('national', 20, 88), line('inter-', 20, 100)))
+        twice = ' '.join((line('inter-', 20, 180), line('national', 20, 168),
+                          line('inter-', 20, 100), line('national', 20, 88)))
+        cases = {  # content, first list item's block text (None: as parsed), native text, accepted
+            'joint of another pair': (repeated, None, 'inter\x02national\r\nnational\r\ninter-', False),
+            'two joints of the same words': (twice, None, 'inter\x02national\r\ninter\x02national', True),
+            'list item without its first word': (f'{joint} {listed}', '15',
+                                                 'inter\x02national 15\r\n- national 15\r\n- second', False),
+            'list item without a numbered word': (numbered, 'international 15',
+                                                  '1. well inter\x02national 15\r\n2. second', False),
+            'list item': (f'{joint} {listed}', None, 'inter\x02national 15\r\n- national 15\r\n- second', True),
+            'no-break space': (joint.replace('inter-', r'10\240V inter-'), None,
+                               '10\xa0V inter\x02national 15', True),
+            'wrapped list item': (wrapped, None, '- well inter\x02national 15\r\n- second', True),
+            'wrapped numbered item': (numbered, None, '1. well inter\x02national 15\r\n2. second', True),
+        }
+        for name, (content, damaged, native, accepted) in cases.items():
+            with self.subTest(name):
+                self.output = self.root / name
+                self.source.write_bytes(make_pdf([content]))
+                with knowflake_convert.extract_pdf(self.source) as extraction:
+                    self.assertEqual(next(extraction).text, native)
+
+                def damage(pages, text=damaged):
+                    blocks = list(pages[0].blocks)
+                    if text is not None:
+                        first = next(i for i, b in enumerate(blocks) if b.kind == 'list_item')
+                        self.assertTrue(blocks[first].text.endswith(' ' + text))
+                        blocks[first] = dataclasses.replace(blocks[first], text=text)
+                    return [dataclasses.replace(pages[0], blocks=blocks)]
+
+                with self.transform_first_pass(damage), self.observed_reviews() as review:
+                    page = self.convert()['pages'][0]
+                self.assertEqual((review.call_count, page['second_pass_reasons']),
+                                 (0, []) if accepted else (1, ['reading_order_conflict']))
+                document = (self.output / 'document.md').read_bytes()
+                self.assertIn(b'inter-\nnational', document)
+                self.assertNotIn(b'\x02', document)
+
+    def test_line_end_hyphen_inside_one_item_keeps_its_line_break(self):
+        encoded, literal = line(r'VAL\002UE', 20, 180), line('VAL-UE', 20, 140)
+        cases = {  # content, native text, native blocks, their native ranges
+            'only': (encoded, 'VAL\x02UE', [b'VAL-\nUE'], [[[0, 6]]]),
+            'beside a literal hyphen': (f'{encoded} {literal}', 'VAL\x02UE\r\nVAL-UE',
+                                        [b'VAL-\nUE', b'VAL-UE'], [None, None]),
+        }
+        for name, (content, native, expected, ranges) in cases.items():
+            with self.subTest(name):
+                self.output = self.root / name
+                self.source.write_bytes(make_pdf([content]))
+                with knowflake_convert.extract_pdf(self.source) as extraction:
+                    self.assertEqual(next(extraction).text, native)
+                with self.observed_reviews() as review:
+                    report = self.convert()
+                self.assertEqual(review.call_count, 0)
+                document = (self.output / 'document.md').read_bytes()
+                blocks = [b for b in report['pages'][0]['blocks'] if b['method'] == 'native']
+                self.assertEqual([document[slice(*b['byte_range'])] for b in blocks], expected)
+                self.assertEqual([b['native_byte_ranges'] for b in blocks], ranges)
+
+    def test_item_without_one_native_place_is_reviewed_not_flattened(self):
+        # The parser gives both items the same box, so neither can be told from the other.
+        self.source.write_bytes(make_pdf([line(r'VAL\002UE', 20, 180) + ' ' + line('VAL-UE', 20, 140)]))
+
+        def displace(pages):
+            first, second = pages[0].text_items
+            return [dataclasses.replace(pages[0], text_items=[first, dataclasses.replace(second, y=first.y)])]
+
+        with self.transform_first_pass(displace), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][0]['second_pass_reasons'], ['reading_order_conflict'])
+        self.assertIn(b'VAL-\nUE\nVAL-UE', (self.output / 'document.md').read_bytes())
+
     def test_textless_rule_and_figure_do_not_trigger_review(self):
         drawings = {'rule': '20 110 m 180 110 l S',
                     'figure': '20 30 100 60 re S 20 30 m 120 90 l S'}

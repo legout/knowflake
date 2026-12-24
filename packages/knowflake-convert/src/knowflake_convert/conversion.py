@@ -399,7 +399,8 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
     extra += ["rapidocr"] if visuals.ran else []
     if "ocr_native_conflict" in visuals.issues:
         reasons.add(CONFLICT)
-    structure, reason = _structure(parsed, text, tables) if parsed is not None else (None, "page_unaccounted")
+    places = _native_places(parsed, native, frame) if parsed is not None else {}
+    structure, reason = _structure(parsed, text, places, tables) if parsed is not None else (None, "page_unaccounted")
     opinion = None
     if structure is None or reasons:
         if structure is None and DISPUTE not in reasons:  # an unverified table block also fails the body check
@@ -434,10 +435,12 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
                 spans = [_native_range(plain.text, item.text) for item in group]
                 spans = None if None in spans else spans
                 if heading:
-                    body = "#" * min(heading, 6) + " " + _escape(" ".join(item.text.strip() for item in group))
+                    parts = [_native_text(item, text, places).replace(LINE_HYPHEN, "- ").strip() for item in group]
+                    body = "#" * min(heading, 6) + " " + _escape(" ".join(parts))  # a heading is one line
                     blocks.append(writer.block(body, number, "heading", "native", box, spans))
                 else:
-                    body = "\n".join(_escape(item.text) for item in group if item.text.strip())
+                    body = "\n".join(_native_lines(_native_text(item, text, places))
+                                     for item in group if item.text.strip())
                     blocks.append(writer.block(body, number, "text", "native", box, spans))
     _visual_blocks(visuals, number, writer, blocks)
     _gap_notices(issues, number, writer, blocks)
@@ -490,7 +493,40 @@ def _page(number, status, method, issues, reasons, blocks, outcome=None, extra=(
             "second_pass_reasons": sorted(reasons), "second_pass": outcome or "not_needed", "blocks": blocks}
 
 
-def _structure(parsed, text, tables=()):
+def _native_places(parsed, native, frame):
+    """{id(item): (start, end)} in the native text for each LiteParse item whose text stands exactly once inside
+    the item's own box and is claimed by no other item. Empty for a page without a line-end hyphen."""
+    if frame is None or LINE_HYPHEN not in native.text:
+        return {}
+    # LiteParse writes thin and no-break spaces as plain ones; one for one, so the offsets stay native.
+    plain, places = re.sub(r"\s", " ", native.text.replace(LINE_HYPHEN, "-")), {}
+    for item in parsed.text_items:
+        value, box = re.sub(r"\s", " ", item.text.strip()), _pdf_box(item, frame)
+        if not value or box is None:
+            continue
+        found, start = [], plain.find(value)
+        while start >= 0:
+            first, last = (len(native.text[:n].encode("utf-8")) for n in (start, start + len(value)))
+            spans = [s["box"] for s in native.spans if s["byte_range"][0] < last and first < s["byte_range"][1]]
+            if all(b and box[0] <= (b[0] + b[2]) / 2 <= box[2] and box[1] <= (b[1] + b[3]) / 2 <= box[3]
+                   for b in spans):
+                found.append((start, start + len(value)))
+            start = plain.find(value, start + 1)
+        if len(found) == 1:
+            places[id(item)] = found[0]
+    return {i: a for i, a in places.items()
+            if not any(i != j and a[0] < b[1] and b[0] < a[1] for j, b in places.items())}
+
+
+def _native_text(item, text, places):
+    """The item's text, with the native line-end hyphens where its place is known."""
+    if id(item) not in places:
+        return item.text
+    pairs = zip(text[slice(*places[id(item)])], item.text.strip(), strict=True)
+    return "".join(LINE_HYPHEN if there == LINE_HYPHEN else char for there, char in pairs)
+
+
+def _structure(parsed, text, places, tables=()):
     """[(block, column groups)] when LiteParse's blocks account for exactly the native text in a checkable
     order, else (None, reason). A verified table replaces the blocks of its items as (table, None) at its
     first block; a block mixing table and other items stays a dispute. A rule or figure without
@@ -499,7 +535,7 @@ def _structure(parsed, text, tables=()):
     items, blocks = parsed.text_items, parsed.blocks
     if blocks is None or not items:
         return None, "page_unaccounted"
-    raw, plain = _words(text), text.replace(LINE_HYPHEN, "-")
+    plain = text.replace(LINE_HYPHEN, "-")
     flat = _words(plain)
     if (Counter(c for c in plain if not c.isspace()) != Counter(c for i in items for c in i.text if not c.isspace())
             or any(_words(i.text) not in flat for i in items)
@@ -531,23 +567,29 @@ def _structure(parsed, text, tables=()):
             return None, "reading_order_conflict"  # e.g. separate column blocks: left to review
         previous = top
         groups = _columns(members)
-        measured = _joined([_words(item.text) for group in groups for item in group if item.text.strip()], raw)
-        # LiteParse drops a list item's marker from the block text; the emitted text comes from the items.
-        if block.kind == "list_item" and not reads_as(measured, _words(block.text)):
-            measured = measured.partition(" ")[2]
-        if not reads_as(measured, _words(block.text)):
+        shown = [item for group in groups for item in group if item.text.strip()]
+        if LINE_HYPHEN in text and any(id(i) not in places and "-" in i.text.strip()[:-1] for i in shown):
+            return None, "reading_order_conflict"  # that hyphen may be a line end the item does not show
+        measured = _joined(shown, text, places)
+        # LiteParse keeps a list item's marker apart from the block text; the emitted text comes from the items.
+        if (not reads_as(measured, _words(block.text)) and not (block.kind == "list_item" and reads_as(
+                measured.removeprefix(_words(block.marker or "") + " "), _words(block.text)))):
             return None, "reading_order_conflict"  # LiteParse and the measured columns disagree
         result.append((block, groups))
     return result, None
 
 
-def _joined(values, raw):
-    """``values`` as words; where the native words ``raw`` run on over a line-end hyphen, that character."""
+def _joined(items, text, places):
+    """The items' words; a line-end hyphen joins two items only where they adjoin at it in the native text."""
     out = ""
-    for value, following in itertools.pairwise([*values, ""]):
-        # ``following`` may itself end in a line-end hyphen, which ``raw`` holds as that character.
-        runs_on = value.endswith("-") and following and value[:-1] + LINE_HYPHEN + following.removesuffix("-") in raw
-        out += value[:-1] + LINE_HYPHEN if runs_on else value + " "
+    for item, following in itertools.pairwise([*items, None]):
+        value = _words(_native_text(item, text, places))
+        if value.endswith(LINE_HYPHEN):
+            if id(following) in places and places[id(following)][0] == places[id(item)][1]:
+                out += value
+                continue
+            value = value[:-1] + "-"
+        out += value + " "
     return out.rstrip(" ")
 
 
