@@ -653,6 +653,52 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertIn('Body text', document)
         self.assertEqual(document.count('Running header'), 2)
 
+    def test_footer_with_an_advancing_page_number_does_not_block_a_safe_heading(self):
+        cases = {  # margin line of page 1 and its height, that of page 2, ignored
+            'number first': ('19 1 SUMMARY', 10, '20 1 SUMMARY', True),
+            'number last': ('1 SUMMARY 19', 10, '1 SUMMARY 20', True),
+            'number does not follow the page': ('19 1 SUMMARY', 10, '21 1 SUMMARY', False),
+            'number unchanged at one end, other text': ('19 1 SUMMARY', 10, '20 2 SUMMARY', False),
+            'number at different ends': ('19 SUMMARY', 10, 'SUMMARY 20', False),
+            'other margin': ('19 1 SUMMARY', 190, '20 1 SUMMARY', False),
+            'decimal section number': ('1.1 SUMMARY', 10, '1.2 SUMMARY', False)}
+        for name, (first, y, footer, ignored) in cases.items():
+            with self.subTest(name):
+                headings, issues, blocks = self.headings_of(
+                    [('New topic', None, 1, 150)],
+                    [(footer, 20, 10), ('New topic', 20, 150, 12), ('Body text', 20, 110)],
+                    first=first, first_y=y, native=True)
+                self.assertEqual(headings, ['# New topic'] if ignored else [])
+                self.assertEqual('heading_unresolved' in issues, not ignored)
+                self.assertTrue(blocks[0].startswith(footer))
+        # In the body the same line is a row, not a footer.
+        headings, _, _ = self.headings_of(
+            [('New topic', None, 1, 150)], [('20 1 SUMMARY', 20, 30), ('New topic', 20, 150, 12), ('Body', 20, 110)],
+            first='19 1 SUMMARY', first_y=30, native=True)
+        self.assertEqual(headings, [])
+
+    def test_unread_page_leaves_a_numbered_footer_in_the_order_check(self):
+        from knowflake_convert import headings
+        read = headings.extract_page
+
+        def damaged(document, index):
+            page = read(document, index)
+            if index == 2:
+                page.status, page.text, page.spans = 'failed', None, []
+            return page
+
+        self.source.write_bytes(outlined_pdf([('New topic', None, 1, 150)], [
+            line('19 1 SUMMARY', 20, 10),
+            ' '.join((line('20 1 SUMMARY', 20, 10), line('New topic', 20, 150, 12), line('Body text', 20, 110))),
+            line('Third page', 20, 160)]))
+        for unread, expected in ((False, ['# New topic']), (True, [])):
+            self.output = self.root / f'unread-{unread}'
+            with (self.subTest(unread=unread), self.observed_reviews(),
+                  self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+                  mock.patch.object(headings, 'extract_page', damaged if unread else read)):
+                report = self.convert()
+                self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'], expected)
+
     def test_two_line_heading_caps_depth_and_escapes_markdown(self):
         entries: list[tuple[str, int | None, int | None, int | None]] = [
             (f'Parent {n}', n - 1 if n else None, None, None) for n in range(6)]

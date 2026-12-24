@@ -46,27 +46,29 @@ class Headings:
             b["place"], b["written"] = None, False
             self.by_page[b["page"]].append(b)
         self.margins = Counter()  # (line text, margin) -> number of pages
+        self.paged = Counter()  # (line text without its number, margin, number's end, number - page) -> number of pages
         self.unplaced = set()  # texts of lines without a position: they may stand in a margin
         self.edges = {}  # page with bookmarks -> [(line text, margin, byte range, box)] of its margin lines
         if all(b["page"] is None or b["y"] is None for b in self.bookmarks):
             return
-        found, complete = {}, True
+        found, self.complete = {}, True
         for index in range(page_count):
             page = extract_page(document, index)
             if page.status == "failed":
-                complete = False
+                self.complete = False
                 continue
             lines = native_lines(page, _origins(document, index, page))
             edges = [(line.text, zone, line.range, line.box) for line in lines if (zone := _margin(line, page.page_box))]
             self.margins.update({(text, zone) for text, zone, *_ in edges})
+            self.paged.update({key for text, zone, *_ in edges for key in _page_numbers(text, zone, index)})
             self.unplaced.update(line.text for line in lines if line.base is None)
             if index in self.by_page:
                 self.edges[index] = edges
             if page.rotation == 0:
                 found.update(_match(self.by_page.get(index, ()), lines, page.page_box))
-        self._confirm(found, complete)
+        self._confirm(found)
 
-    def _confirm(self, found, complete):
+    def _confirm(self, found):
         """Check each match against the page margins of the whole document and its parent's section number."""
         numbers, parents = {}, []  # known section numbers by outline position; the current ancestors
         for i, b in enumerate(self.bookmarks):
@@ -77,7 +79,7 @@ class Headings:
             lines, number, zones = found.get(id(b), (None, None, ()))
             number = own.group(1) if own else number
             if lines is not None and not any(
-                    zone and (not complete or line.text in self.unplaced or self.margins[line.text, zone] > 1)
+                    zone and (not self.complete or line.text in self.unplaced or self.margins[line.text, zone] > 1)
                     for line, zone in zip(lines, zones, strict=True)) and (
                     None in (number, parent) or number.rpartition(".")[0] == parent):
                 b["place"] = [line.range for line in lines]
@@ -92,13 +94,15 @@ class Headings:
         """The entries of ``written`` {piece key: bookmark} whose heading keeps its place in the emitted order of the
         page's ``pieces`` [(key, box)]: text printed above it comes before it, text printed below it after it.
         Text left of and below a heading that comes after it may continue the section of its own column, so it is
-        unsafe too, unless a line reaching over both parts them or that column starts under the heading. With ``columns`` the order was checked by the
-        first pass or a review: a column may also be finished before the heading, or start after it. Repeated margin
-        lines and bare page numbers are ignored; text without a position is never safe."""
+        unsafe too, unless a line reaching over both parts them or that column starts under the heading. With
+        ``columns`` the order was checked by the first pass or a review: a column may also be finished before the
+        heading, or start after it. Repeated margin lines, bare page numbers and margin lines that repeat but for a
+        number advancing with the page are ignored; text without a position is never safe."""
         if not written:
             return {}
         ignored = [(place, box) for text, zone, place, box in self.edges.get(index, ())
-                   if box and (self.margins[text, zone] > 1 or text.isdecimal())]
+                   if box and (self.margins[text, zone] > 1 or text.isdecimal() or self.complete and any(
+                       self.paged[key] > 1 for key in _page_numbers(text, zone, index)))]
 
         def running(box):
             """True when the native text in ``box`` belongs to ignored lines, not only to their surroundings."""
@@ -256,6 +260,13 @@ def _whole(place, lines, middles):
 def _margin(line, page_box):
     """The page margin the line's baseline stands in ("top" or "bottom"), or None."""
     return None if line.base is None else _zone({"base": line.base}, page_box)
+
+
+def _page_numbers(text, zone, index):
+    """The keys of ``Headings.paged`` for a margin line that starts or ends with a number of its page."""
+    start, end = re.match(r"(\d{1,9}) (.+)", text), re.fullmatch(r"(.+) (\d{1,9})", text)
+    return ([(start.group(2), zone, "start", int(start.group(1)) - index)] if start else []) + (
+        [(end.group(1), zone, "end", int(end.group(2)) - index)] if end else [])
 
 
 def _middle(box):
