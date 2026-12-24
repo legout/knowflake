@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -143,6 +144,54 @@ class SelectiveReviewTests(unittest.TestCase):
         opinion = [('Value 105 kB', (18, 157, 90, 172)), ('Value 150 kB', (18, 127, 90, 142))]
         self.assert_unresolved_native(self.run_positioned_opinion(lines, opinion),
                                       ['Value 150 kB', 'Value 105 kB'], 'page_unaccounted')
+
+    def test_line_end_hyphen_opinion_keeps_native_hyphen_and_line_break(self):
+        from knowflake_convert import extract_pdf
+
+        lines = [line('A well-known inter-', 20, 160), line('national value', 20, 148)]
+        both = (18, 145, 190, 172)
+        for name, opinion in {
+                'joined': [('A well-known international value', both)],
+                'kept': [('A well-known inter- national value', both)],
+                'closed': [('A well-known inter-national value', both)],
+                'separate': [('A well-known inter-', (18, 158.5, 190, 172)),
+                             ('national value', (18, 145, 190, 157))]}.items():
+            with self.subTest(opinion=name):
+                self.stage = self.root / name
+                self.stage.mkdir()
+                document, _, report = self.run_positioned_opinion(lines, opinion)
+                page = report['pages'][1]
+                self.assertEqual(page['second_pass'], 'resolved')
+                with extract_pdf(self.source, pages=[2]) as extraction:
+                    native = next(extraction).text.encode('utf-8')
+                self.assertIn(b'inter\x02national', native)
+                blocks = [block for block in page['blocks'] if block['method'] == 'native']
+                self.assertEqual(b'\n'.join(document[slice(*block['byte_range'])] for block in blocks),
+                                 b'A well-known inter-\nnational value')
+                self.assertEqual(b''.join(native[slice(*r)] for block in blocks for r in block['native_byte_ranges']),
+                                 b'Awell-knowninter\x02nationalvalue')
+                self.assertNotIn(b'\x02', document)
+        self.stage = self.root / 'lost literal hyphen'
+        self.stage.mkdir()
+        self.assert_unresolved_native(
+            self.run_positioned_opinion(lines, [('A wellknown international value', both)]),
+            ['A well-known inter-\nnational value'], 'page_unaccounted')
+
+    def test_run_of_line_end_hyphen_characters_is_checked_promptly(self):
+        # A font may map any glyph to U+0002. The timer interrupts a comparison that would not end; the
+        # slow first import of Docling stays outside it.
+        importlib.import_module('docling.backend.docling_parse_backend')
+        importlib.import_module('docling.document_converter')
+        previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(20)
+        try:
+            outputs = self.run_positioned_opinion([line('start' + r'\002' * 60 + 'end', 20, 160, 5)],
+                                                  [('start' + '-' * 60 + 'enX', (18, 157, 190, 172))])
+        except KeyboardInterrupt:
+            self.fail('the opinion was not checked within 20 s')
+        self.assert_unresolved_native(outputs, ['start-\n', 'end'], 'page_unaccounted')
 
     def test_spanning_heading_does_not_validate_interleaved_columns(self):
         import pypdfium2

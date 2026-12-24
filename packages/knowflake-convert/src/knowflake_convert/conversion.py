@@ -7,16 +7,19 @@ images is recognized locally and kept apart from native text; crops are written 
 """
 
 import contextlib
+import copy
 import csv
 import ctypes
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
 import re
 import sys
 import tempfile
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -41,7 +44,7 @@ from .inspection import (
     _read_snapshot,
     _words,
 )
-from .review import Reviewer
+from .review import LINE_HYPHEN, Reviewer, reads_as
 from .tables import DISPUTE, RuledTables, find_tables
 from .visual import CONFLICT, Recognizer, no_visuals, read_visuals
 
@@ -183,7 +186,8 @@ def _stage(data, staging, created, reviewer, ruled, recognizer, images):
             raise InspectionError("cpu_unavailable") from None
         bookmarks = _bookmarks(data, document, page_count)
         parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
-                           keep_headers_footers=True, preserve_very_small_text=True)
+                           keep_headers_footers=True, preserve_very_small_text=True,
+                           max_pages=page_count)  # its own default stops at 1,000
         target = staging / "document.md"
         with target.open("xb") as out:
             created.append(target)
@@ -202,7 +206,9 @@ def _stage(data, staging, created, reviewer, ruled, recognizer, images):
         document.close()
     if all(block["method"] == "generated" for page in pages for block in page["blocks"]):
         raise InspectionError("no_usable_content")
-    engines = [e for e in (ruled.engine, recognizer.engine, reviewer.engine) if e]
+    used = any("liteparse" in page["engines"] for page in pages)
+    first_pass = {"name": "liteparse", "version": version("liteparse")} if used else None
+    engines = [e for e in (first_pass, ruled.engine, recognizer.engine, reviewer.engine) if e]
     return _finish(data, staging, created, pages, writer.items, engines, writer.assets)
 
 
@@ -354,6 +360,8 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
                                    number, "notice", "generated"))
         return _page(number, "failed", "unknown", issues, reasons, blocks)
     text = native.text or ""
+    plain = copy.copy(native)  # as the other engines read it; same length, so its offsets address the native text
+    plain.text = text.replace(LINE_HYPHEN, "-")
     issues.update(i for i in native.issues if i != "no_native_text")
     if inventory is None:
         issues.add("unknown_observation")
@@ -364,7 +372,7 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
             return _page(number, "blank", "native", issues, reasons, blocks)
     visuals = no_visuals()
     if inventory is None or inventory[0] or not text.strip():
-        visuals = read_visuals(document, index, native, recognizer, keep)
+        visuals = read_visuals(document, index, plain, recognizer, keep)
         issues.update(visuals.issues)
         if visuals.figures and not keep:
             issues.add("visual_content_omitted")
@@ -381,17 +389,19 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
     frame = _frame(native, parsed)
     tables, extra = [], []
     if parsed is not None:
+        extra.append("liteparse")
         candidates = []
         if inventory is None or inventory[3]:  # pdfplumber only where drawn paths could form a ruled grid
             candidates = ruled.candidates(index, native.page_box)
             extra.append("pdfplumber")
-        tables, dispute = find_tables(parsed, frame, native, candidates)
+        tables, dispute = find_tables(parsed, frame, plain, candidates)
         if dispute:
             reasons.add(dispute)
     extra += ["rapidocr"] if visuals.ran else []
     if "ocr_native_conflict" in visuals.issues:
         reasons.add(CONFLICT)
-    structure, reason = _structure(parsed, text, tables) if parsed is not None else (None, "page_unaccounted")
+    places = _native_places(parsed, native, frame) if parsed is not None else {}
+    structure, reason = _structure(parsed, text, places, tables) if parsed is not None else (None, "page_unaccounted")
     opinion = None
     if structure is None or reasons:
         if structure is None and DISPUTE not in reasons:  # an unverified table block also fails the body check
@@ -406,13 +416,12 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
             outcome = "unresolved" if opinion is None else "resolved"
     if opinion is not None:
         for value, box, spans in opinion:
-            blocks.append(writer.block(_escape(" ".join(value.split())), number, "text", "native", box, spans))
+            blocks.append(writer.block(_native_lines(value), number, "text", "native", box, spans))
     elif structure is None:
         issues.add("structure_unresolved")
         blocks.append(writer.block(_notice(number, "layout structure is unresolved; text follows native order"),
                                    number, "notice", "generated"))
-        lines = [_escape(line) for line in re.split(r"\r\n|\r|\n", text) if line.strip()]
-        blocks.append(writer.block("\n".join(lines), number, "text", "native", list(native.page_box), None))
+        blocks.append(writer.block(_native_lines(text), number, "text", "native", list(native.page_box), None))
     else:
         grounded, unresolved = _grounded_headings(structure, bookmarks, frame)
         if unresolved:
@@ -424,13 +433,15 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
             heading = grounded.get(id(block))
             for group in groups:
                 box = _union([_pdf_box(item, frame) for item in group])
-                spans = [_native_range(text, item.text) for item in group]
+                spans = [_native_range(plain.text, item.text) for item in group]
                 spans = None if None in spans else spans
                 if heading:
-                    body = "#" * min(heading, 6) + " " + _escape(" ".join(item.text.strip() for item in group))
+                    parts = [_native_text(item, text, places).replace(LINE_HYPHEN, "- ").strip() for item in group]
+                    body = "#" * min(heading, 6) + " " + _escape(" ".join(parts))  # a heading is one line
                     blocks.append(writer.block(body, number, "heading", "native", box, spans))
                 else:
-                    body = "\n".join(_escape(item.text) for item in group if item.text.strip())
+                    body = "\n".join(_native_lines(_native_text(item, text, places))
+                                     for item in group if item.text.strip())
                     blocks.append(writer.block(body, number, "text", "native", box, spans))
     _visual_blocks(visuals, number, writer, blocks)
     _gap_notices(issues, number, writer, blocks)
@@ -476,24 +487,64 @@ def _notice(number, what):
 
 
 def _page(number, status, method, issues, reasons, blocks, outcome=None, extra=()):
-    engines = ["pdfium"] if status in ("failed", "blank") or method in ("ocr", "unknown") else ["pdfium", "liteparse"]
-    engines += extra
+    engines = ["pdfium", *extra]
     if outcome is not None:
         engines.append("docling")
     return {"pdf_page": number, "status": status, "method": method, "engines": engines, "issues": sorted(issues),
             "second_pass_reasons": sorted(reasons), "second_pass": outcome or "not_needed", "blocks": blocks}
 
 
-def _structure(parsed, text, tables=()):
+def _native_places(parsed, native, frame):
+    """{id(item): (start, end)} in the native text for each LiteParse item whose text stands exactly once inside
+    the item's own box and is claimed by no other item. Empty for a page without a line-end hyphen."""
+    if frame is None or LINE_HYPHEN not in native.text:
+        return {}
+    # LiteParse writes thin and no-break spaces as plain ones; one for one, so the offsets stay native.
+    plain, places = re.sub(r"\s", " ", native.text.replace(LINE_HYPHEN, "-")), {}
+    offsets = itertools.accumulate((len(char.encode("utf-8")) for char in native.text), initial=0)
+    at = {byte: n for n, byte in enumerate(offsets)}
+    spans = [tuple(at[byte] for byte in s["byte_range"]) for s in native.spans]  # disjoint, in text order
+    starts = [start for start, _ in spans]
+    centers = sorted(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, k) for k, s in enumerate(native.spans) if (b := s["box"]))
+    for item in parsed.text_items:
+        value, box = re.sub(r"\s", " ", item.text.strip()), _pdf_box(item, frame)
+        if not value or box is None:
+            continue
+        across = centers[bisect_left(centers, (box[0],)):bisect_right(centers, box[2], key=lambda c: c[0])]
+        inside = {k for _, y, k in across if box[1] <= y <= box[3]}
+        found = []
+        for k in inside:  # spans hold every character but whitespace, so the text starts in one of them
+            first, stop = spans[k][0], spans[k][1] - 1 + len(value)
+            while len(found) < 2 and (start := plain.find(value, first, stop)) >= 0:
+                end, first = start + len(value), start + 1
+                if all(n in inside for n in range(k, bisect_left(starts, end))):
+                    found.append((start, end))
+        if len(found) == 1:
+            places[id(item)] = found[0]
+    claims = Counter(n for place in places.values() for n in range(*place))
+    return {i: place for i, place in places.items() if all(claims[n] == 1 for n in range(*place))}
+
+
+def _native_text(item, text, places):
+    """The item's text, with the native line-end hyphens where its place is known."""
+    if id(item) not in places:
+        return item.text
+    pairs = zip(text[slice(*places[id(item)])], item.text.strip(), strict=True)
+    return "".join(LINE_HYPHEN if there == LINE_HYPHEN else char for there, char in pairs)
+
+
+def _structure(parsed, text, places, tables=()):
     """[(block, column groups)] when LiteParse's blocks account for exactly the native text in a checkable
     order, else (None, reason). A verified table replaces the blocks of its items as (table, None) at its
-    first block; a block mixing table and other items, or a text-free rule elsewhere, stays a dispute."""
+    first block; a block mixing table and other items stays a dispute. A rule or figure without
+    text is none: visible image content is read separately."""
     owner = {k: t for t in tables for k in t["items"]}
     items, blocks = parsed.text_items, parsed.blocks
     if blocks is None or not items:
         return None, "page_unaccounted"
-    flat = _words(text)
-    if (Counter(c for c in text if not c.isspace()) != Counter(c for i in items for c in i.text if not c.isspace())
+    plain = text.replace(LINE_HYPHEN, "-")
+    flat = _words(plain)
+    if (Counter(c for c in plain if not c.isspace()) != Counter(c for i in items for c in i.text if not c.isspace())
             or any(_words(i.text) not in flat for i in items)
             or sorted(k for b in blocks for k in b.text_item_indices) != list(range(len(items)))):
         return None, "page_unaccounted"  # dropped, invented or doubly assigned text
@@ -501,10 +552,8 @@ def _structure(parsed, text, tables=()):
     placed = set()
     for block in blocks:
         members = [items[k] for k in block.text_item_indices]
-        if tables and block.kind == "rule" and not members:
-            continue  # a drawn rule carries no text; on a page with a verified table it is the table's grid
-        if block.kind == "figure" and not members and not block.text:
-            continue  # an image alone is no dispute: its visible content is read separately
+        if block.kind in ("rule", "figure") and not members and not block.text:
+            continue
         claims = {id(owner.get(k)) for k in block.text_item_indices}
         if owner and claims != {id(None)}:
             if len(claims) != 1 or id(None) in claims:
@@ -525,14 +574,30 @@ def _structure(parsed, text, tables=()):
             return None, "reading_order_conflict"  # e.g. separate column blocks: left to review
         previous = top
         groups = _columns(members)
-        measured = _words(" ".join(item.text for group in groups for item in group))
-        # LiteParse drops a list item's marker from the block text; the emitted text comes from the items.
-        if block.kind == "list_item" and _words(block.text) != measured:
-            measured = measured.partition(" ")[2]
-        if _words(block.text) != measured:
+        shown = [item for group in groups for item in group if item.text.strip()]
+        if LINE_HYPHEN in text and any(id(i) not in places and "-" in i.text.strip()[:-1] for i in shown):
+            return None, "reading_order_conflict"  # that hyphen may be a line end the item does not show
+        measured = _joined(shown, text, places)
+        # LiteParse keeps a list item's marker apart from the block text; the emitted text comes from the items.
+        if (not reads_as(measured, _words(block.text)) and not (block.kind == "list_item" and reads_as(
+                measured.removeprefix(_words(block.marker or "") + " "), _words(block.text)))):
             return None, "reading_order_conflict"  # LiteParse and the measured columns disagree
         result.append((block, groups))
     return result, None
+
+
+def _joined(items, text, places):
+    """The items' words; a line-end hyphen joins two items only where they adjoin at it in the native text."""
+    out = ""
+    for item, following in itertools.pairwise([*items, None]):
+        value = _words(_native_text(item, text, places))
+        if value.endswith(LINE_HYPHEN):
+            if id(following) in places and places[id(following)][0] == places[id(item)][1]:
+                out += value
+                continue
+            value = value[:-1] + "-"
+        out += value + " "
+    return out.rstrip(" ")
 
 
 def _columns(items):
@@ -605,6 +670,11 @@ def _native_range(text, value):
     return [start, start + len(value.encode("utf-8"))]
 
 
+def _native_lines(text):
+    lines = re.split(r"\r\n|\r|\n", text.replace(LINE_HYPHEN, "-\n"))
+    return "\n".join(_escape(line) for line in lines if line.strip())
+
+
 def _escape(line):
     """Literal source text that cannot open Markdown or HTML constructs."""
     line = _INLINE.sub(r"\\\1", line.strip())
@@ -634,8 +704,7 @@ def _finish(data, staging, created, pages, items, engines, assets):
         "source_sha256": digest,
         "page_count": len(pages),
         "engines": [{"name": "pdfium", "version": str(pypdfium2.PDFIUM_INFO.version),
-                     "binding": "pypdfium2", "binding_version": version("pypdfium2")},
-                    {"name": "liteparse", "version": version("liteparse")}] + engines,
+                     "binding": "pypdfium2", "binding_version": version("pypdfium2")}] + engines,
         "pages": pages,
         "assets": assets,
     }
