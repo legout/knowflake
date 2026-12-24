@@ -11,7 +11,7 @@ Today a heading is written only if the layout of its whole page is accepted. In 
 A bookmark confirms a heading only if **all** of these hold. Otherwise the text stays ordinary text.
 
 1. The bookmark names a page and a vertical position, and its page has native text.
-2. Exactly one place near that position (the existing band, 33 points above to 8 points below) consists of one or two complete consecutive native lines equal to the bookmark title, ignoring whitespace. Not part of a line, not similar text, not OCR.
+2. Exactly one place near that position (the existing band, 33 points below to 8 points above it) consists of one or two complete consecutive native lines equal to the bookmark title, ignoring whitespace. Not part of a line, not similar text, not OCR.
 3. **New:** the printed line may carry a decimal section number that the bookmark lacks, as in the bookmark "Die Software" and the line "1.1 Die Software". The heading keeps the printed line. A number that contradicts the parent's known number, or the bookmark's own number, does not confirm.
 4. The line is not a running header or footer: it does not repeat in the page margin on other pages.
 5. Only one bookmark claims the line.

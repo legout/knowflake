@@ -875,6 +875,24 @@ class ConvertPdfTests(unittest.TestCase):
         lines.insert(2, ('Both models share these limits today', 15, 143))
         self.assertEqual(self.headings_of([('Model B', None, 1, 155)], lines, native=True)[0], ['# Model B'])
 
+    def test_centred_title_over_two_columns_is_a_heading(self):
+        # "Short" stands left of the title, but its column starts below the title and reaches under it.
+        lines = [('Title', 88, 170), ('Short', 15, 145), ('Left column line is', 15, 133), ('Left end', 15, 121),
+                 ('Right col', 125, 140), ('is here', 125, 128), ('Right end', 125, 116)]
+        for native in (False, True):
+            with self.subTest(native=native):
+                self.assertEqual(self.headings_of([('Title', None, 1, 170)], lines, native=native)[0], ['# Title'])
+
+    def test_text_within_a_running_line_is_not_exempt(self):
+        footer = 'Manual' + ' ' * 40 + 'Edition'
+        for extra, expected in (([], ['# Title']), ([('Changed', 70, 10)], [])):
+            with self.subTest(extra=extra):
+                headings, _, _ = self.headings_of(
+                    [('Title', None, 1, 150)],
+                    [(footer, 20, 10), ('Before', 20, 175), *extra, ('Title', 20, 150), ('After', 20, 110)],
+                    first=footer, first_y=10, native=True)
+                self.assertEqual(headings, expected)
+
     def test_heading_stays_text_inside_a_reviewed_block_of_reversed_lines(self):
         from docling.datamodel.base_models import ConversionStatus
         from docling.document_converter import DocumentConverter

@@ -337,7 +337,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
         issues.update(visuals.issues)
         if visuals.figures and not keep:
             issues.add("visual_content_omitted")
-    recognized = [line for lines, _ in visuals.texts for line in lines]
+    recognized = [lines for lines, _ in visuals.texts]
     if not text.strip():
         if headings.unwritten(index, text, recognized):
             issues.add("heading_unresolved")
@@ -379,7 +379,9 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
             opinion = reviewer.review(number, native)  # one targeted second opinion for all triggers; no retry
             outcome = "unresolved" if opinion is None else "resolved"
     if opinion is not None:
-        written = _in_opinion(headings.placed(index), opinion, native)
+        boxes = {s["byte_range"][0]: s["box"] for s in native.spans}
+        written = headings.in_order(index, native, [(span[0], boxes[span[0]]) for _, _, spans in opinion for span in spans],
+                                    _in_opinion(headings.placed(index), opinion, native), columns=True)
         for value, box, spans in opinion:
             for b, part in _runs([spans], lambda span: written.get(span[0])):
                 if b is not None:
@@ -394,7 +396,10 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
         issues.add("structure_unresolved")
         blocks.append(writer.block(_notice(number, "layout structure is unresolved; text follows native order"),
                                    number, "notice", "generated"))
-        safe = headings.in_native_order(index, native)
+        written = headings.in_order(index, native, [(s["byte_range"][0], s["box"]) for s in native.spans], {
+            s["byte_range"][0]: b for b in headings.placed(index)
+            for line in b["place"] for s in _native_spans(native, *line)})
+        safe = list({id(b): b for b in written.values()}.values())  # by position in the text
         raw, end = text.encode("utf-8"), 0
         for b in (*safe, None) if safe else ():
             start = b["place"][0][0] if b else len(raw)
@@ -408,7 +413,11 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
         if not safe:
             blocks.append(writer.block(_native_lines(text), number, "text", "native", list(native.page_box), None))
     else:
-        written = _in_structure(headings.placed(index), structure, parsed.text_items, native, frame)
+        pieces = [piece for block, groups in structure for piece in (
+            [(id(block), block["box"])] if isinstance(block, dict) else
+            [(id(item), _pdf_box(item, frame)) for group in groups for item in group if item.text.strip()])]
+        written = headings.in_order(index, native, pieces, _in_structure(
+            headings.placed(index), structure, parsed.text_items, native, frame), columns=True)
         for block, groups in structure:
             if isinstance(block, dict):
                 blocks.append(writer.table(block, number))
