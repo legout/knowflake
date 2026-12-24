@@ -3,6 +3,7 @@
 import contextlib
 import dataclasses
 import hashlib
+import io
 import json
 import signal
 import tempfile
@@ -920,11 +921,13 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'], ['# Body title'])
         self.assertIn('heading_unresolved', report['pages'][1]['issues'])
 
-    def headings_of(self, entries, lines, *, first='First page', first_y=160, native=False, drawn=''):
+    def headings_of(self, entries, lines, *, first='First page', first_y=160, native=False, drawn='', edit=None):
         """Headings and issues of page 2 with these printed lines, all of whose text must survive in output order."""
         self.output = self.root / f'reading-{len(list(self.root.iterdir()))}'
         self.source.write_bytes(outlined_pdf(entries, [line(first, 20, first_y),
                                                        ' '.join([drawn, *(line(*printed) for printed in lines)])]))
+        if edit:
+            self.source.write_bytes(edit(self.source.read_bytes()))
         first_pass = (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2])
                       if native else contextlib.nullcontext())
         with first_pass, self.observed_reviews() as review:
@@ -989,6 +992,103 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertIn('table_unresolved', page['issues'])
         self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'], ['# Model A:'])
         self.assertIn('heading_unresolved', page['issues'])
+
+    MODELS = [('CPU A', None, 1, 188), ('CPU B', None, 1, 118)]
+    BETWEEN = [('CPU A', 15, 188), ('Memory', 20, 166), ('100 KB', 120, 166), ('Inputs', 20, 146), ('14 pcs', 120, 146),
+               ('CPU B', 15, 118, 12),
+               ('Memory', 20, 86), ('150 KB', 120, 86), ('Inputs', 20, 66), ('24 pcs', 120, 66)]
+
+    @staticmethod
+    def rules(top, *, rows=2, columns=(15, 110, 185)):
+        """The lines of a drawn table with rows of 20 points."""
+        levels = [top - 20 * n for n in range(rows + 1)]
+        return ' '.join([f'{columns[0]} {y} m {columns[-1]} {y} l S' for y in levels]
+                        + [f'{x} {levels[-1]} m {x} {top} l S' for x in columns])
+
+    def test_title_between_two_drawn_tables_is_a_heading(self):
+        drawn = f'{self.rules(180)} {self.rules(100)}'
+
+        def fractional(data):  # PDFium rounds this page width differently from pdfplumber
+            self.assertIn(b' [0 0 200 200] /', data)
+            return data.replace(b' [0 0 200 200] /', b'[0 0 200.1 200]/')
+
+        for edit in (None, fractional):
+            for native in (False, True):
+                with self.subTest(native=native, fractional=bool(edit)):
+                    headings, issues, blocks = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=native,
+                                                                edit=edit)
+                    self.assertEqual(headings, ['# CPU A', '# CPU B'])
+                    self.assertNotIn('heading_unresolved', issues)
+                    self.assertEqual('table_unresolved' in issues, not native)
+                    self.assertEqual(' '.join(blocks).split(),
+                                     '# CPU A Memory 100 KB Inputs 14 pcs # CPU B Memory 150 KB Inputs 24 pcs'.split())
+
+    def test_drawn_table_that_is_not_wholly_below_the_title_exempts_nothing(self):
+        above, below = self.BETWEEN[1:5], self.BETWEEN[6:]
+        title = self.BETWEEN[5]
+        right = [('300 W', 130, 86), ('400 W', 130, 66)]
+        cards = [('CPU A', 15, 166), ('CPU B', 115, 166), ('Power', 15, 146), ('500 W', 60, 146), ('Power', 115, 146),
+                 ('700 W', 155, 146)]
+        cases = {
+            'no lines': ([*above, title, *below], ''),
+            'table above, column text below': ([*above, title, *right], self.rules(180)),
+            'table below, column text beside it': (
+                [('Input', 130, 166), title, ('Memory', 20, 86), ('150', 70, 86), ('300 W', 130, 86), ('Inputs', 20, 66),
+                 ('24', 70, 66), ('400 W', 130, 66)], self.rules(100, columns=(15, 65, 105))),
+            'table beside the title': (
+                [('Memory', 115, 166), ('1', 170, 166), title, ('Inputs', 115, 86), ('2', 170, 86)],
+                self.rules(180, rows=6, columns=(110, 160, 190))),
+            'table below, not under the title': (
+                [('Memory', 115, 166), ('1', 170, 166), title, ('Inputs', 115, 86), ('2', 170, 86), ('Relays', 115, 66),
+                 ('3', 170, 66)], self.rules(100, columns=(110, 160, 190))),
+            'title in a cell': ([*above, title, *below], self.rules(180, rows=6)),
+            'two cards': (cards, f'{self.rules(180, columns=(10, 55, 100))} {self.rules(180, columns=(110, 150, 195))}'),
+            'two cards in one table': (cards, self.rules(180, columns=(10, 105, 195)))}
+        for name, (lines, drawn) in cases.items():
+            for native in (False, True) if drawn else (True,):  # the page without lines needs a review anyway
+                with self.subTest(name, native=native):
+                    entries = [('CPU B', None, 1, next(printed[2] for printed in lines if printed[0] == 'CPU B'))]
+                    headings, issues, blocks = self.headings_of(entries, lines, drawn=drawn, native=native)
+                    self.assertEqual(headings, [])
+                    self.assertIn('heading_unresolved', issues)
+                    self.assertEqual(sorted(' '.join(blocks).replace('|', ' ').split()),
+                                     sorted(' '.join(printed[0] for printed in lines).split()))
+
+    def test_drawn_tables_read_only_for_a_heading_are_reported_and_optional(self):
+        import pypdfium2
+        from pdfplumber.page import Page
+        drawn = f'{self.rules(180)} {self.rules(100)}'
+
+        def cropped(data):
+            document = pypdfium2.PdfDocument(data)
+            document[1].set_cropbox(0, 0, 199, 200)
+            document.save(target := io.BytesIO())
+            document.close()
+            return target.getvalue()
+
+        def engines():
+            report = json.loads((self.output / 'report.json').read_text(encoding='utf-8'))
+            return [page['engines'] for page in report['pages']][1], [engine['name'] for engine in report['engines']]
+
+        find = Page.find_tables
+        with mock.patch.object(Page, 'find_tables', autospec=True, side_effect=find) as found:
+            for native in (False, True):
+                found.reset_mock()
+                self.assertEqual(self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=native)[0],
+                                 ['# CPU A', '# CPU B'])
+                self.assertEqual(found.call_count, 1)
+            self.assertEqual(engines(), (['pdfium', 'pdfplumber', 'docling'],
+                                         ['pdfium', 'liteparse', 'pdfplumber', 'docling']))
+            found.reset_mock()
+            safe = [self.BETWEEN[0], *self.BETWEEN[6:]]  # nothing above it: no table needs to be read
+            self.assertEqual(self.headings_of(self.MODELS[:1], safe, drawn=drawn, native=True)[0], ['# CPU A'])
+            self.assertEqual((found.call_count, engines()), (0, (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling'])))
+        self.assertEqual(self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True, edit=cropped)[0], ['# CPU A'])
+        with mock.patch.object(Page, 'find_tables', side_effect=RuntimeError('damaged')):
+            headings, issues, _ = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True)
+        self.assertEqual(headings, ['# CPU A'])
+        self.assertIn('heading_unresolved', issues)
+        self.assertEqual(engines(), (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling']))
 
     def test_heading_that_interrupts_the_right_column_stays_text_on_accepted_pages(self):
         # Read by columns, "Right start" belongs below the heading; read by rows, above it.
