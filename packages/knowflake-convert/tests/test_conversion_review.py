@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -175,6 +176,22 @@ class SelectiveReviewTests(unittest.TestCase):
         self.assert_unresolved_native(
             self.run_positioned_opinion(lines, [('A wellknown international value', both)]),
             ['A well-known inter-\nnational value'], 'page_unaccounted')
+
+    def test_run_of_line_end_hyphen_characters_is_checked_promptly(self):
+        # A font may map any glyph to U+0002. The timer interrupts a comparison that would not end; the
+        # slow first import of Docling stays outside it.
+        importlib.import_module('docling.backend.docling_parse_backend')
+        importlib.import_module('docling.document_converter')
+        previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(20)
+        try:
+            outputs = self.run_positioned_opinion([line('start' + r'\002' * 60 + 'end', 20, 160, 5)],
+                                                  [('start' + '-' * 60 + 'enX', (18, 157, 190, 172))])
+        except KeyboardInterrupt:
+            self.fail('the opinion was not checked within 20 s')
+        self.assert_unresolved_native(outputs, ['start-\n', 'end'], 'page_unaccounted')
 
     def test_spanning_heading_does_not_validate_interleaved_columns(self):
         import pypdfium2
