@@ -1,6 +1,8 @@
 # 0006 · Local CPU PDF conversion — implementation plan
 
-> **Status 2026-12-23:** Steps 1–6 and 6a are integrated ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) is paused by the owner; [#44](https://github.com/legout/knowflake/issues/44) and [#58](https://github.com/legout/knowflake/issues/58) are open. The status paragraphs below are history.
+> **Status 2026-12-24:** Final acceptance [#51](https://github.com/legout/knowflake/issues/51) rejected the integrated result because M03 had no headings. Step 6b ([#84](https://github.com/legout/knowflake/issues/84)) is merged in [#85](https://github.com/legout/knowflake/pull/85) at `4ab759d`. Step 6c ([#86](https://github.com/legout/knowflake/issues/86)) implements the approved [Spec R4](../specs/2026-12-24-0006-r4-confirmed-headings.md). Step 7 must be repeated after 6c; #51 and [#44](https://github.com/legout/knowflake/issues/44) stay open.
+>
+> **Status 2026-12-23 (history):** Steps 1–6 and 6a are integrated ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) is paused by the owner; [#44](https://github.com/legout/knowflake/issues/44) and [#58](https://github.com/legout/knowflake/issues/58) are open. The status paragraphs below are history.
 
 **Current status · 2026-12-22.** [Spec R3](../specs/2026-12-21-0006-r3-selective-docling-review.md) approved for planning (“R3 zur Planung freigeben”); [Owner approved the plan amendment and step 6a through a reviewed PR](https://github.com/legout/knowflake/issues/58#issuecomment-7964018277) (“ja.freigabe”). Steps 1–6 shipped to main through [#57](https://github.com/legout/knowflake/pull/57) at `04b59a1e7505dbceecc15498f34ecab92127b3ea` under R1/R2. Do not reopen them. Step 6a below implements the delta to steps 3–6 in one PR; step 7 ([#51](https://github.com/legout/knowflake/issues/51)) remains paused. Earlier grants below are historical. Stop before merge; no step 7 execution, full M03 run or release is authorized.
 
@@ -23,7 +25,9 @@ Planning contract v1, installed revision unknown. Existing [vocabulary](../../CO
 | 5 | Recover visual content and preserve explicitly requested images | Deep | 4 | C2–C6, 3–5 |
 | 6 | Expose conversion through Python and CLI with safe publication | Deep | 5 | C1, C5–C6, 1, 4–5 |
 | 6a | Skip unusable opinions without hiding the gap | Deep | 6 | R3-A–D, C3–C6 |
-| 7 | Verify the integrated wheels, Core handoff and long manual | Deep, verifier only | 1–6, 6a | C1–C6, 1–6 as amended by R2/R3 |
+| 6b | Accept first-pass pages past the parser cap, with line-end hyphens and textless drawings | Deep | 6a | C2–C4 |
+| 6c | Keep confirmed headings when the page layout is unresolved | Deep | 6b | R4-A–F, C4 |
+| 7 | Verify the integrated wheels, Core handoff and long manual | Deep, verifier only | 1–6, 6a–6c | C1–C6, 1–6 as amended by R2/R3/R4 |
 
 One writer at a time. Steps 1–6: independent tester red → builder green → fresh review → installed-wheel verification, one branch and PR each. Start from the accepted integration of the previous step; no public incomplete `convert` mode. Module-level operations in steps 2–5 are real inputs to step 6, not test-only switches or additional public formats. Use existing tests and synthetic fixture builders where they cover the scenario. Recheck only affected behavior; record reviewed and verified SHAs. Paths relative to `packages/knowflake-convert/` unless stated otherwise.
 
@@ -65,6 +69,14 @@ Drive a multi-page fixture with easy pages and a late conflict, using independen
 
 - **Independent tester → builder.** Adapt only superseded expectations in `tests/test_conversion_tables.py` and `tests/test_conversion_visual.py` (R3-A/B). Demonstrate the old unwanted call on the excluded path, then verify no call, intact values, notices, provenance and no invented rows. Exercise combined reasons and a warm reviewer between two required calls in `tests/test_conversion_review.py` (R3-B/C). Preserve independent positive, inconclusive and failure controls. In `tests/test_convert_pdf.py` and `tests/test_convert_cli.py` keep late failure/retry meaningful with a non-excluded trigger (R3-D). Run the affected behavior files via the focused command below; record red → green for the changed contract.
 - **Fresh independent review.** Check precedence, including table disputes found during body validation, actual engine accounting at both levels and fatal vs published partial behavior. Compare against R3-A–D, not the measured frequency of a page type. Stop for owner approval before merge. The installed, cross-package journey belongs to step 7; do not repeat it as a separate pre-merge gate.
+
+## 6b. Accept pages the first pass rejected without cause — merged
+
+[#84](https://github.com/legout/knowflake/issues/84), [#85](https://github.com/legout/knowflake/pull/85), merged at `4ab759d`. LiteParse gets the physical page count as its page limit, PDFium's line-end hyphen (U+0002) is compared and written as a hyphen, and a rule or figure without text no longer rejects its page.
+
+## 6c. Keep confirmed headings when the page layout is unresolved — approved R4 delta
+
+[#86](https://github.com/legout/knowflake/issues/86), [Spec R4](../specs/2026-12-24-0006-r4-confirmed-headings.md). Decide each bookmark once from native lines in `src/knowflake_convert/headings.py`; place the result on accepted, resolved, unresolved and excluded pages in `conversion.py`. Independent red tests and builder cases are in `tests/test_convert_pdf.py`. Installed Core intake (R4-E) and the repeated manual run (R4-F) belong to step 7.
 
 ## 7. Verify the integrated wheels, Core handoff and long manual
 

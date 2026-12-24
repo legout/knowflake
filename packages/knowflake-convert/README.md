@@ -342,6 +342,24 @@ Otherwise it shows the status, page counts and the pages with each issue;
 errors go to stderr. If the result cannot be printed after publication, the
 command exits 1 and the folder stays valid; read `report.json` instead.
 
+**Headings.** They come only from the PDF's bookmarks; a document without
+bookmarks gets none. A bookmark becomes a Markdown heading, at its own depth
+(at most six), when exactly one place near its target position consists of one
+or two complete lines of the page's native text equal to its title. The line
+may print a section number that the bookmark lacks (`9.10.1 Interface`); the
+heading keeps the printed line. It stays ordinary text if the number contradicts the
+parent's, if the line is a running header or footer, if two bookmarks claim it
+or if it was recognized by OCR. This does not depend on the page's status, so
+a heading can stand above an unresolved table. On a page whose text follows
+native order, a heading is written only if everything printed above it is
+stored before it and everything below it after it; only repeated margin lines
+and bare page numbers are exempt.
+
+`heading_unresolved` means that the page shows a bookmark's title that was not
+written as a heading. The text is kept, the page is `partial` and carries a
+notice. Until the next heading, its text then counts towards the previous
+section.
+
 **Second opinions in the report.** Each page has `second_pass_reasons`, what
 the first pass could not settle, and `second_pass`, what came of it:
 
