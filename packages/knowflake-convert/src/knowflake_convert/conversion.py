@@ -27,24 +27,17 @@ from pathlib import Path
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .analysis import (
-    _candidates,
-    _clip,
-    _eligible,
-    _HeadingEvidence,
-    _native_chars,
-    _page_box,
-)
+from .analysis import _clip
 from .extraction import extract_page
+from .headings import Headings
 from .inspection import (
     _FORM_DEPTH,
     InspectionError,
-    _inspect_bytes,
     _open_document,
     _read_snapshot,
     _words,
 )
-from .review import LINE_HYPHEN, Reviewer, reads_as
+from .review import LINE_HYPHEN, Reviewer, native_words, reads_as
 from .tables import DISPUTE, RuledTables, find_tables
 from .visual import CONFLICT, Recognizer, no_visuals, read_visuals
 
@@ -184,7 +177,7 @@ def _stage(data, staging, created, reviewer, ruled, recognizer, images):
             from liteparse.types import ParseError
         except ImportError:
             raise InspectionError("cpu_unavailable") from None
-        bookmarks = _bookmarks(data, document, page_count)
+        headings = Headings(document, page_count)
         parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
                            keep_headers_footers=True, preserve_very_small_text=True,
                            max_pages=page_count)  # its own default stops at 1,000
@@ -198,8 +191,7 @@ def _stage(data, staging, created, reviewer, ruled, recognizer, images):
                     for offset, parsed in enumerate(results):
                         index = start - 1 + offset
                         pages.append(_convert_page(document, index, parsed, inventory[index],
-                                                   [b for b in bookmarks if b["page"] == index], writer,
-                                                   reviewer, ruled, recognizer, images))
+                                                   headings, writer, reviewer, ruled, recognizer, images))
             except ParseError:
                 raise InspectionError("conversion_failed") from None
     finally:
@@ -248,37 +240,6 @@ def _inventory(document, page_count):
         finally:
             page.close()
     return inventory
-
-
-def _bookmarks(data, document, page_count):
-    """Outline entries with ``supported``: strictly corroborated (I4), or a unique exact L4 candidate in the
-    page body without repeated-margin, parent or unchecked conflicts.
-
-    Decoded characters live one page at a time; only compact evidence (page boxes, margin-line counts and
-    target-band matches) persists across pages."""
-    evidence = {}
-    outline = _inspect_bytes(data, evidence)["outline"]  # the same snapshot bytes
-    bookmarks = evidence["bookmarks"]
-    eligible = _eligible(outline, bookmarks)
-    headings = _HeadingEvidence(outline, bookmarks, eligible)
-    for index in range(page_count) if eligible else ():
-        with contextlib.suppress(Exception):  # a missing page leaves its candidates unchecked, never accepted
-            page = document.get_page(index)
-            try:
-                box = _page_box(page)
-                textpage = page.get_textpage()
-                try:
-                    headings.add(index, box, _native_chars(textpage, box))
-                finally:
-                    textpage.close()
-            finally:
-                page.close()
-    candidates = {c["outline_index"] - 1: c for c in _candidates(outline, bookmarks, eligible, headings, page_count, set())}
-    for i, (entry, b) in enumerate(zip(outline, bookmarks, strict=True)):
-        c = candidates.get(i)
-        b["supported"] = entry["support"] == "corroborated" or (
-            c is not None and c["match"] == "exact" and set(c["conflicts"]) <= {"additional_lines"})
-    return bookmarks
 
 
 def _batches(parser, data, page_count):
@@ -349,7 +310,7 @@ class _Writer:
         return path
 
 
-def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewer, ruled, recognizer, keep):
+def _convert_page(document, index, parsed, inventory, headings, writer, reviewer, ruled, recognizer, keep):
     number = index + 1
     native = extract_page(document, index)
     issues, reasons, outcome = set(), set(), None
@@ -376,7 +337,10 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
         issues.update(visuals.issues)
         if visuals.figures and not keep:
             issues.add("visual_content_omitted")
+    recognized = [line for lines, _ in visuals.texts for line in lines]
     if not text.strip():
+        if headings.unwritten(index, text, recognized):
+            issues.add("heading_unresolved")
         _visual_blocks(visuals, number, writer, blocks)
         if not visuals.texts:
             issues.add("no_native_text")
@@ -415,34 +379,52 @@ def _convert_page(document, index, parsed, inventory, bookmarks, writer, reviewe
             opinion = reviewer.review(number, native)  # one targeted second opinion for all triggers; no retry
             outcome = "unresolved" if opinion is None else "resolved"
     if opinion is not None:
+        written = _in_opinion(headings.placed(index), opinion, native)
         for value, box, spans in opinion:
-            blocks.append(writer.block(_native_lines(value), number, "text", "native", box, spans))
+            for b, part in _runs([spans], lambda span: written.get(span[0])):
+                if b is not None:
+                    blocks.append(_heading(b, native, number, writer))
+                elif len(part) == len(spans):
+                    blocks.append(writer.block(_native_lines(value), number, "text", "native", box, spans))
+                else:
+                    value = native_words(text, [{"byte_range": span} for span in part])
+                    blocks.append(writer.block(_native_lines(value), number, "text", "native",
+                                               _native_box(native, part[0][0], part[-1][1]), part))
     elif structure is None:
         issues.add("structure_unresolved")
         blocks.append(writer.block(_notice(number, "layout structure is unresolved; text follows native order"),
                                    number, "notice", "generated"))
-        blocks.append(writer.block(_native_lines(text), number, "text", "native", list(native.page_box), None))
+        safe = headings.in_native_order(index, native)
+        raw, end = text.encode("utf-8"), 0
+        for b in (*safe, None) if safe else ():
+            start = b["place"][0][0] if b else len(raw)
+            if spans := _native_spans(native, end, start):  # the text up to the next heading
+                span = [spans[0]["byte_range"][0], spans[-1]["byte_range"][1]]
+                blocks.append(writer.block(_native_lines(raw[slice(*span)].decode("utf-8")), number, "text", "native",
+                                           _native_box(native, *span), [span]))
+            if b:
+                blocks.append(_heading(b, native, number, writer))
+                end = b["place"][-1][1]
+        if not safe:
+            blocks.append(writer.block(_native_lines(text), number, "text", "native", list(native.page_box), None))
     else:
-        grounded, unresolved = _grounded_headings(structure, bookmarks, frame)
-        if unresolved:
-            issues.add("heading_unresolved")
+        written = _in_structure(headings.placed(index), structure, parsed.text_items, native, frame)
         for block, groups in structure:
             if isinstance(block, dict):
                 blocks.append(writer.table(block, number))
                 continue
-            heading = grounded.get(id(block))
-            for group in groups:
-                box = _union([_pdf_box(item, frame) for item in group])
-                spans = [_native_range(plain.text, item.text) for item in group]
-                spans = None if None in spans else spans
-                if heading:
-                    parts = [_native_text(item, text, places).replace(LINE_HYPHEN, "- ").strip() for item in group]
-                    body = "#" * min(heading, 6) + " " + _escape(" ".join(parts))  # a heading is one line
-                    blocks.append(writer.block(body, number, "heading", "native", box, spans))
-                else:
-                    body = "\n".join(_native_lines(_native_text(item, text, places))
-                                     for item in group if item.text.strip())
-                    blocks.append(writer.block(body, number, "text", "native", box, spans))
+            for b, items in _runs(groups, lambda item: written.get(id(item))):
+                if b is not None:
+                    blocks.append(_heading(b, native, number, writer))
+                    continue
+                body = "\n".join(_native_lines(_native_text(item, text, places)) for item in items if item.text.strip())
+                if body:
+                    spans = [_native_range(plain.text, item.text) for item in items]
+                    blocks.append(writer.block(body, number, "text", "native",
+                                               _union([_pdf_box(item, frame) for item in items]),
+                                               None if None in spans else spans))
+    if headings.unwritten(index, text, recognized):
+        issues.add("heading_unresolved")
     _visual_blocks(visuals, number, writer, blocks)
     _gap_notices(issues, number, writer, blocks)
     method = "mixed" if visuals.texts else "native"
@@ -636,29 +618,73 @@ def _union(boxes):
     return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
 
 
-def _grounded_headings(structure, bookmarks, frame):
-    """({id(block): depth}, unresolved) for LiteParse headings that match exactly one natively supported, positioned
-    bookmark of this page inside its destination band (I4: y - 33 to y + 8); a font-size guess alone is no heading.
-    ``unresolved`` is true when an unconfirmed bookmark's title appears on the page as plain text."""
-    grounded, unresolved = {}, False
-    structure = [(block, groups) for block, groups in structure if groups is not None]  # tables hold no headings
-    for b in bookmarks:
-        if b["y"] is None or not b["supported"]:
-            title = _words(b["title"])
-            unresolved = unresolved or any(_words(block.text) == title or any(_words(i.text) == title for g in groups
-                                                                             for i in g) for block, groups in structure)
-            continue
-        low, high = b["y"] - 33, b["y"] + 8
-        hits = []
-        for block, groups in structure:
-            if block.kind != "heading" or len(groups) != 1 or _words(block.text) != _words(b["title"]):
-                continue
-            box = _union([_pdf_box(item, frame) for item in groups[0]])
-            if box is not None and box[1] <= high and box[3] >= low:
-                hits.append(block)
-        if len(hits) == 1 and sum(_words(o["title"]) == _words(b["title"]) for o in bookmarks) == 1:
-            grounded[id(hits[0])] = b["depth"]
-    return grounded, unresolved
+def _heading(b, native, number, writer):
+    """The confirmed bookmark's own native lines as one Markdown line."""
+    b["written"] = True
+    raw = native.text.encode("utf-8")
+    title = _words(" ".join(raw[slice(*line)].decode("utf-8") for line in b["place"]).replace(LINE_HYPHEN, "-"))
+    body = "#" * min(b["depth"], 6) + " " + _escape(title)
+    boxes = [_native_box(native, *line) for line in b["place"]]
+    body = re.sub(r"(?<= )(#+)$", r"\\\1", body)  # not a closing sequence
+    return writer.block(body, number, "heading", "native", _union(boxes),
+                        [list(line) for line in b["place"]])
+
+
+def _runs(groups, heading_of):
+    """(bookmark, its parts) or (None, consecutive other parts of one group), in order."""
+    parts = ((heading_of(part), n, part) for n, group in enumerate(groups) for part in group)
+    for _, run in itertools.groupby(parts, key=lambda p: (id(p[0]), None if p[0] else p[1])):
+        run = list(run)
+        yield run[0][0], [part for _, _, part in run]
+
+
+def _in_opinion(placed, opinion, native):
+    """{first byte of a native span: bookmark} for the headings that lie whole and unbroken in one opinion block."""
+    at = {span[0]: (n, k) for n, (_, _, spans) in enumerate(opinion) for k, span in enumerate(spans)}
+    written = {}
+    for b in placed:
+        members = [s["byte_range"][0] for line in b["place"] for s in _native_spans(native, *line)]
+        if _unbroken([at.get(start) for start in members]):
+            written.update(dict.fromkeys(members, b))
+    return written
+
+
+def _in_structure(placed, structure, items, native, frame):
+    """{id(item): bookmark} for the headings that lie whole and unbroken in the order of one LiteParse block. Their
+    items are found by position, so equal text elsewhere on the page or in a verified table is never taken for them."""
+    if not placed or frame is None:
+        return {}
+    at = {id(item): (n, k) for n, (_, groups) in enumerate(structure)
+          for k, item in enumerate(itertools.chain.from_iterable(groups or ()))}
+    rows = sorted(((box[1] + box[3]) / 2, k, box) for k, item in enumerate(items) if (box := _pdf_box(item, frame)))
+    raw, written = native.text.encode("utf-8"), {}
+    for b in placed:
+        members = {}
+        for line in b["place"]:
+            left, low, right, high = _native_box(native, *line)
+            row = rows[bisect_left(rows, (low,)):bisect_right(rows, (high, len(items)))]
+            members.update((k, items[k]) for _, k, box in row if left <= (box[0] + box[2]) / 2 <= right)
+        members = sorted(members.values(), key=lambda item: at.get(id(item), (-1, 0)))
+        title = "".join(raw[slice(*line)].decode("utf-8") for line in b["place"]).replace(LINE_HYPHEN, "-")
+        if (_unbroken([at.get(id(item)) for item in members])
+                and "".join("".join(item.text for item in members).split()) == "".join(title.split())):
+            written.update((id(item), b) for item in members)
+    return written
+
+
+def _unbroken(places):
+    """True for consecutive (container, position) places in one container."""
+    return bool(places) and None not in places and places == [(places[0][0], places[0][1] + k)
+                                                              for k in range(len(places))]
+
+
+def _native_spans(native, start, end):
+    first, last = (bisect_left(native.spans, at, key=lambda s: s["byte_range"][0]) for at in (start, end))
+    return native.spans[first:last]
+
+
+def _native_box(native, start, end):
+    return _union([s["box"] for s in _native_spans(native, start, end)])
 
 
 def _native_range(text, value):

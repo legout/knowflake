@@ -549,6 +549,8 @@ class ConvertPdfTests(unittest.TestCase):
              '9.10.1 Interface'),
             ('inside_sentence', [('Interface', None, 1, 140)], 'The Interface is available'),
             ('shared_line', [('Interface', None, 1, 140), ('Interface', None, 1, 140)], 'Interface'),
+            ('overlapping_two_line_title', [('Interface module', None, 1, 140), ('module', None, 1, 130)],
+             'Interface) Tj 0 -14 Td (module'),
         )
         for name, entries, title in cases:
             with self.subTest(case=name):
@@ -562,7 +564,7 @@ class ConvertPdfTests(unittest.TestCase):
                 page = report['pages'][1]
                 self.assertEqual(review.call_count, 1)
                 self.assertFalse(any(block['kind'] == 'heading' for block in page['blocks']))
-                self.assertIn(title, document)
+                self.assertIn(title.rpartition('(')[2], document)
                 self.assertIn('heading_unresolved', page['issues'])
                 self.assertTrue(any(block['kind'] == 'notice' and 'bookmarked heading' in
                                     document.encode()[slice(*block['byte_range'])].decode()
@@ -654,9 +656,9 @@ class ConvertPdfTests(unittest.TestCase):
     def test_two_line_heading_caps_depth_and_escapes_markdown(self):
         entries: list[tuple[str, int | None, int | None, int | None]] = [
             (f'Parent {n}', n - 1 if n else None, None, None) for n in range(6)]
-        entries.append(('Alpha [beta] & gamma', 5, 1, 160))
+        entries.append(('Alpha [beta] & gamma #', 5, 1, 160))
         content = ' '.join((line('Before heading', 20, 185), line('Alpha [beta] &', 20, 160, 12),
-                            line('gamma', 20, 148, 12), line('After heading', 20, 110)))
+                            line('gamma #', 20, 148, 12), line('After heading', 20, 110)))
         self.source.write_bytes(outlined_pdf(entries, [line('First page', 20, 160), content]))
         with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
               self.observed_reviews() as review):
@@ -664,7 +666,7 @@ class ConvertPdfTests(unittest.TestCase):
         document = (self.output / 'document.md').read_text(encoding='utf-8')
         self.assertEqual(review.call_count, 1)
         self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
-        self.assertIn(r'###### Alpha \[beta\] \& gamma', document)
+        self.assertIn(r'###### Alpha \[beta\] \& gamma \#', document)
         self.assertEqual(document.count('Alpha'), 1)
         self.assertLess(document.index('Before heading'), document.index('Alpha'))
         self.assertLess(document.index('gamma'), document.index('After heading'))
@@ -747,6 +749,93 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual(knowflake_convert.analyze_pdf(self.source), before_analysis)
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertEqual([page.text for page in extraction], before_text)
+
+    def native_blocks(self, report, page=2):
+        document = (self.output / 'document.md').read_bytes()
+        return [(b['kind'], document[slice(*b['byte_range'])].decode())
+                for b in report['pages'][page - 1]['blocks'] if b['method'] == 'native']
+
+    def test_heading_is_split_from_its_accepted_block_only_at_its_own_position(self):
+        # One paragraph for LiteParse; the title's text also stands alone in the last line.
+        content = ' '.join(line(text, 20, y) for text, y in
+                           (('Before title', 160), ('Title', 148), ('After title', 136), ('Title', 60)))
+        self.source.write_bytes(outlined_pdf([('Title', None, 1, 148)], [line('First page', 20, 160), content]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(self.native_blocks(report), [('text', 'Before title'), ('heading', '# Title'),
+                                                      ('text', 'After title'), ('text', 'Title')])
+        self.assertEqual(report['pages'][1]['status'], 'text')
+
+    def test_word_of_a_printed_sentence_stored_as_its_own_native_line_is_not_a_heading(self):
+        content = ' '.join((line('The', 20, 140, 12), line('is ready', 110, 140, 12), line('Next line', 20, 100, 12),
+                            line('Interface', 51, 140, 12)))
+        self.source.write_bytes(outlined_pdf([('Interface', None, 1, 140)], [line('First page', 20, 160), content]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertIn('Interface', list(extraction)[1].text.splitlines())
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertFalse(any(kind == 'heading' for kind, _ in self.native_blocks(report)))
+        self.assertEqual(report['pages'][1]['issues'], ['heading_unresolved'])
+
+    def test_heading_is_split_from_its_reviewed_block(self):
+        from docling.datamodel.base_models import ConversionStatus
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+
+        content = ' '.join(line(text, 20, y) for text, y in
+                           (('Before title', 160), ('Title', 148), ('After title', 136)))
+        self.source.write_bytes(outlined_pdf([('Title', None, 1, 148)], [line('First page', 20, 160), content]))
+        opinion = DoclingDocument(name='review')
+        opinion.add_page(page_no=2, size=Size(width=200, height=200))
+        value = 'Before title Title After title'
+        opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+            page_no=2, charspan=(0, len(value)),
+            bbox=BoundingBox(l=18, b=132, r=120, t=172, coord_origin=CoordOrigin.BOTTOMLEFT)))
+        result = mock.Mock(status=ConversionStatus.SUCCESS, document=opinion)
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews(),
+              mock.patch.object(DocumentConverter, 'convert', return_value=result)):
+            report = self.convert()
+        self.assertEqual(report['pages'][1]['second_pass'], 'resolved')
+        self.assertEqual(self.native_blocks(report),
+                         [('text', 'Before title'), ('heading', '# Title'), ('text', 'After title')])
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            native = list(extraction)[1].text.encode('utf-8')
+        ranges = [b['native_byte_ranges'] for b in report['pages'][1]['blocks'] if b['method'] == 'native']
+        self.assertEqual([b' '.join(native[slice(*r)] for r in block) for block in ranges],
+                         [b'Before title', b'Title', b'After title'])
+
+    def test_bookmark_title_in_a_verified_table_is_not_a_heading(self):
+        self.source.write_bytes(outlined_pdf([('Remark', None, 1, 155)], [line('Easy page', 20, 160), grid()]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual([kind for kind, _ in self.native_blocks(report)], ['table'])
+        self.assertEqual(report['pages'][1]['issues'], ['heading_unresolved'])
+
+    def test_missing_page_leaves_margin_title_unconfirmed(self):
+        # The unread page could repeat the title in its margin; a title in the page body needs no such evidence.
+        from knowflake_convert import conversion, headings
+        read = conversion.extract_page
+
+        def damaged(document, index, **kwargs):
+            page = read(document, index, **kwargs)
+            if index == 2:
+                page.status, page.text, page.spans = 'failed', None, []
+            return page
+
+        content = ' '.join((line('Margin title', 20, 190), line('Body title', 20, 120), line('Body text', 20, 80)))
+        self.source.write_bytes(outlined_pdf([('Margin title', None, 1, 190), ('Body title', None, 1, 120)],
+                                             [line('First page', 20, 160), content, line('Unread page', 20, 160)]))
+        with mock.patch.object(conversion, 'extract_page', damaged), mock.patch.object(headings, 'extract_page', damaged):
+            report = self.convert()
+        self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'], ['# Body title'])
+        self.assertIn('heading_unresolved', report['pages'][1]['issues'])
 
     def test_failed_required_late_call_does_not_publish(self):
         from docling.document_converter import DocumentConverter
