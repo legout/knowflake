@@ -837,6 +837,135 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'], ['# Body title'])
         self.assertIn('heading_unresolved', report['pages'][1]['issues'])
 
+    def headings_of(self, entries, lines, *, first='First page', first_y=160, native=False):
+        """Headings and issues of page 2 with these printed lines, all of whose text must survive in output order."""
+        self.output = self.root / f'reading-{len(list(self.root.iterdir()))}'
+        self.source.write_bytes(outlined_pdf(entries, [line(first, 20, first_y),
+                                                       ' '.join(line(*printed) for printed in lines)]))
+        first_pass = (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2])
+                      if native else contextlib.nullcontext())
+        with first_pass, self.observed_reviews() as review:
+            report = self.convert()
+        page = report['pages'][1]
+        self.assertEqual((review.call_count, page['second_pass']), (1, 'unresolved') if native else (0, 'not_needed'))
+        blocks = self.native_blocks(report)
+        self.assertEqual(sorted(' '.join(text.removeprefix('# ').removeprefix('## ') for _, text in blocks).split()),
+                         sorted(' '.join(printed[0] for printed in lines).split()))
+        return [text for kind, text in blocks if kind == 'heading'], page['issues'], [text for _, text in blocks]
+
+    def test_heading_needs_a_finished_column_on_accepted_pages(self):
+        entries = [('Model A:', None, 1, 170), ('Model B', None, 1, 155)]
+        interleaved = [('Model A:', 15, 170), ('500 watts', 15, 132), ('2 Model B', 110, 155, 12), ('700 watts', 110, 110)]
+        self.assertEqual(self.headings_of(entries, interleaved),
+                         (['# Model A:'], ['heading_unresolved'],
+                          ['# Model A:', '2 Model B', '500 watts', '700 watts']))
+        finished = [(text, x, y - drop) for x, drop, name, value in ((15, 0, 'Model A:', '500 watts'),
+                                                                    (110, 15, '2 Model B', '700 watts'))
+                    for text, y in ((name, 170), ('Rated power', 158), (value, 146))]
+        self.assertEqual(self.headings_of(entries, finished),
+                         (['# Model A:', '# 2 Model B'], [],
+                          ['# Model A:', 'Rated power\n500 watts', '# 2 Model B', 'Rated power\n700 watts']))
+
+    def test_heading_over_a_continued_left_column_is_unsafe_in_native_order(self):
+        lines = [('Model A:', 15, 170), ('Model B', 110, 155), ('500 watts', 15, 132), ('700 watts', 110, 110)]
+        headings, issues, _ = self.headings_of([('Model B', None, 1, 155)], lines, native=True)
+        self.assertEqual(headings, [])
+        self.assertIn('heading_unresolved', issues)
+        # A line across both columns ends them: the text below it belongs to the heading again.
+        lines.insert(2, ('Both models share these limits today', 15, 143))
+        self.assertEqual(self.headings_of([('Model B', None, 1, 155)], lines, native=True)[0], ['# Model B'])
+
+    def test_heading_stays_text_inside_a_reviewed_block_of_reversed_lines(self):
+        from docling.datamodel.base_models import ConversionStatus
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+
+        lines = (('Model B', 135), ('Model A: 500 watts', 149), ('700 watts', 121))
+        self.source.write_bytes(outlined_pdf([('Model B', None, 1, 135)], [
+            line('First page', 20, 160), ' '.join(line(text, 20, y) for text, y in lines)]))
+        opinion = DoclingDocument(name='review')
+        opinion.add_page(page_no=2, size=Size(width=200, height=200))
+        value = ' '.join(text for text, _ in lines)
+        opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+            page_no=2, charspan=(0, len(value)),
+            bbox=BoundingBox(l=18, b=118, r=125, t=162, coord_origin=CoordOrigin.BOTTOMLEFT)))
+        result = mock.Mock(status=ConversionStatus.SUCCESS, document=opinion)
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews(),
+              mock.patch.object(DocumentConverter, 'convert', return_value=result)):
+            report = self.convert()
+        self.assertEqual(self.native_blocks(report), [('text', value)])
+        page = report['pages'][1]
+        self.assertEqual((page['second_pass'], page['issues']), ('resolved', ['heading_unresolved']))
+
+    def test_heading_band_uses_baselines_inside_the_page(self):
+        cases = {  # title baseline and size, bookmark height, confirmed; the band is 33 below to 8 above
+            'far below': (94, 10, 135, False), 'just below': (101, 10, 135, False), 'lower end': (102, 10, 135, True),
+            'upper end': (143, 10, 135, True), 'just above': (144, 10, 135, False),
+            'target off the page': (187, 12, 220, False), 'target at the page edge': (170, 12, 200, True)}
+        for name, (y, size, target, confirmed) in cases.items():
+            with self.subTest(name):
+                headings, issues, _ = self.headings_of([('Title', None, 1, target)],
+                                                       [('Title', 20, y, size), ('After', 20, 60)])
+                self.assertEqual((headings, issues), (['# Title'], []) if confirmed else ([], ['heading_unresolved']))
+
+    def test_margin_uses_the_baseline(self):
+        # The page is 200 high: a baseline at 19 is in the bottom margin, one at 177 is not in the top margin.
+        for native in (False, True):
+            with self.subTest(native=native):
+                headings, issues, _ = self.headings_of([('Title', None, 1, 19)], [('Before', 20, 80), ('Title', 20, 19)],
+                                                       first='Title', first_y=19, native=native)
+                self.assertEqual(headings, [])
+                self.assertIn('heading_unresolved', issues)
+        headings, issues, _ = self.headings_of(
+            [('Title', None, 1, 115)], [('Title', 20, 115), ('Body', 20, 85), ('Continued', 20, 177)],
+            first='Continued', first_y=177, native=True)
+        self.assertEqual(headings, [])
+        self.assertIn('heading_unresolved', issues)
+
+    def test_number_stored_apart_from_its_title_is_not_dropped(self):
+        entries = [('1 Parent', None, 0, 160), ('Title', 0, 1, 135)]
+        for number in ('3.4', '1.2', '7'):  # another parent's, this parent's, a bare one
+            for x in (47, 120):
+                with self.subTest(number=number, x=x):
+                    headings, issues, _ = self.headings_of(
+                        entries, [(number, 20, 135), ('Body', 47, 95), ('Title', x, 135)], first='1 Parent')
+                    self.assertEqual((headings, issues), ([], ['heading_unresolved']))
+        for number, expected in (('3.4', []), ('1.2', ['## 1.2 Title'])):  # stored together: one printed line
+            with self.subTest(number=number):
+                self.assertEqual(self.headings_of(entries, [(number, 20, 135), ('Title', 47, 135), ('Body', 47, 95)],
+                                                  first='1 Parent')[0], expected)
+
+    def test_notice_for_a_title_across_recognized_lines_of_one_region(self):
+        from test_conversion_visual import controlled_lines
+        from test_outline import outlined_pdf as add_outline
+
+        drawn = Image.new('RGB', (1200, 360), 'white')
+        for row in (40, 200):
+            ImageDraw.Draw(drawn).text((40, row), 'Printed', fill='black', font_size=74)
+        one = b'BT /F1 12 Tf 20 180 Td (Running header) Tj ET q 180 0 0 90 10 60 cm /Im1 Do Q'
+        two = b'BT /F1 12 Tf 20 180 Td (Running header) Tj ET q 90 0 0 60 10 110 cm /Im1 Do Q q 90 0 0 60 10 20 cm /Im1 Do Q'
+        cases = {  # page, title, lines read in each region, notice
+            'one region': (one, 'System Controls', ['System', 'Controls'], True),
+            'line-end hyphen': (one, 'inter-national', ['inter-', 'national'], True),
+            'not adjacent': (one, 'System Controls', ['Controls', 'System'], False),
+            'two regions': (two, 'Controls System', ['System', 'Controls'], False),
+            'native and recognized': (one, 'header System', ['System', 'Controls'], False)}
+        for name, (contents, title, read, notice) in cases.items():
+            with self.subTest(name):
+                self.output = self.root / name
+                with mock.patch('test_outline.make_pdf', return_value=scanned_pdf(drawn, contents)):
+                    self.source.write_bytes(add_outline([(title, None, 0, 130)]))
+                with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+                      mock.patch.object(RapidOCR, '__call__', autospec=True, side_effect=controlled_lines(read)),
+                      self.observed_reviews()):
+                    page = self.convert(images=True)['pages'][0]
+                self.assertFalse(any(b['kind'] == 'heading' for b in page['blocks']))
+                self.assertEqual(page['issues'], ['heading_unresolved'] if notice else [])
+
     def test_failed_required_late_call_does_not_publish(self):
         from docling.document_converter import DocumentConverter
 
