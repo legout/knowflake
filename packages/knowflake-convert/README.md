@@ -355,8 +355,9 @@ page's status, so a heading can stand above an unresolved table. On every page
 a heading is written only if the text printed above it comes before it in the
 reading copy and the text printed below it after it, including text in a
 neighboring column. Where the page's order was settled, a column may be finished
-before the next one starts. Only repeated margin lines and bare page numbers
-are exempt.
+before the next one starts. Exempt are only repeated margin lines, bare page
+numbers and margin lines that repeat except for a number at one end that
+advances with the page (`20 1 SUMMARY`, `22 1 SUMMARY`).
 
 `heading_unresolved` means that the page shows a bookmark's title that was not
 written as a heading. The text is kept, the page is `partial` and carries a

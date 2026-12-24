@@ -58,7 +58,8 @@ class Headings:
                 self.complete = False
                 continue
             lines = native_lines(page, _origins(document, index, page))
-            edges = [(line.text, zone, line.range, line.box) for line in lines if (zone := _margin(line, page.page_box))]
+            edges = [(line.text, zone, line.range, line.box) for line in lines
+                     if (zone := _margin(line, page.page_box))]
             self.margins.update({(text, zone) for text, zone, *_ in edges})
             self.paged.update({key for text, zone, *_ in edges for key in _page_numbers(text, zone, index)})
             self.unplaced.update(line.text for line in lines if line.base is None)
@@ -96,8 +97,9 @@ class Headings:
         Text left of and below a heading that comes after it may continue the section of its own column, so it is
         unsafe too, unless a line reaching over both parts them or that column starts under the heading. With
         ``columns`` the order was checked by the first pass or a review: a column may also be finished before the
-        heading, or start after it. Repeated margin lines, bare page numbers and margin lines that repeat but for a
-        number advancing with the page are ignored; text without a position is never safe."""
+        heading, or start after it, but the heading may not interrupt it. Repeated margin lines, bare page numbers
+        and margin lines that repeat but for a number advancing with the page are ignored; text without a position
+        is never safe."""
         if not written:
             return {}
         ignored = [(place, box) for text, zone, place, box in self.edges.get(index, ())
@@ -301,13 +303,18 @@ def _keeps_place(boxes, n, columns):
     if any(not columns or _overlap(other, box) or before != (other[0] < box[0]) for other, before in beside):
         return False  # text at the heading's own height, unless read from left to right in a checked order
     under = _sides(box, [other for other, _ in below])
+    over = _sides(_flip(box), [_flip(other) for other, _ in above])
     if all(before for _, before in above) and all(
             not before and (side >= 0 or _opens(other, box, boxes[:n], below))
             for (other, before), side in zip(below, under, strict=True)):
-        return True
+        if not columns:
+            return True
+        # Read by rows; a column right of the heading must not stand on both sides of it.
+        right = [other for (other, before), side in zip(above, over, strict=True) if before and side > 0]
+        if not any(later[0] >= box[2] and _overlap(later, other) for other in right for later in boxes[n + 1:]):
+            return True
     if not columns:
         return False
-    over = _sides(_flip(box), [_flip(other) for other, _ in above])
     return (all(before == (side <= 0) for (_, before), side in zip(above, over, strict=True))
             and all(before == (side < 0) for (_, before), side in zip(below, under, strict=True)))
 

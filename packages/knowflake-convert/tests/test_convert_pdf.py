@@ -912,6 +912,14 @@ class ConvertPdfTests(unittest.TestCase):
                          (['# Model A:', '# 2 Model B'], [],
                           ['# Model A:', 'Rated power\n500 watts', '# 2 Model B', 'Rated power\n700 watts']))
 
+    def test_heading_that_interrupts_the_right_column_stays_text_on_accepted_pages(self):
+        # Read by columns, "Right start" belongs below the heading; read by rows, above it.
+        lines = [('Left start', 15, 170), ('Right start', 110, 170), ('Model B', 15, 145, 12), ('700 watts', 15, 100)]
+        self.assertEqual(self.headings_of([('Model B', None, 1, 145)], lines)[0], ['# Model B'])
+        headings, issues, blocks = self.headings_of([('Model B', None, 1, 145)], [*lines, ('Right end', 110, 90)])
+        self.assertEqual((headings, issues), ([], ['heading_unresolved']))
+        self.assertEqual(blocks, ['Left start', 'Right start', 'Model B', '700 watts', 'Right end'])
+
     def test_heading_over_a_continued_left_column_is_unsafe_in_native_order(self):
         lines = [('Model A:', 15, 170), ('Model B', 110, 155), ('500 watts', 15, 132), ('700 watts', 110, 110)]
         headings, issues, _ = self.headings_of([('Model B', None, 1, 155)], lines, native=True)

@@ -380,8 +380,9 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
             outcome = "unresolved" if opinion is None else "resolved"
     if opinion is not None:
         boxes = {s["byte_range"][0]: s["box"] for s in native.spans}
-        written = headings.in_order(index, native, [(span[0], boxes[span[0]]) for _, _, spans in opinion for span in spans],
-                                    _in_opinion(headings.placed(index), opinion, native), columns=True)
+        pieces = [(span[0], boxes[span[0]]) for _, _, spans in opinion for span in spans]
+        written = headings.in_order(index, native, pieces, _in_opinion(headings.placed(index), opinion, native),
+                                    columns=True)
         for value, box, spans in opinion:
             for b, part in _runs([spans], lambda span: written.get(span[0])):
                 if b is not None:
