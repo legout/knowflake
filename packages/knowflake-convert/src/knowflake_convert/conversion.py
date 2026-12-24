@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import tempfile
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
@@ -500,22 +501,28 @@ def _native_places(parsed, native, frame):
         return {}
     # LiteParse writes thin and no-break spaces as plain ones; one for one, so the offsets stay native.
     plain, places = re.sub(r"\s", " ", native.text.replace(LINE_HYPHEN, "-")), {}
+    offsets = itertools.accumulate((len(char.encode("utf-8")) for char in native.text), initial=0)
+    at = {byte: n for n, byte in enumerate(offsets)}
+    spans = [tuple(at[byte] for byte in s["byte_range"]) for s in native.spans]  # disjoint, in text order
+    starts = [start for start, _ in spans]
+    centers = sorted(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, k) for k, s in enumerate(native.spans) if (b := s["box"]))
     for item in parsed.text_items:
         value, box = re.sub(r"\s", " ", item.text.strip()), _pdf_box(item, frame)
         if not value or box is None:
             continue
-        found, start = [], plain.find(value)
-        while start >= 0:
-            first, last = (len(native.text[:n].encode("utf-8")) for n in (start, start + len(value)))
-            spans = [s["box"] for s in native.spans if s["byte_range"][0] < last and first < s["byte_range"][1]]
-            if all(b and box[0] <= (b[0] + b[2]) / 2 <= box[2] and box[1] <= (b[1] + b[3]) / 2 <= box[3]
-                   for b in spans):
-                found.append((start, start + len(value)))
-            start = plain.find(value, start + 1)
+        across = centers[bisect_left(centers, (box[0],)):bisect_right(centers, box[2], key=lambda c: c[0])]
+        inside = {k for _, y, k in across if box[1] <= y <= box[3]}
+        found = []
+        for k in inside:  # spans hold every character but whitespace, so the text starts in one of them
+            first, stop = spans[k][0], spans[k][1] - 1 + len(value)
+            while len(found) < 2 and (start := plain.find(value, first, stop)) >= 0:
+                end, first = start + len(value), start + 1
+                if all(n in inside for n in range(k, bisect_left(starts, end))):
+                    found.append((start, end))
         if len(found) == 1:
             places[id(item)] = found[0]
-    return {i: a for i, a in places.items()
-            if not any(i != j and a[0] < b[1] and b[0] < a[1] for j, b in places.items())}
+    claims = Counter(n for place in places.values() for n in range(*place))
+    return {i: place for i, place in places.items() if all(claims[n] == 1 for n in range(*place))}
 
 
 def _native_text(item, text, places):

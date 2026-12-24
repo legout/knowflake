@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -292,6 +293,25 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual(review.call_count, 1)
         self.assertEqual(report['pages'][0]['second_pass_reasons'], ['reading_order_conflict'])
         self.assertIn(b'VAL-\nUE\nVAL-UE', (self.output / 'document.md').read_bytes())
+
+    def test_line_end_hyphen_on_a_page_of_equal_cells_is_checked_promptly(self):
+        # The timer interrupts a lookup whose cost grows with items times occurrences times spans.
+        cells = [line('1', 5 + 3.8 * x, 184 - 3 * y, 1.5) for y in range(60) for x in range(50)]
+        self.source.write_bytes(make_pdf([' '.join([line('inter-', 5, 194, 4), line('national', 5, 189, 4), *cells])]))
+        previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(20)
+        try:
+            report = self.convert()
+        except KeyboardInterrupt:
+            self.fail('the page was not converted within 20 s')
+        page = report['pages'][0]
+        self.assertEqual((page['second_pass'], page['second_pass_reasons']),
+                         ('not_needed', ['table_structure_unresolved']))
+        document = (self.output / 'document.md').read_bytes()
+        native, = [document[slice(*b['byte_range'])] for b in page['blocks'] if b['method'] == 'native']
+        self.assertEqual(b''.join(native.split()), b'inter-national' + b'1' * len(cells))
 
     def test_textless_rule_and_figure_do_not_trigger_review(self):
         drawings = {'rule': '20 110 m 180 110 l S',
