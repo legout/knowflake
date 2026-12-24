@@ -381,8 +381,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
     if opinion is not None:
         boxes = {s["byte_range"][0]: s["box"] for s in native.spans}
         pieces = [(span[0], boxes[span[0]]) for _, _, spans in opinion for span in spans]
-        written = headings.in_order(index, native, pieces, _in_opinion(headings.placed(index), opinion, native),
-                                    columns=True)
+        written = headings.in_order(index, native, pieces, _in_opinion(headings.placed(index), opinion, native))
         for value, box, spans in opinion:
             for b, part in _runs([spans], lambda span: written.get(span[0])):
                 if b is not None:
@@ -418,7 +417,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
             [(id(block), block["box"])] if isinstance(block, dict) else
             [(id(item), _pdf_box(item, frame)) for group in groups for item in group if item.text.strip()])]
         written = headings.in_order(index, native, pieces, _in_structure(
-            headings.placed(index), structure, parsed.text_items, native, frame), columns=True)
+            headings.placed(index), structure, parsed.text_items, native, frame))
         for block, groups in structure:
             if isinstance(block, dict):
                 blocks.append(writer.table(block, number))

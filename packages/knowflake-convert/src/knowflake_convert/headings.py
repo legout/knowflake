@@ -10,14 +10,13 @@ import ctypes
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from itertools import accumulate
 from typing import NamedTuple
 
 import pypdfium2.raw as pdfium_c
 
 from .analysis import _NUMBERED, _PREFIXED, _union, _zone
 from .extraction import _aligned_slots, extract_page
-from .inspection import _read_outline, _words
+from .inspection import _SAME_LINE, _read_outline, _words
 from .review import LINE_HYPHEN
 
 _LINE = re.compile(r"[^\r\n\x02]*\x02|[^\r\n\x02]+")  # a line-end hyphen belongs to the line it ends
@@ -31,7 +30,7 @@ class Line(NamedTuple):
     box: tuple | None  # None when any part has no position of its own
     base: float | None  # baseline of its first character, None when unknown
     reach: tuple | None  # bounds of the origins of all its characters, None when any is unknown
-    numbered: bool  # its last word, alone or parted from the others by a gutter, is a decimal number
+    number: float | None  # baseline of its last word if that, alone or after a gutter, is a decimal number
 
 
 class Headings:
@@ -48,7 +47,7 @@ class Headings:
         self.margins = Counter()  # (line text, margin) -> number of pages
         self.paged = Counter()  # (line text without its number, margin, number's end, number - page) -> number of pages
         self.unplaced = set()  # texts of lines without a position: they may stand in a margin
-        self.edges = {}  # page with bookmarks -> [(line text, margin, byte range, box)] of its margin lines
+        self.edges = {}  # page with bookmarks -> [(line text, margin, byte range, box)] of lines wholly in a margin
         if all(b["page"] is None or b["y"] is None for b in self.bookmarks):
             return
         found, self.complete = {}, True
@@ -58,9 +57,9 @@ class Headings:
                 self.complete = False
                 continue
             lines = native_lines(page, _origins(document, index, page))
-            edges = [(line.text, zone, line.range, line.box) for line in lines
-                     if (zone := _margin(line, page.page_box))]
-            self.margins.update({(text, zone) for text, zone, *_ in edges})
+            self.margins.update({(line.text, zone) for line in lines if (zone := _margin(line.base, page.page_box))})
+            edges = [(line.text, zone, line.range, line.box) for line in lines if line.reach
+                     and (zone := _margin(line.reach[1], page.page_box)) == _margin(line.reach[3], page.page_box) and zone]
             self.paged.update({key for text, zone, *_ in edges for key in _page_numbers(text, zone, index)})
             self.unplaced.update(line.text for line in lines if line.base is None)
             if index in self.by_page:
@@ -91,19 +90,16 @@ class Headings:
         """The page's confirmed bookmarks, by position in the text."""
         return sorted((b for b in self.by_page.get(index, ()) if b["place"]), key=lambda b: b["place"])
 
-    def in_order(self, index, native, pieces, written, columns=False):
-        """The entries of ``written`` {piece key: bookmark} whose heading keeps its place in the emitted order of the
-        page's ``pieces`` [(key, box)]: text printed above it comes before it, text printed below it after it.
-        Text left of and below a heading that comes after it may continue the section of its own column, so it is
-        unsafe too, unless a line reaching over both parts them or that column starts under the heading. With
-        ``columns`` the order was checked by the first pass or a review: a column may also be finished before the
-        heading, or start after it, but the heading may not interrupt it. Repeated margin lines, bare page numbers
-        and margin lines that repeat but for a number advancing with the page are ignored; text without a position
-        is never safe."""
+    def in_order(self, index, native, pieces, written):
+        """The entries of ``written`` {piece key: bookmark} whose heading keeps its place among the page's ``pieces``
+        [(key, box)] in emitted order (Spec 0006 R4, C4b). Lines wholly in a page margin are ignored if they repeat,
+        are bare page numbers, or repeat but for a number advancing with the page; the last only if the margins of
+        every page are known. Text without a position is never safe."""
         if not written:
             return {}
+        paged = self.complete and not self.unplaced
         ignored = [(place, box) for text, zone, place, box in self.edges.get(index, ())
-                   if box and (self.margins[text, zone] > 1 or text.isdecimal() or self.complete and any(
+                   if box and (self.margins[text, zone] > 1 or text.isdecimal() or paged and any(
                        self.paged[key] > 1 for key in _page_numbers(text, zone, index)))]
 
         def running(box):
@@ -118,7 +114,7 @@ class Headings:
         if any(box is None for box, _ in parts):
             return {}
         boxes = [box for box, _ in parts]
-        safe = {id(b) for n, (_, b) in enumerate(parts) if b is not None and _keeps_place(boxes, n, columns)}
+        safe = {id(b) for n, (_, b) in enumerate(parts) if b is not None and _keeps_place(boxes, n)}
         return {key: b for key, b in written.items() if id(b) in safe}
 
     def unwritten(self, index, native_text, recognized):
@@ -178,17 +174,19 @@ def native_lines(native, origins):
         box = _union([s["box"] for s in spans]) if whole and all(s["box"] for s in spans) else None
         points = [origins[i] for i in range(*match.span()) if not native.text[i].isspace()]
         *others, last = value.split()
-        numbered = bool(_NUMBER.fullmatch(last))
-        if numbered and others and box:
+        number = points[-1] and points[-1][1] if _NUMBER.fullmatch(last) else None
+        if number is not None and others and box:
             word = begin + len(value.rstrip().encode("utf-8")) - len(last.encode("utf-8"))
             before = [s["box"] for s in spans if s["byte_range"][0] < word]
             tail = [s["box"] for s in spans if s["byte_range"][0] >= word]
-            numbered = bool(before and tail) and tail[0][0] - _union(before)[2] > box[3] - box[1]
+            if not (before and tail) or tail[0][0] - _union(before)[2] <= min(
+                    b[3] - b[1] for b in (_union(before), _union(tail))):
+                number = None
         lines.append(Line(
             (max(start, begin), min(end, stop)), _words(value.replace(LINE_HYPHEN, "-")), value.endswith(LINE_HYPHEN),
             box, points[0][1] if points[0] else None,
             None if None in points else (*map(min, zip(*points, strict=True)), *map(max, zip(*points, strict=True))),
-            numbered))
+            number))
     return lines
 
 
@@ -200,6 +198,7 @@ def _match(bookmarks, lines, page_box):
         return {}
     exact, numbered = defaultdict(list), defaultdict(list)  # title -> [(line numbers, printed number, reaches)]
     middles = sorted((_middle(line.box), k) for k, line in enumerate(lines) if line.box)
+    numbers = [line for line in lines if line.box and line.number is not None]
     for k, line in enumerate(lines):
         readings = [((k,), line.text)]
         if k + 1 < len(lines):
@@ -210,7 +209,7 @@ def _match(bookmarks, lines, page_box):
             prefixed = _PREFIXED.fullmatch(text)
             kinds = [(exact, text, None)] + ([(numbered, prefixed.group(2), prefixed.group(1))] if prefixed else [])
             for index, title, number in kinds:
-                if title in wanted and _whole(place, lines, middles):
+                if title in wanted and _whole(place, lines, middles, numbers):
                     reaches = [lines[n].reach for n in place]
                     index[title].append((place, number, None if None in reaches else reaches))
     places = {}  # title -> (places without a position, the others by the first line's lowest baseline)
@@ -232,11 +231,11 @@ def _match(bookmarks, lines, page_box):
         claims.update(k for place, _, _ in near for k in place)
         if len(near) == 1 and b["y"] is not None and near[0][2] and all(lines[k].box for k in near[0][0]):
             matches[id(b)] = near[0]
-    return {key: ([lines[k] for k in place], number, [_margin(lines[k], page_box) for k in place])
+    return {key: ([lines[k] for k in place], number, [_margin(lines[k].base, page_box) for k in place])
             for key, (place, number, _) in matches.items() if all(claims[k] == 1 for k in place)}
 
 
-def _whole(place, lines, middles):
+def _whole(place, lines, middles, numbers):
     """False when the lines do not stand together, other text continues one of them on its printed line, or a decimal
     number stored elsewhere stands directly before the first: a heading without it would drop it."""
     boxes = [lines[k].box for k in place]
@@ -253,15 +252,18 @@ def _whole(place, lines, middles):
                if k not in place]
         if any(line.box[0] - box[2] <= height and box[0] - line.box[2] <= height for line in row):
             return False  # closer than a gutter (Spec 0006 C3): one printed line in two native parts
+        base = lines[place[0]].base
         left = [line for line in row if line.box[0] < box[0]]
-        if n == 0 and left and max(left, key=lambda line: line.box[2]).numbered:
+        left += [line for line in numbers if base is not None and abs(line.number - base) <= _SAME_LINE
+                 and line.box[0] < box[0]]  # whatever its size
+        if n == 0 and left and max(left, key=lambda line: line.box[2]).number is not None:
             return False
     return True
 
 
-def _margin(line, page_box):
-    """The page margin the line's baseline stands in ("top" or "bottom"), or None."""
-    return None if line.base is None else _zone({"base": line.base}, page_box)
+def _margin(base, page_box):
+    """The page margin the baseline stands in ("top" or "bottom"), or None."""
+    return None if base is None else _zone({"base": base}, page_box)
 
 
 def _page_numbers(text, zone, index):
@@ -292,61 +294,11 @@ def _printed(pieces):
     return parts
 
 
-def _keeps_place(boxes, n, columns):
-    """The rule of ``Headings.in_order`` for the heading ``boxes[n]`` among all boxes in emitted order."""
-    box = boxes[n]
-    above, below, beside = [], [], []  # [(other box, stands before the heading)]
-    for k, other in enumerate(boxes):
-        if k != n:
-            middle = _middle(other)
-            (above if middle >= box[3] else below if middle <= box[1] else beside).append((other, k < n))
-    if any(not columns or _overlap(other, box) or before != (other[0] < box[0]) for other, before in beside):
-        return False  # text at the heading's own height, unless read from left to right in a checked order
-    under = _sides(box, [other for other, _ in below])
-    over = _sides(_flip(box), [_flip(other) for other, _ in above])
-    if all(before for _, before in above) and all(
-            not before and (side >= 0 or _opens(other, box, boxes[:n], below))
-            for (other, before), side in zip(below, under, strict=True)):
-        if not columns:
-            return True
-        # Read by rows; a column right of the heading must not stand on both sides of it.
-        right = [other for (other, before), side in zip(above, over, strict=True) if before and side > 0]
-        if not any(later[0] >= box[2] and _overlap(later, other) for other in right for later in boxes[n + 1:]):
-            return True
-    if not columns:
-        return False
-    return (all(before == (side <= 0) for (_, before), side in zip(above, over, strict=True))
-            and all(before == (side < 0) for (_, before), side in zip(below, under, strict=True)))
-
-
-def _opens(other, box, earlier, below):
-    """True when the column of ``other``, left of and below the heading ``box``, starts under that heading: it reaches
-    under it, as below a centred title, and no ``earlier`` text stands in it left of the heading."""
-    return (any(_overlap(line, box) and _overlap(line, other) for line, _ in below)
-            and not any(line[2] <= box[0] and _overlap(line, other) for line in earlier))
-
-
-def _sides(box, below):
-    """Per box below ``box``: -1 or 1 when it stands left or right of it, 0 when it stands under it or a line
-    between them reaches over both."""
-    under = sorted((other for other in below if _overlap(other, box)), key=lambda other: -other[1])
-    ends = [-other[1] for other in under]
-    left = list(accumulate((other[0] for other in under), min))
-    right = list(accumulate((other[2] for other in under), max))
-    sides = []
-    for other in below:
-        between = bisect_right(ends, -_middle(other))
-        if _overlap(other, box) or between and (
-                left[between - 1] < other[2] if other[0] < box[0] else right[between - 1] > other[0]):
-            sides.append(0)
-        else:
-            sides.append(-1 if other[0] < box[0] else 1)
-    return sides
-
-
-def _overlap(a, b):
-    return a[0] < b[2] and b[0] < a[2]
-
-
-def _flip(box):
-    return (box[0], -box[3], box[2], -box[1])
+def _keeps_place(boxes, n):
+    """True when all text above the heading ``boxes[n]`` comes before it and all text below it after it, nothing stands
+    beside it or wholly left of it below, and no neighboring column stands wholly right of it both above and below."""
+    box, before, after = boxes[n], boxes[:n], boxes[n + 1:]
+    middle = _middle(box)
+    return (all(_middle(other) >= box[3] and other[1] >= middle for other in before)
+            and all(_middle(other) <= box[1] and other[3] <= middle and other[2] > box[0] for other in after)
+            and not (any(other[0] >= box[2] for other in before) and any(other[0] >= box[2] for other in after)))
