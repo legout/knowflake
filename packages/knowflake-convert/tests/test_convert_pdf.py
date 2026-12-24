@@ -481,9 +481,9 @@ class ConvertPdfTests(unittest.TestCase):
     def test_bookmarked_heading_above_excluded_table_keeps_gap_without_review(self):
         from docling.document_converter import DocumentConverter
 
-        content = ' '.join((line('Inventory', 20, 195, 12), grid(variant='missing_parent')))
+        content = ' '.join((line('Inventory', 20, 190, 8), grid(variant='missing_parent')))
         self.source.write_bytes(outlined_pdf([('Easy page', None, 0, 160),
-                                              ('Inventory', 0, 1, 195)],
+                                              ('Inventory', 0, 1, 190)],
                                              [line('Easy page', 20, 160), content]))
         with (mock.patch.object(DocumentConverter, 'initialize_pipeline', side_effect=AssertionError('model accessed')),
               mock.patch.object(DocumentConverter, 'convert', side_effect=AssertionError('model accessed')) as review):
@@ -502,9 +502,9 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertIn(b'## Inventory', document)
 
     def test_numbered_native_heading_keeps_printed_number(self):
-        content = ' '.join((line('9.10.1 Interface', 20, 195, 12), grid(variant='missing_parent')))
+        content = ' '.join((line('9.10.1 Interface', 20, 190, 8), grid(variant='missing_parent')))
         self.source.write_bytes(outlined_pdf([('9.10 Controller', None, 0, 160),
-                                              ('Interface', 0, 1, 195)],
+                                              ('Interface', 0, 1, 190)],
                                              [line('9.10 Controller', 20, 160), content]))
         with self.observed_reviews() as review:
             report = self.convert()
