@@ -10,6 +10,7 @@ import contextlib
 import copy
 import csv
 import ctypes
+import functools
 import hashlib
 import io
 import itertools
@@ -38,11 +39,12 @@ from .inspection import (
     _words,
 )
 from .review import LINE_HYPHEN, Reviewer, native_words, reads_as
-from .tables import DISPUTE, RuledTables, find_tables
+from .tables import DISPUTE, RuledTables, _tabular, find_tables
 from .visual import CONFLICT, Recognizer, no_visuals, read_visuals
 
 _KNOWN_ANNOT, _LAST_ANNOT = pdfium_c.FPDF_ANNOT_TEXT, pdfium_c.FPDF_ANNOT_REDACT  # PDFium's named subtypes
 _BATCH = 16  # pages LiteParse materializes at once
+_FRAME_SLACK = 0.01  # points two engines' page boxes may differ, e.g. by rounding
 _ORDER_SLACK = 0.5  # points a following block's top may sit above the previous one
 _INLINE = re.compile(r"([\\`*_\[\]<>&|~])")
 _LINE_START = re.compile(r"[#>+=-]")
@@ -198,9 +200,10 @@ def _stage(data, staging, created, reviewer, ruled, recognizer, images):
         document.close()
     if all(block["method"] == "generated" for page in pages for block in page["blocks"]):
         raise InspectionError("no_usable_content")
-    used = any("liteparse" in page["engines"] for page in pages)
-    first_pass = {"name": "liteparse", "version": version("liteparse")} if used else None
-    engines = [e for e in (first_pass, ruled.engine, recognizer.engine, reviewer.engine) if e]
+    used = {name for page in pages for name in page["engines"]}
+    first_pass = {"name": "liteparse", "version": version("liteparse")} if "liteparse" in used else None
+    drawn = ruled.engine if "pdfplumber" in used else None  # it may be open without having answered
+    engines = [e for e in (first_pass, drawn, recognizer.engine, reviewer.engine) if e]
     return _finish(data, staging, created, pages, writer.items, engines, writer.assets)
 
 
@@ -364,6 +367,20 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
     extra += ["rapidocr"] if visuals.ran else []
     if "ocr_native_conflict" in visuals.issues:
         reasons.add(CONFLICT)
+
+    @functools.cache
+    def grids():
+        """Boxes of the page's drawn tables, only for the place of a heading; none when they cannot be read."""
+        if inventory is not None and not inventory[3]:
+            return []
+        try:
+            found = ruled.candidates(index, native.page_box, _FRAME_SLACK)
+        except Exception:
+            return []
+        if "pdfplumber" not in extra:
+            extra.insert(0, "pdfplumber")
+        return [candidate[-1] for candidate in found if _tabular(candidate, native.spans)]
+
     places = _native_places(parsed, native, frame) if parsed is not None else {}
     structure, reason = _structure(parsed, text, places, tables) if parsed is not None else (None, "page_unaccounted")
     opinion = None
@@ -381,7 +398,8 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
     if opinion is not None:
         boxes = {s["byte_range"][0]: s["box"] for s in native.spans}
         pieces = [(span[0], boxes[span[0]]) for _, _, spans in opinion for span in spans]
-        written = headings.in_order(index, native, pieces, _in_opinion(headings.placed(index), opinion, native))
+        written = headings.in_order(index, native, pieces, _in_opinion(headings.placed(index), opinion, native),
+                                    grids)
         for value, box, spans in opinion:
             for b, part in _runs([spans], lambda span: written.get(span[0])):
                 if b is not None:
@@ -398,7 +416,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
                                    number, "notice", "generated"))
         written = headings.in_order(index, native, [(s["byte_range"][0], s["box"]) for s in native.spans], {
             s["byte_range"][0]: b for b in headings.placed(index)
-            for line in b["place"] for s in _native_spans(native, *line)})
+            for line in b["place"] for s in _native_spans(native, *line)}, grids)
         safe = list({id(b): b for b in written.values()}.values())  # by position in the text
         raw, end = text.encode("utf-8"), 0
         for b in (*safe, None) if safe else ():
@@ -417,7 +435,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
             [(id(block), block["box"])] if isinstance(block, dict) else
             [(id(item), _pdf_box(item, frame)) for group in groups for item in group if item.text.strip()])]
         written = headings.in_order(index, native, pieces, _in_structure(
-            headings.placed(index), structure, parsed.text_items, native, frame))
+            headings.placed(index), structure, parsed.text_items, native, frame), grids)
         for block, groups in structure:
             if isinstance(block, dict):
                 blocks.append(writer.table(block, number))
@@ -607,7 +625,8 @@ def _frame(native, parsed):
     """The unrotated effective page box when LiteParse's page frame is that box, else None."""
     box = native.page_box
     if (parsed is None or box is None or native.rotation != 0
-            or abs(parsed.width - (box[2] - box[0])) > 0.01 or abs(parsed.height - (box[3] - box[1])) > 0.01):
+            or abs(parsed.width - (box[2] - box[0])) > _FRAME_SLACK
+            or abs(parsed.height - (box[3] - box[1])) > _FRAME_SLACK):
         return None
     return tuple(box)
 

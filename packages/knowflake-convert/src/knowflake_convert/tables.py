@@ -22,7 +22,7 @@ class RuledTables:
     """pdfplumber's ruled-table candidates, opened lazily once per conversion over the same snapshot bytes."""
 
     def __init__(self, data):
-        self.data, self.pdf = data, None
+        self.data, self.pdf, self.last = data, None, (None, ())
 
     @property
     def engine(self):
@@ -31,8 +31,11 @@ class RuledTables:
         from importlib.metadata import version
         return {"name": "pdfplumber", "version": version("pdfplumber")}
 
-    def candidates(self, index, page_box):
-        """[(rows of PDF cell boxes or None, rows of cell texts, PDF table box)] for physical page ``index``."""
+    def candidates(self, index, page_box, slack=0):
+        """[(rows of PDF cell boxes or None, rows of cell texts, PDF table box)] for physical page ``index``, none
+        where an edge of its page box differs by more than ``slack``. The tables found last are kept, not read again."""
+        if self.last[0] == index:
+            return self.last[1]
         if self.pdf is None:
             try:
                 import pdfplumber
@@ -41,15 +44,17 @@ class RuledTables:
             self.pdf = pdfplumber.open(io.BytesIO(self.data))
         page = self.pdf.pages[index]
         try:
-            if tuple(page.bbox) != tuple(page_box) or page_box[0] != 0 or page_box[1] != 0:
+            if (any(abs(a - b) > slack for a, b in zip(page.bbox, page_box, strict=True))
+                    or page_box[0] != 0 or page_box[1] != 0):
                 return []  # another page frame: no checkable ruled evidence, not a veto
             height = page_box[3]
 
             def box(cell):
                 return None if cell is None else [cell[0], height - cell[3], cell[2], height - cell[1]]
 
-            return [([[box(c) for c in row.cells] for row in table.rows], table.extract(), box(table.bbox))
-                    for table in page.find_tables()]
+            self.last = index, [([[box(c) for c in row.cells] for row in table.rows], table.extract(), box(table.bbox))
+                                for table in page.find_tables()]
+            return self.last[1]
         finally:
             page.close()  # release the page's decoded objects
 

@@ -90,11 +90,12 @@ class Headings:
         """The page's confirmed bookmarks, by position in the text."""
         return sorted((b for b in self.by_page.get(index, ()) if b["place"]), key=lambda b: b["place"])
 
-    def in_order(self, index, native, pieces, written):
+    def in_order(self, index, native, pieces, written, grids):
         """The entries of ``written`` {piece key: bookmark} whose heading keeps its place among the page's ``pieces``
         [(key, box)] in emitted order (Spec 0006 R4, C4b). Lines wholly in a page margin are ignored if they repeat,
         are bare page numbers, or repeat but for a number advancing with the page; the last only if the margins of
-        every page are known. Text without a position is never safe."""
+        every page are known. Text without a position is never safe. ``grids()`` gives the boxes of the page's
+        drawn tables; it is called only where they can decide."""
         if not written:
             return {}
         paged = self.complete and not self.unplaced
@@ -114,7 +115,7 @@ class Headings:
         if any(box is None for box, _ in parts):
             return {}
         boxes = [box for box, _ in parts]
-        safe = {id(b) for n, (_, b) in enumerate(parts) if b is not None and _keeps_place(boxes, n)}
+        safe = {id(b) for n, (_, b) in enumerate(parts) if b is not None and _keeps_place(boxes, n, grids)}
         return {key: b for key, b in written.items() if id(b) in safe}
 
     def unwritten(self, index, native_text, recognized):
@@ -294,11 +295,17 @@ def _printed(pieces):
     return parts
 
 
-def _keeps_place(boxes, n):
+def _keeps_place(boxes, n, grids):
     """True when all text above the heading ``boxes[n]`` comes before it and all text below it after it, nothing stands
-    beside it or wholly left of it below, and no neighboring column stands wholly right of it both above and below."""
+    beside it or wholly left of it below, and no neighboring column stands wholly right of it both above and below.
+    Cells of a drawn table wholly below the heading that reaches under it are no such column."""
     box, before, after = boxes[n], boxes[:n], boxes[n + 1:]
     middle = _middle(box)
-    return (all(_middle(other) >= box[3] and other[1] >= middle for other in before)
-            and all(_middle(other) <= box[1] and other[3] <= middle and other[2] > box[0] for other in after)
-            and not (any(other[0] >= box[2] for other in before) and any(other[0] >= box[2] for other in after)))
+    if not (all(_middle(other) >= box[3] and other[1] >= middle for other in before)
+            and all(_middle(other) <= box[1] and other[3] <= middle and other[2] > box[0] for other in after)):
+        return False
+    column = [other for other in after if other[0] >= box[2]]
+    if not column or not any(other[0] >= box[2] for other in before):
+        return True
+    under = [grid for grid in grids() if grid[3] <= box[1] and grid[0] < box[2] and box[0] < grid[2]]
+    return all(any(_holds(grid, other) for grid in under) for other in column)
