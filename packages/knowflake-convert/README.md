@@ -355,12 +355,14 @@ page's status, so a heading can stand above an unresolved table. On every page
 a heading is written only if everything printed above it comes before it in the
 reading copy and everything printed below it after it, if nothing stands beside
 it, if no text below it stands wholly left of it, and if no text stands wholly
-right of it both above and below (a neighboring column). Titles on pages with
-real columns therefore mostly stay text. Exempt are only lines that stand wholly
-in the top or bottom margin: repeated lines, bare page numbers and lines that
-repeat except for a number at one end that advances with the page
-(`20 1 SUMMARY`, `22 1 SUMMARY`), the last only if the margins of every page
-could be read.
+right of it both above and below (a neighboring column). Cells of a drawn table
+wholly below the title that reaches under it do not count as such a column, so a
+title between two drawn tables is a heading; between tables without lines it
+stays text. Titles on pages with real columns mostly stay text. Ignored in this
+comparison are only lines that stand wholly in the top or bottom margin:
+repeated lines, bare page numbers and lines that repeat except for a number at
+one end that advances with the page (`20 1 SUMMARY`, `22 1 SUMMARY`), the last
+only if the margins of every page could be read.
 
 `heading_unresolved` means that the page shows a bookmark's title that was not
 written as a heading. The text is kept, the page is `partial` and carries a
