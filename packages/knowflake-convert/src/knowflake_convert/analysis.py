@@ -389,6 +389,41 @@ def _hairline_points(obj):
     return _transform(points, obj.get_matrix().get())
 
 
+def horizontal_lines(page):
+    """(left, right, bottom, top) of the ink of every drawn horizontal line: stroked segments, and filled shapes no
+    higher than a rule. Raises when a path cannot be read."""
+    lines = []
+    fill, stroke, width = ctypes.c_int(), ctypes.c_int(), ctypes.c_float()
+    x, y = ctypes.c_float(), ctypes.c_float()
+    for obj in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_PATH,), max_depth=_FORM_DEPTH):
+        if not (pdfium_c.FPDFPath_GetDrawMode(obj, fill, stroke) and pdfium_c.FPDFPageObj_GetStrokeWidth(obj, width)):
+            raise pypdfium2.PdfiumError("Failed to read path style.")
+        shapes = []  # points of each subpath, closed ones ending where they start
+        for i in range(pdfium_c.FPDFPath_CountSegments(obj)):
+            segment = pdfium_c.FPDFPath_GetPathSegment(obj, i)
+            if not segment or not pdfium_c.FPDFPathSegment_GetPoint(segment, x, y):
+                raise pypdfium2.PdfiumError("Failed to read path segment.")
+            if not shapes or pdfium_c.FPDFPathSegment_GetType(segment) == pdfium_c.FPDF_SEGMENT_MOVETO:
+                shapes.append([])
+            shapes[-1].append((x.value, y.value))
+            if pdfium_c.FPDFPathSegment_GetClose(segment):
+                shapes[-1].append(shapes[-1][0])
+        matrix = obj.get_matrix().get()
+        origin, *pen = _to_page(_transform([(0, 0), (width.value, 0), (0, width.value)], matrix), obj)
+        half = max(abs(point[1] - origin[1]) for point in pen) / 2
+        for shape in shapes:
+            points = _to_page(_transform(shape, matrix), obj)
+            if fill.value:
+                left, bottom, right, top = _enclose(points)
+                if top - bottom <= min(_RULE_THICKNESS, right - left):
+                    lines.append((left, right, bottom, top))
+            if stroke.value:
+                lines += [(min(a[0], b[0]), max(a[0], b[0]), min(a[1], b[1]) - half, max(a[1], b[1]) + half)
+                          for a, b in zip(points, points[1:], strict=False)
+                          if abs(a[1] - b[1]) <= _SAME_LINE < abs(a[0] - b[0])]
+    return lines
+
+
 def _rule(box, page_box):
     """A thin path as a clipped centre line: ('horizontal', y, x0, x1) or ('vertical', x, y0, y1).
 

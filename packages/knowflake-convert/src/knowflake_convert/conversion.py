@@ -28,7 +28,7 @@ from pathlib import Path
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .analysis import _clip
+from .analysis import _clip, horizontal_lines
 from .extraction import extract_page
 from .headings import Headings
 from .inspection import (
@@ -362,7 +362,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
             candidates = ruled.candidates(index, native.page_box)
         if candidates is not None:
             extra.append("pdfplumber")
-        tables, dispute = find_tables(parsed, frame, plain, candidates or [])
+        tables, dispute = find_tables(parsed, frame, plain, candidates or [], lambda: _drawn_lines(document, index))
         if dispute:
             reasons.add(dispute)
     extra += ["rapidocr"] if visuals.ran else []
@@ -636,6 +636,18 @@ def _columns(items):
         else:
             groups.append([item.x, item.x + item.width, [item]])
     return [sorted(group, key=lambda i: (i.y, i.x)) for _, _, group in groups]
+
+
+def _drawn_lines(document, index):
+    """The page's drawn horizontal lines; none when they cannot be read."""
+    try:
+        page = document.get_page(index)
+        try:
+            return horizontal_lines(page)
+        finally:
+            page.close()
+    except Exception:
+        return []
 
 
 def _frame(native, parsed):
