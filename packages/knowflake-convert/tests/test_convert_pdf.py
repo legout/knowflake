@@ -28,7 +28,7 @@ BAD = [['', 'Min', 'Max'], ['003', '1', 'low'], ['004', '2', 'high']]
 EMPTY = [['Name', 'Unit', 'Note'], ['Speed', '', 'fast'], ['Force', 'N', '']]
 
 
-def bold_pdf(content):
+def bold_pdf(content, media=200):
     pages = [content] if isinstance(content, str) else content
     objects = [b'<< /Type /Catalog /Pages 2 0 R >>', None,
                b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
@@ -39,7 +39,7 @@ def bold_pdf(content):
         stream_id = len(objects) + 1
         objects.append(b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'\nendstream')
         page_ids.append(len(objects) + 1)
-        objects.append(b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>' % stream_id)
+        objects.append(b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %s 400] /CropBox [0 0 200 400] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>' % (str(media).encode(), stream_id))
     objects[1] = (b'<< /Type /Pages /Count %d /Kids [' % len(page_ids)
                   + b' '.join(b'%d 0 R' % number for number in page_ids) + b'] >>')
     out, offsets = bytearray(b'%PDF-1.4\n'), []
@@ -60,6 +60,21 @@ def bold_table(rows, top, xs=(15, 70, 120, 190)):
     cells = [line(value, xs[col] + 5, ys[row] - 11, 8).replace('/F1', '/F2' if row == 0 else '/F1')
              for row, values in enumerate(rows) for col, value in enumerate(values) if value]
     return ' '.join(rules + cells)
+
+
+def lined_table(rows, top, across=True, down=False, xs=(15, 60, 100, 190)):
+    """A table whose cells may hold several lines, the header's standing on its lower edge."""
+    ys, cells = [top], []
+    for row, values in enumerate(rows):
+        height = max(value.count('\n') for value in values)
+        for x, value in zip(xs, values, strict=False):
+            first = ys[-1] - 11 - 10 * (height - value.count('\n') if row == 0 else 0)
+            cells += [line(text, x + 5, first - 10 * n, 8).replace('/F1', '/F2' if row == 0 else '/F1')
+                      for n, text in enumerate(value.split('\n'))]
+        ys.append(ys[-1] - 16 - 10 * height)
+    rules = [f'{xs[0]} {y} m {xs[-1]} {y} l S' for y in ys] if across else []
+    rules += [f'{x} {ys[0]} m {x} {ys[-1]} l S' for x in xs] if down else []
+    return ' '.join(['0.5 w', *rules, *cells])
 
 
 class ConvertPdfTests(unittest.TestCase):
@@ -405,6 +420,95 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertEqual(report['pages'][0]['status'], 'text')
                 with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
                     self.assertEqual(list(csv.reader(f)), GOOD)
+
+    def test_table_cut_inside_its_last_or_first_row_is_kept_as_text(self):
+        """LiteParse's table ends inside the last printed cell or starts below the header's first line (C4d 1)."""
+        from knowflake_convert import tables
+        last = [['Index', 'Object', 'Meaning of the value'], ['6080h', 'VAR', 'Highest motor speed\nUnit: rpm'],
+                ['6083h', 'VAR', 'Acceleration\nUnit: rpm/s'], ['6086h', 'VAR', 'Selection\n-1: S-curve\n0: Linear']]
+        header = [['Index', 'Object', 'Largest\nvalue of the drive'], ['6080h', 'VAR', '15 rpm'],
+                  ['6083h', 'VAR', '25 rpm'], ['6084h', 'VAR', '35 rpm'], ['6086h', 'VAR', '45 rpm']]
+        key = [['Drive\nindex', 'Kind', 'Value of the drive'], *header[1:]]
+
+        def cut(pages):  # with column lines LiteParse itself reads these cells whole
+            page, = pages
+            items = page.text_items
+
+            def left(indices):
+                return [i for i in indices if items[i].text not in ('0: Linear', 'Drive')]
+
+            def shorten(cell):
+                kept = left(cell.text_item_indices)
+                return dataclasses.replace(cell, text=' '.join(items[i].text for i in kept),
+                                           text_item_indices=kept, bbox=None)
+
+            return [dataclasses.replace(page, blocks=[
+                block if block.kind != 'table' else dataclasses.replace(
+                    block, header=[shorten(cell) for cell in block.header],
+                    rows=[[shorten(cell) for cell in row] for row in block.rows],
+                    text_item_indices=left(block.text_item_indices)) for block in page.blocks])]
+
+        cases = {
+            'last cell, full grid in another page frame': (last, '\n0: Linear', True, True),
+            'last cell, lines between rows': (last, '\n0: Linear', True, False),
+            'last cell, no lines': (last, '\n0: Linear', False, False),
+            'header, full grid in another page frame': (key, 'Drive\n', True, True),
+            'header, lines between rows': (header, 'Largest\n', True, False),
+            'header, no lines': (header, 'Largest\n', False, False),
+        }
+        for name, (rows, outside, across, down) in cases.items():
+            with self.subTest(name=name):
+                self.output = self.root / name.replace(' ', '-')
+                content = ' '.join((lined_table(rows, 380, across, down), line('Words between them', 15, 260, 8),
+                                    lined_table(GOOD, 230)))
+                self.source.write_bytes(bold_pdf(content, media=200.22))
+                verified, verify = [], tables._verify
+
+                def record(*args, verify=verify, verified=verified, **options):
+                    result = verify(*args, **options)
+                    verified.append(result and result['rows'])
+                    return result
+
+                with (self.transform_first_pass(cut) if down else contextlib.nullcontext(),
+                      mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review):
+                    report = self.convert()
+                part = [[value.replace(outside, '').replace('\n', ' ') for value in row] for row in rows]
+                self.assertIn(part, verified)  # every other check passes
+                written = []
+                for path in sorted(self.output.glob('tables/*.csv')):
+                    with path.open(encoding='utf-8', newline='') as f:
+                        written.append(list(csv.reader(f)))
+                self.assertEqual(written, [GOOD])
+                page = report['pages'][0]
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(page['status'], 'partial')
+                self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
+                self.assertIn('table_unresolved', page['issues'])
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                for text in (text for row in rows for value in row for text in value.split('\n')):
+                    self.assertIn(text, document)
+
+    def test_table_complete_at_both_edges_is_kept(self):
+        rows = [['Index', 'Object', 'Meaning of the value'], ['6080h', 'VAR', 'Highest motor speed\nUnit: rpm'],
+                ['6083h', 'VAR', 'Acceleration\nUnit: rpm/s'], ['6086h', 'VAR', 'Selection\n-1: S-curve']]  # ends at 276
+        cases = {
+            'last cell of several lines': lined_table(rows, 370),
+            'full grid in another page frame': lined_table(rows, 370, down=True),
+            'caption and paragraph at the lines': ' '.join((
+                line('Table 1: Objects of the drive', 15, 373, 8), lined_table(rows, 370),
+                line('This paragraph follows the closing line.', 15, 268, 8))),
+            'no lines, paragraph below': ' '.join((
+                lined_table(rows, 370, across=False), line('This paragraph follows the table.', 15, 248, 8))),
+        }
+        for name, content in cases.items():
+            with self.subTest(name=name):
+                self.output = self.root / name.replace(' ', '-')
+                self.source.write_bytes(bold_pdf(content, media=200.22))
+                with self.observed_reviews():
+                    report = self.convert()
+                self.assertNotIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+                with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+                    self.assertEqual(list(csv.reader(f)), [[value.replace('\n', ' ') for value in row] for row in rows])
 
     def test_resolved_review_still_writes_text_without_a_table(self):
         from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
