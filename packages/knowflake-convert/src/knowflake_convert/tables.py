@@ -17,6 +17,8 @@ DISPUTE = "table_structure_unresolved"
 FRAME_SLACK = 0.01  # points two engines' page boxes may differ per edge, e.g. by rounding
 _SLACK = 1.0  # points a native glyph box may extend past a cell edge
 _ALIGN = 0.5  # points two grid edges may differ and still be one line
+_STRIP = 0.8  # blank points between two drawn lines that end one table and open the next (Spec 0006 R5, C4d 5)
+_JOINT = 2.0  # points a drawn line may stop short of the table's edge or of its next piece
 _NUMBER = re.compile(r"[+\-\u2212\u00b1]?\d+(?:[.,\s]\d+)*%?")  # a signed number in any script's digits
 
 
@@ -82,9 +84,11 @@ def _decode_copies(doc):
     doc.getobj = fresh  # public method behind every reference; were it bypassed, only the retention would return
 
 
-def find_tables(parsed, frame, native, ruled):
-    """(verified tables, None) or ([], reason). A verified table holds ``rows`` (header first), its PDF ``box``,
-    the native ``spans`` byte ranges and the LiteParse ``items`` it covers."""
+def find_tables(parsed, frame, native, ruled, drawn):
+    """(verified tables, reason if any proposed table is not verified else None). A verified table holds ``rows``
+    (header first), its PDF ``box``, the native ``spans`` byte ranges, the LiteParse ``items`` it covers and its
+    ``stretch`` of the native text, None unless it can replace that text whatever the rest of the page (C4d 2-3).
+    ``drawn()`` gives the page's ``drawn_lines``; it is called at most once, and only for a verified table."""
     blocks = parsed.blocks or []
     spans = native.spans
     proposed = [b for b in blocks if b.kind == "table"]
@@ -125,15 +129,96 @@ def find_tables(parsed, frame, native, ruled):
     for i, block in enumerate(blocks):
         if block.kind == "table" and not any(_overlaps(_block_box(block, frame), box) for _, _, box in ruled):
             tables.append(_borderless(blocks, i, items, frame, native))
-    if None in tables:
-        return [], DISPUTE
-    for table in tables:
+    boxes = [c[2] for c in ruled] + [t and t["box"] for t in tables[len(ruled):]]
+    proposals, lines = [_block_box(b, frame) for b in proposed], None
+    for n, table in enumerate(tables):
+        if table is None:
+            continue
         table["items"] = {k for k, item in enumerate(items) if _inside(_centre(_item_box(item, frame)), table["box"])}
         covered = sorted(c for k in table["items"] for c in items[k].text if not c.isspace())
         native_chars = sorted(c for row in table["rows"] for v in row for c in v if not c.isspace())
         if covered != native_chars:
-            return [], DISPUTE  # LiteParse does not account for exactly the table's native text
-    return tables, None
+            tables[n] = None  # LiteParse does not account for exactly the table's native text
+            continue
+        lines = [sorted(found, key=_level) for found in drawn()] if lines is None else lines
+        left, bottom, right, top = table["box"]
+        rules, columns = _rules((left, right), lines[0]), _rules((bottom, top), lines[1])
+        if _ends_inside(table, rules):
+            tables[n] = None  # two printed tables proposed as one: the lower rows have another header
+        elif _cut_off(table, rules, columns, spans, n < len(ruled)):
+            tables[n] = None  # text of its first or last printed row stands outside it
+        elif not _alone(table, boxes[:n] + boxes[n + 1:], proposed, proposals, items):
+            table["stretch"] = None
+    return [t for t in tables if t], DISPUTE if None in tables else None
+
+
+def _alone(table, others, blocks, boxes, items):
+    """True when the verified ``table`` overlaps none of the ``others`` and just one LiteParse table block, with
+    box in ``boxes``, that proposes this table only: all its text lies in it and it overlaps no further block."""
+    if None in boxes or any(_overlaps(box, table["box"]) for box in others):
+        return False
+    own = [k for k, box in enumerate(boxes) if _overlaps(box, table["box"])]
+    return (len(own) == 1
+            and all(k in table["items"] for k in blocks[own[0]].text_item_indices if items[k].text.strip())
+            and not any(_overlaps(box, boxes[own[0]]) for k, box in enumerate(boxes) if k != own[0]))
+
+
+def _rules(reach, lines):
+    """[(level, start, end)] of the drawn separators over the whole ``reach`` of a table: its row separators from
+    ``lines[0]`` with their height, left and right end, or its column separators from ``lines[1]`` with their x, lower
+    and upper end. ``lines`` are sorted by level; blanks up to ``_STRIP`` belong to one separator, such as a thick line
+    or the doubled borders of adjacent cells."""
+    separators = []  # [low edge, high edge]
+    for start, end, low, high in lines:
+        if start >= reach[1] or end <= reach[0]:
+            continue  # beside the table: it can only prolong a separator
+        if not separators or low - separators[-1][1] > _STRIP:
+            separators.append([low, high])
+        separators[-1][1] = max(separators[-1][1], high)
+    rules = []
+    for low, high in separators:
+        pieces = []
+        for start, end, *_ in sorted(line for line in lines if line[2] <= high and low <= line[3]):
+            if pieces and start <= pieces[-1][1] + _JOINT:
+                pieces[-1][1] = max(pieces[-1][1], end)
+            else:
+                pieces.append([start, end])
+        rules += [((low + high) / 2, start, end) for start, end in pieces
+                  if start <= reach[0] + 2 * _JOINT and end >= reach[1] - _JOINT]
+    return rules
+
+
+def _ends_inside(table, rules):
+    """True when a blank strip parts two rows: between their texts one drawn line over the whole width closes the
+    upper row and another opens the lower one."""
+    return any(sum(lower < y < upper for y, *_ in rules) > 1
+               for (upper, _), (_, lower) in itertools.pairwise(table["middles"]))
+
+
+def _cut_off(table, rules, columns, spans, grid):
+    """True when text outside the table may belong to its first or last row. Where column lines run on past the table,
+    the row between them is open. A drawn ``grid`` else ends at its own lines. A table from LiteParse alone ends at
+    the next line over its width if lines part its rows; otherwise text no farther away than its own rows stand apart
+    may belong to it."""
+    rows = table["middles"]
+    (low, last), (first, high) = rows[-1], rows[0]
+    left, bottom, right, top = table["box"]
+    columns = [(bottom, top), *((start, end) for x, start, end in columns if left - _JOINT <= x <= right + _JOINT)]
+    regions = [(min(start for start, _ in columns), last, left, right),
+               (first, max(end for _, end in columns), left, right)]
+    if not grid:
+        apart = max(upper - lower for (upper, _), (_, lower) in itertools.pairwise(rows))
+        below, above = (low - apart, left, right), (high + apart, left, right)
+        if any(low < y < high for y, *_ in rules):
+            below = next((rule for rule in reversed(rules) if rule[0] < low), below)
+            above = next((rule for rule in rules if rule[0] > high), above)
+        regions += [(below[0], last, *below[1:]), (first, *above)]
+    return any(start < box[2] and box[0] < end and bottom <= _centre(box)[1] <= top and not _overlaps(box, table["box"])
+               for bottom, top, start, end in regions for box in (span["box"] for span in spans))
+
+
+def _level(line):
+    return (line[2] + line[3]) / 2
 
 
 def _tabular(candidate, spans):
@@ -215,7 +300,9 @@ def _verify(rects, box, native, corroboration, header=None):
     """Rows of literal cell text, or None unless the grid is rectangular, every native span touching the table
     lies in exactly one cell, each cell is one non-empty contiguous native run, parsers agree, and the first
     row is evidenced as a header: ``True`` when LiteParse detected it, else the boxes of a separate positioned
-    line that falls one item per first-row cell and reads as labels over the body (``_labels``)."""
+    line that falls one item per first-row cell and reads as labels over the body (``_labels``). Either way its
+    first cell needs a letter and no bare number may stand in it twice. ``stretch`` is the native byte range of the
+    table's text, None when other text lies in between; ``middles`` the lowest and highest text middle per row."""
     if (box is None or len(rects) < 2 or len(rects[0]) < 2
             or any(len(row) != len(rects[0]) or None in row for row in rects)):
         return None
@@ -254,7 +341,15 @@ def _verify(rects, box, native, corroboration, header=None):
             header and len(header) == len(rects[0])
             and all(_inside(_centre(b), rects[0][j]) for j, b in enumerate(header)) and _labels(rows)):
         return None  # a filled first row or a type change alone is not a header: its scope is ambiguous
-    return {"rows": rows, "box": list(box), "spans": ranges}
+    numbers = [value for value in rows[0] if _NUMBER.fullmatch(value)]
+    if not any(ch.isalpha() for ch in rows[0][0]) or len(set(numbers)) != len(numbers):
+        return None  # a data row such as "9 | 7 | 5" or "Speed: | 0 | PWM: | 0"
+    own = [index for row in cells for members in row for index in members]
+    first, last = min(own), max(own)
+    stretch = [spans[first]["byte_range"][0], spans[last]["byte_range"][1]] if last - first + 1 == len(own) else None
+    heights = [[_centre(spans[index]["box"])[1] for members in row for index in members] for row in cells]
+    return {"rows": rows, "box": list(box), "spans": ranges, "stretch": stretch,
+            "middles": [(min(row), max(row)) for row in heights]}
 
 
 def _labels(rows):

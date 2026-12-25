@@ -1,6 +1,8 @@
 # 0006 · Local CPU PDF conversion — implementation plan
 
-> **Status 2026-12-24:** Final acceptance [#51](https://github.com/legout/knowflake/issues/51) rejected the integrated result because M03 had no headings. Step 6b ([#84](https://github.com/legout/knowflake/issues/84)) is merged in [#85](https://github.com/legout/knowflake/pull/85) at `4ab759d`. Step 6c ([#86](https://github.com/legout/knowflake/issues/86)) implements the approved [Spec R4](../specs/2026-12-24-0006-r4-confirmed-headings.md). Step 7 must be repeated after 6c; #51 and [#44](https://github.com/legout/knowflake/issues/44) stay open.
+> **Status 2026-12-25:** Steps 6c ([#86](https://github.com/legout/knowflake/issues/86), [#87](https://github.com/legout/knowflake/pull/87)) and 6d ([#88](https://github.com/legout/knowflake/issues/88), [#89](https://github.com/legout/knowflake/pull/89)) are merged. Step 6e ([#90](https://github.com/legout/knowflake/issues/90)) implements the approved [Spec R5](../specs/2026-12-25-0006-r5-tables-on-their-own.md). Step 7 must be repeated after 6e; [#51](https://github.com/legout/knowflake/issues/51) and [#44](https://github.com/legout/knowflake/issues/44) stay open.
+>
+> **Status 2026-12-24 (history):** Final acceptance [#51](https://github.com/legout/knowflake/issues/51) rejected the integrated result because M03 had no headings. Step 6b ([#84](https://github.com/legout/knowflake/issues/84)) is merged in [#85](https://github.com/legout/knowflake/pull/85) at `4ab759d`. Step 6c ([#86](https://github.com/legout/knowflake/issues/86)) implements the approved [Spec R4](../specs/2026-12-24-0006-r4-confirmed-headings.md). Step 7 must be repeated after 6c; #51 and [#44](https://github.com/legout/knowflake/issues/44) stay open.
 >
 > **Status 2026-12-23 (history):** Steps 1–6 and 6a are integrated ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) is paused by the owner; [#44](https://github.com/legout/knowflake/issues/44) and [#58](https://github.com/legout/knowflake/issues/58) are open. The status paragraphs below are history.
 
@@ -27,7 +29,9 @@ Planning contract v1, installed revision unknown. Existing [vocabulary](../../CO
 | 6a | Skip unusable opinions without hiding the gap | Deep | 6 | R3-A–D, C3–C6 |
 | 6b | Accept first-pass pages past the parser cap, with line-end hyphens and textless drawings | Deep | 6a | C2–C4 |
 | 6c | Keep confirmed headings when the page layout is unresolved | Deep | 6b | R4-A–F, C4 |
-| 7 | Verify the integrated wheels, Core handoff and long manual | Deep, verifier only | 1–6, 6a–6c | C1–C6, 1–6 as amended by R2/R3/R4 |
+| 6d | Use drawn tables on real page sizes and release decoded pages | Deep | 6c | C3–C4 |
+| 6e | Keep each table that is clear on its own | Deep | 6d | R5-A–F, C4 |
+| 7 | Verify the integrated wheels, Core handoff and long manual | Deep, verifier only | 1–6, 6a–6e | C1–C6, 1–6 as amended by R2/R3/R4/R5 |
 
 One writer at a time. Steps 1–6: independent tester red → builder green → fresh review → installed-wheel verification, one branch and PR each. Start from the accepted integration of the previous step; no public incomplete `convert` mode. Module-level operations in steps 2–5 are real inputs to step 6, not test-only switches or additional public formats. Use existing tests and synthetic fixture builders where they cover the scenario. Recheck only affected behavior; record reviewed and verified SHAs. Paths relative to `packages/knowflake-convert/` unless stated otherwise.
 
@@ -74,9 +78,17 @@ Drive a multi-page fixture with easy pages and a late conflict, using independen
 
 [#84](https://github.com/legout/knowflake/issues/84), [#85](https://github.com/legout/knowflake/pull/85), merged at `4ab759d`. LiteParse gets the physical page count as its page limit, PDFium's line-end hyphen (U+0002) is compared and written as a hyphen, and a rule or figure without text no longer rejects its page.
 
-## 6c. Keep confirmed headings when the page layout is unresolved — approved R4 delta
+## 6c. Keep confirmed headings when the page layout is unresolved — merged, approved R4 delta
 
-[#86](https://github.com/legout/knowflake/issues/86), [Spec R4](../specs/2026-12-24-0006-r4-confirmed-headings.md). Decide each bookmark once from native lines in `src/knowflake_convert/headings.py`; place the result on accepted, resolved, unresolved and excluded pages in `conversion.py`. Independent red tests and builder cases are in `tests/test_convert_pdf.py`. Installed Core intake (R4-E) and the repeated manual run (R4-F) belong to step 7.
+[#86](https://github.com/legout/knowflake/issues/86), [#87](https://github.com/legout/knowflake/pull/87), merged at `6127114`. [Spec R4](../specs/2026-12-24-0006-r4-confirmed-headings.md). Decide each bookmark once from native lines in `src/knowflake_convert/headings.py`; place the result on accepted, resolved, unresolved and excluded pages in `conversion.py`. Independent red tests and builder cases are in `tests/test_convert_pdf.py`. Installed Core intake (R4-E) and the repeated manual run (R4-F) belong to step 7.
+
+## 6d. Use drawn tables on real page sizes and release decoded pages — merged
+
+[#88](https://github.com/legout/knowflake/issues/88), [#89](https://github.com/legout/knowflake/pull/89), merged at `217fe5b`. Drawn-table candidates are used when the two page boxes differ by at most 0.01 points, a page lists `pdfplumber` only where it ran, and each lookup releases the decoded page content.
+
+## 6e. Keep each table that is clear on its own — approved R5 delta
+
+[#90](https://github.com/legout/knowflake/issues/90), [Spec R5](../specs/2026-12-25-0006-r5-tables-on-their-own.md). `src/knowflake_convert/tables.py` verifies every proposed table separately, with the new header rule, and marks those that can stand alone. It also withholds a table that drawn lines show to end between two rows (C4d 5, added after the cell check found one on M10 page 237, owner-confirmed 2026-12-25). `conversion.py` puts them in place of their own text on pages in native order. Independent red tests are in `tests/test_convert_pdf.py`. A cell comparison of at least 100 newly kept tables with the printed pages is a merge condition (R5-F). Installed Core intake (R5-E) belongs to step 7.
 
 ## 7. Verify the integrated wheels, Core handoff and long manual
 

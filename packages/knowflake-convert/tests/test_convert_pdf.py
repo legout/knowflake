@@ -1,6 +1,7 @@
 """Public conversion and publication against synthetic PDF pages."""
 
 import contextlib
+import csv
 import dataclasses
 import hashlib
 import io
@@ -20,6 +21,60 @@ from rapidocr.utils.output import RapidOCROutput
 from test_conversion import line, make_pdf, outlined_pdf, with_annotation
 from test_conversion_tables import grid
 from test_conversion_visual import scanned_pdf
+
+
+GOOD = [['Code', 'Value', 'Remark'], ['001', '-5', 'tea'], ['002', '+8', 'milk']]
+BAD = [['', 'Min', 'Max'], ['003', '1', 'low'], ['004', '2', 'high']]
+EMPTY = [['Name', 'Unit', 'Note'], ['Speed', '', 'fast'], ['Force', 'N', '']]
+
+
+def bold_pdf(content, media=200):
+    pages = [content] if isinstance(content, str) else content
+    objects = [b'<< /Type /Catalog /Pages 2 0 R >>', None,
+               b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+               b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>']
+    page_ids = []
+    for content in pages:
+        stream = content.encode('latin-1')
+        stream_id = len(objects) + 1
+        objects.append(b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'\nendstream')
+        page_ids.append(len(objects) + 1)
+        objects.append(b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %s 400] /CropBox [0 0 200 400] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>' % (str(media).encode(), stream_id))
+    objects[1] = (b'<< /Type /Pages /Count %d /Kids [' % len(page_ids)
+                  + b' '.join(b'%d 0 R' % number for number in page_ids) + b'] >>')
+    out, offsets = bytearray(b'%PDF-1.4\n'), []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b'%d 0 obj\n' % number + body + b'\nendobj\n'
+    start = len(out)
+    out += b'xref\n0 %d\n0000000000 65535 f \n' % (len(objects) + 1)
+    out += b''.join(b'%010d 00000 n \n' % offset for offset in offsets)
+    out += b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, start)
+    return bytes(out)
+
+
+def bold_table(rows, top, xs=(15, 70, 120, 190)):
+    ys = [top - 16 * k for k in range(len(rows) + 1)]
+    rules = [f'{xs[0]} {y} m {xs[-1]} {y} l S' for y in ys]
+    rules += [f'{x} {ys[0]} m {x} {ys[-1]} l S' for x in xs]
+    cells = [line(value, xs[col] + 5, ys[row] - 11, 8).replace('/F1', '/F2' if row == 0 else '/F1')
+             for row, values in enumerate(rows) for col, value in enumerate(values) if value]
+    return ' '.join(rules + cells)
+
+
+def lined_table(rows, top, across=True, down=False, xs=(15, 60, 100, 190)):
+    """A table whose cells may hold several lines, the header's standing on its lower edge."""
+    ys, cells = [top], []
+    for row, values in enumerate(rows):
+        height = max(value.count('\n') for value in values)
+        for x, value in zip(xs, values, strict=False):
+            first = ys[-1] - 11 - 10 * (height - value.count('\n') if row == 0 else 0)
+            cells += [line(text, x + 5, first - 10 * n, 8).replace('/F1', '/F2' if row == 0 else '/F1')
+                      for n, text in enumerate(value.split('\n'))]
+        ys.append(ys[-1] - 16 - 10 * height)
+    rules = [f'{xs[0]} {y} m {xs[-1]} {y} l S' for y in ys] if across else []
+    rules += [f'{x} {ys[0]} m {x} {ys[-1]} l S' for x in xs] if down else []
+    return ' '.join(['0.5 w', *rules, *cells])
 
 
 class ConvertPdfTests(unittest.TestCase):
@@ -96,6 +151,635 @@ class ConvertPdfTests(unittest.TestCase):
 
         with mock.patch.object(LiteParse, 'parse_batches', wrapped):
             yield
+
+    def test_clear_grid_with_surrounding_text_needs_no_review(self):
+        content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
+        self.source.write_bytes(make_pdf([content]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['second_pass'], 'not_needed')
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
+
+    def test_table_survives_unaccounted_text_after_first_pass(self):
+        self.source.write_bytes(make_pdf([grid() + ' ' + line('After table', 20, 70)]))
+
+        def omit_after(pages):
+            page, = pages
+            blocks = [dataclasses.replace(block, text_item_indices=[i for i in block.text_item_indices
+                      if page.text_items[i].text != 'After table']) for block in page.blocks]
+            return [dataclasses.replace(page, blocks=blocks)]
+
+        with self.transform_first_pass(omit_after), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 1)
+        self.assertIn('page_unaccounted', report['pages'][0]['second_pass_reasons'])
+        self.assertEqual(report['pages'][0]['second_pass'], 'unresolved')
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
+        self.assertIn(b'After table', (self.output / 'document.md').read_bytes())
+
+    def test_table_survives_an_inconclusive_reading_order_review(self):
+        content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
+        self.source.write_bytes(make_pdf([content]))
+
+        def conflict(pages):
+            page, = pages
+            items = list(page.text_items)
+            before = next(item for item in items if item.text == 'Before table')
+            after = next(i for i, item in enumerate(items) if item.text == 'After table')
+            items[after] = dataclasses.replace(items[after], y=before.y)
+            return [dataclasses.replace(page, text_items=items)]
+
+        with self.transform_first_pass(conflict), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(review.call_args.kwargs['page_range'], (1, 1))
+        page = report['pages'][0]
+        self.assertEqual(page['second_pass'], 'unresolved')
+        self.assertIn('reading_order_conflict', page['second_pass_reasons'])
+        document = (self.output / 'document.md').read_bytes()
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
+        self.assertLess(document.index(b'Before table'), document.index(b'| Code'))
+        self.assertLess(document.index(b'| Code'), document.index(b'After table'))
+        for block in page['blocks']:
+            self.assertTrue(document[slice(*block['byte_range'])].decode('utf-8'))
+        for item in mapping['items']:
+            if item['kind'] == 'text':
+                self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
+
+    def test_numeric_first_row_or_repeated_header_number_is_not_a_table(self):
+        cases = {
+            'numeric': [['9', '7', '5', '3', '1'], ['8', '6', '4', '2', '0'],
+                        ['7', '5', '3', '1', '9']],
+            'repeated number': [['Speed 1:', '0', 'PWM 1:', '0'], ['Fast', '2', 'Pulse', '3'],
+                                ['Slow', '4', 'Level', '5']],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name=name):
+                self.output = self.root / name
+                columns = [15 + 175 * n / len(rows[0]) for n in range(len(rows[0]) + 1)]
+                rules = [f'{columns[0]} {y} m {columns[-1]} {y} l S' for y in (170, 145, 120, 95)]
+                rules += [f'{x} 95 m {x} 170 l S' for x in columns]
+                cells = [line(value, columns[i] + 2, y, 7) for row, y in zip(rows, (155, 130, 105), strict=True)
+                         for i, value in enumerate(row)]
+                self.source.write_bytes(make_pdf([' '.join(rules + cells)]))
+                with self.observed_reviews() as review:
+                    report = self.convert()
+                document = (self.output / 'document.md').read_bytes()
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(report['pages'][0]['status'], 'partial')
+                self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+                self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+                self.assertFalse(list(self.output.glob('tables/*.csv')))
+                for value in {value for row in rows for value in row}:
+                    self.assertIn(value.encode(), document)
+                self.assertTrue(any(block['kind'] == 'notice' for block in report['pages'][0]['blocks']))
+
+    def test_good_table_is_kept_on_a_disputed_page_in_either_order(self):
+        from knowflake_convert import tables
+        from knowflake_convert.conversion import _open_document, extract_page
+
+        for bad_name, bad in [('missing header', BAD), ('empty cell', EMPTY)]:
+            for good_first in (True, False):
+                with self.subTest(bad=bad_name, good_first=good_first):
+                    self.output = self.root / f'{bad_name}-{good_first}'
+                    rows = (GOOD, bad) if good_first else (bad, GOOD)
+                    content = ' '.join((bold_table(rows[0], 370), line('Words between them', 15, 285, 8),
+                                        bold_table(rows[1], 252), line('Closing words of this page', 15, 30, 8)))
+                    self.source.write_bytes(bold_pdf(content))
+                    verdicts = []
+                    verify = tables._verify
+
+                    def record(rects, box, native, corroboration, header=None, *, verify=verify, verdicts=verdicts):
+                        result = verify(rects, box, native, corroboration, header)
+                        verdicts.append((box[3], result is not None))
+                        return result
+
+                    with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+                        report = self.convert()
+                    self.assertEqual([v for _, v in sorted(verdicts, reverse=True)],
+                                     [good_first, not good_first])
+                    page = report['pages'][0]
+                    self.assertEqual(review.call_count, 0)
+                    self.assertEqual(page['status'], 'partial')
+                    self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+                    self.assertIn('table_unresolved', page['issues'])
+                    document = (self.output / 'document.md').read_bytes()
+                    notices = b' '.join(document[slice(*block['byte_range'])].lower()
+                                        for block in page['blocks'] if block['kind'] == 'notice')
+                    self.assertIn(b'a table', notices)
+                    self.assertNotIn(b'every table', notices)
+                    self.assertNotIn(b'all tables', notices)
+                    mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                    kept = [item for item in mapping['items'] if item['kind'] == 'table']
+                    self.assertEqual(len(kept), 1)
+                    table = kept[0]
+                    self.assertEqual(table['path'], 'tables/0001.csv')
+                    self.assertEqual(table['locations'], [{'pdf_page': 1}])
+                    self.assertEqual(table['rows'], [{'row': 1, 'locations': [{'pdf_page': 1}]},
+                                                     {'row': 2, 'locations': [{'pdf_page': 1}]}])
+                    with (self.output / table['path']).open(encoding='utf-8', newline='') as f:
+                        self.assertEqual(list(csv.reader(f)), GOOD)
+                    self.assertIn(b'| Code | Value | Remark |\n| --- | --- | --- |\n| 001 | -5 | tea |\n| 002 | +8 | milk |', document)
+                    for row in bad:
+                        for value in row:
+                            if value:
+                                self.assertIn(value.encode(), document)
+                    self.assertIn(b'Words between them', document)
+                    self.assertIn(b'Closing words of this page', document)
+                    source = _open_document(self.source.read_bytes())
+                    native = extract_page(source, 0).text.encode('utf-8')
+                    source.close()
+                    covered = []
+                    for block in page['blocks']:
+                        rendered = document[slice(*block['byte_range'])].decode('utf-8')
+                        self.assertTrue(rendered)
+                        ranges = block['native_byte_ranges'] or []
+                        source_text = ''.join(native[slice(*r)].decode('utf-8') for r in ranges)
+                        if block['kind'] == 'table':
+                            table_lines = rendered.splitlines()
+                            rendered = ''.join(table_lines[:1] + table_lines[2:]).replace('|', '')
+                        if block['kind'] in ('table', 'text'):
+                            self.assertEqual(''.join(source_text.split()), ''.join(rendered.split()))
+                        for start, end in ranges:
+                            self.assertTrue(native[start:end].decode('utf-8'))
+                            covered.extend(range(start, end))
+                    nonspace = {i for i, byte in enumerate(native) if chr(byte).strip()}
+                    self.assertEqual(len(covered), len(set(covered)))
+                    self.assertEqual(set(covered) & nonspace, nonspace)
+                    for value in (b'Words between them', b'Closing words of this page'):
+                        self.assertTrue(any(value in b''.join(native[slice(*r)] for r in block['native_byte_ranges'] or [])
+                                            for block in page['blocks'] if block['kind'] == 'text'))
+                    for item in mapping['items']:
+                        if item['kind'] == 'text':
+                            self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
+
+    def test_invalid_bold_headers_are_rejected_on_otherwise_accepted_pages(self):
+        cases = [([['9', '7', '5'], ['IOx', 'IOy', 'IOz'], ['GND', 'VCC', 'NC']], (15, 70, 120, 190)),
+                 ([['Speed 1:', '0', 'PWM 1:', '0'], ['Speed 2:', '10', 'PWM 2:', '1'],
+                   ['Speed 3:', '20', 'PWM 3:', '2']], (15, 60, 105, 150, 190))]
+        for number, (rows, xs) in enumerate(cases):
+            with self.subTest(case=number):
+                self.output = self.root / f'header-{number}'
+                self.source.write_bytes(bold_pdf(bold_table(rows, 370, xs) + ' ' + line('Closing words', 15, 300, 8)))
+                with self.observed_reviews() as review:
+                    report = self.convert()
+                page = report['pages'][0]
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(page['status'], 'partial')
+                self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+                self.assertFalse(list(self.output.glob('tables/*.csv')))
+                document = (self.output / 'document.md').read_bytes()
+                for row in rows:
+                    for value in row:
+                        self.assertIn(value.encode(), document)
+                self.assertTrue(any(block['kind'] == 'notice' for block in page['blocks']))
+
+    def test_good_table_is_kept_beside_numeric_header_table(self):
+        numeric = [['9', '7', '5'], ['IOx', 'IOy', 'IOz'], ['GND', 'VCC', 'NC']]
+        content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8),
+                            bold_table(numeric, 252)))
+        self.source.write_bytes(bold_pdf(content))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        tables = [item for item in mapping['items'] if item['kind'] == 'table']
+        self.assertEqual([item['path'] for item in tables], ['tables/0001.csv'])
+        with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+            self.assertEqual(list(csv.reader(f)), GOOD)
+        document = (self.output / 'document.md').read_bytes()
+        for row in numeric:
+            for value in row:
+                self.assertIn(value.encode(), document)
+
+    def test_table_that_ends_between_two_rows_is_kept_as_text(self):
+        """Two printed tables with the same columns that the parsers propose as one (C4d 5)."""
+        from knowflake_convert import tables
+        upper = [['Bit number', 'Meaning', 'State of output'], ['16', 'reserved', 'off'], ['17', 'output', 'on']]
+        lower = [['Drive type', 'Pins', 'Plug'], ['A1', '9', 'CN3'], ['A2', '13', 'CN4']]
+        for drawn, gap in ((False, 4), (True, 2)):
+            for native_order in (False, True):
+                with self.subTest(drawn=drawn, gap=gap, native_order=native_order):
+                    self.output = self.root / f'ends-{drawn}-{native_order}'
+                    content = ' '.join(('0.5 w', bold_table(upper, 370), bold_table(lower, 370 - 48 - gap)))
+                    if native_order:
+                        content += ' ' + bold_table(BAD, 200)
+                    self.source.write_bytes(bold_pdf(content))
+                    verified, verify = [], tables._verify
+
+                    def record(*args, verify=verify, verified=verified, **options):
+                        result = verify(*args, **options)
+                        verified.append(result and result['rows'])
+                        return result
+
+                    # without drawn candidates LiteParse alone proposes the table, as where the page boxes differ
+                    ruled = contextlib.nullcontext() if drawn else mock.patch.object(
+                        tables.RuledTables, 'candidates', return_value=None)
+                    with (ruled, mock.patch.object(tables, '_verify', side_effect=record),
+                          self.observed_reviews() as review):
+                        report = self.convert()
+                    self.assertIn(upper + lower, verified)  # every other check passes
+                    page = report['pages'][0]
+                    self.assertEqual(review.call_count, 0)
+                    self.assertEqual(page['status'], 'partial')
+                    self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
+                    self.assertIn('table_unresolved', page['issues'])
+                    self.assertFalse(list(self.output.glob('tables/*.csv')))
+                    document = (self.output / 'document.md').read_bytes()
+                    for row in upper + lower:
+                        for value in row:
+                            self.assertIn(value.encode(), document)
+
+    def test_row_separators_of_one_table_are_not_its_end(self):
+        table = bold_table(GOOD, 370)
+        cells = ' '.join(f'{x + .25} {y + .25} {w - .5} 15.5 re S' for y in (354, 338, 322)
+                         for x, w in ((15, 55), (70, 50), (120, 70)))
+        text = table[table.index('BT'):]
+        cases = {
+            'thick line': f'0.5 w {table} 15 352.5 175 3 re f',
+            'doubled cell borders': f'0.2 w {cells} {text}',
+            'shaded header': f'0.5 w 0.8 g 15 354 175 16 re f 0 g {table}',
+            'double line under the header': f'0.4 w {table} 15 353 m 190 353 l S',
+        }
+        for name, content in cases.items():
+            with self.subTest(name=name):
+                self.output = self.root / name.replace(' ', '-')
+                self.source.write_bytes(bold_pdf(content))
+                with self.observed_reviews() as review:
+                    report = self.convert()
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(report['pages'][0]['status'], 'text')
+                with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+                    self.assertEqual(list(csv.reader(f)), GOOD)
+
+    def test_table_cut_inside_its_last_or_first_row_is_kept_as_text(self):
+        """LiteParse's table ends inside the last printed cell or starts below the header's first line (C4d 1)."""
+        from knowflake_convert import tables
+        last = [['Index', 'Object', 'Meaning of the value'], ['6080h', 'VAR', 'Highest motor speed\nUnit: rpm'],
+                ['6083h', 'VAR', 'Acceleration\nUnit: rpm/s'], ['6086h', 'VAR', 'Selection\n-1: S-curve\n0: Linear']]
+        header = [['Index', 'Object', 'Largest\nvalue of the drive'], ['6080h', 'VAR', '15 rpm'],
+                  ['6083h', 'VAR', '25 rpm'], ['6084h', 'VAR', '35 rpm'], ['6086h', 'VAR', '45 rpm']]
+        key = [['Drive\nindex', 'Kind', 'Value of the drive'], *header[1:]]
+
+        def cut(pages):  # with column lines LiteParse itself reads these cells whole
+            page, = pages
+            items = page.text_items
+
+            def left(indices):
+                return [i for i in indices if items[i].text not in ('0: Linear', 'Drive')]
+
+            def shorten(cell):
+                kept = left(cell.text_item_indices)
+                return dataclasses.replace(cell, text=' '.join(items[i].text for i in kept),
+                                           text_item_indices=kept, bbox=None)
+
+            return [dataclasses.replace(page, blocks=[
+                block if block.kind != 'table' else dataclasses.replace(
+                    block, header=[shorten(cell) for cell in block.header],
+                    rows=[[shorten(cell) for cell in row] for row in block.rows],
+                    text_item_indices=left(block.text_item_indices)) for block in page.blocks])]
+
+        cases = {
+            'last cell, full grid in another page frame': (last, '\n0: Linear', True, True),
+            'last cell, lines between rows': (last, '\n0: Linear', True, False),
+            'last cell, no lines': (last, '\n0: Linear', False, False),
+            'header, full grid in another page frame': (key, 'Drive\n', True, True),
+            'header, lines between rows': (header, 'Largest\n', True, False),
+            'header, no lines': (header, 'Largest\n', False, False),
+        }
+        for name, (rows, outside, across, down) in cases.items():
+            with self.subTest(name=name):
+                self.output = self.root / name.replace(' ', '-')
+                content = ' '.join((lined_table(rows, 380, across, down), line('Words between them', 15, 260, 8),
+                                    lined_table(GOOD, 230)))
+                self.source.write_bytes(bold_pdf(content, media=200.22))
+                verified, verify = [], tables._verify
+
+                def record(*args, verify=verify, verified=verified, **options):
+                    result = verify(*args, **options)
+                    verified.append(result and result['rows'])
+                    return result
+
+                with (self.transform_first_pass(cut) if down else contextlib.nullcontext(),
+                      mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review):
+                    report = self.convert()
+                part = [[value.replace(outside, '').replace('\n', ' ') for value in row] for row in rows]
+                self.assertIn(part, verified)  # every other check passes
+                written = []
+                for path in sorted(self.output.glob('tables/*.csv')):
+                    with path.open(encoding='utf-8', newline='') as f:
+                        written.append(list(csv.reader(f)))
+                self.assertEqual(written, [GOOD])
+                page = report['pages'][0]
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(page['status'], 'partial')
+                self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
+                self.assertIn('table_unresolved', page['issues'])
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                for text in (text for row in rows for value in row for text in value.split('\n')):
+                    self.assertIn(text, document)
+
+    def test_drawn_table_that_runs_on_past_its_outer_lines_is_kept_as_text(self):
+        """A row at a page break has no outer line, so no drawn cell: the grid ends before it (C4d 1)."""
+        from knowflake_convert import tables
+        rows, xs = [['Raw', 'Measured'], ['-10', '-9.93'], ['-8', '-7.95']], (15, 100, 190)
+        closed = lined_table(rows, 370, xs=xs)  # lines at 370, 354, 338 and 322
+
+        def columns(top, bottom):
+            return ' '.join(f'{x} {top} m {x} {bottom} l S' for x in xs)
+
+        cases = {
+            'open last row': (322, 306, line('-9', 20, 311, 8) + ' ' + line('-8.83', 105, 311, 8), False),
+            'open row above the header': (386, 370, line('Unit V', 20, 375, 8) + ' ' + line('Port 1', 105, 375, 8), False),
+            'open lines without text': (322, 306, '', True),
+            'paragraph at the closed grid': (370, 322, line('This paragraph follows directly.', 15, 314, 8), True),
+        }
+        for name, (top, bottom, text, kept) in cases.items():
+            content = ' '.join((closed, columns(370, 322), columns(top, bottom), text))
+            for native_order in (False, True):
+                with self.subTest(name=name, native_order=native_order):
+                    self.output = self.root / f'{name}-{native_order}'.replace(' ', '-')
+                    self.source.write_bytes(bold_pdf(content + (' ' + bold_table(BAD, 200) if native_order else '')))
+                    verified, verify = [], tables._verify
+
+                    def record(*args, verify=verify, verified=verified, **options):
+                        result = verify(*args, **options)
+                        verified.append(result and result['rows'])
+                        return result
+
+                    with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews():
+                        report = self.convert()
+                    self.assertIn(rows, verified)  # every other check passes
+                    written = []
+                    for path in sorted(self.output.glob('tables/*.csv')):
+                        with path.open(encoding='utf-8', newline='') as f:
+                            written.append(list(csv.reader(f)))
+                    self.assertEqual(written, [rows] if kept else [])
+                    page = report['pages'][0]
+                    if not kept:
+                        self.assertEqual(page['status'], 'partial')
+                        self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
+                        self.assertIn('table_unresolved', page['issues'])
+                        document = (self.output / 'document.md').read_text(encoding='utf-8')
+                        for value in (value for row in rows for value in row):
+                            self.assertIn(value, document)
+
+    def test_table_complete_at_both_edges_is_kept(self):
+        rows = [['Index', 'Object', 'Meaning of the value'], ['6080h', 'VAR', 'Highest motor speed\nUnit: rpm'],
+                ['6083h', 'VAR', 'Acceleration\nUnit: rpm/s'], ['6086h', 'VAR', 'Selection\n-1: S-curve']]  # ends at 276
+        cases = {
+            'last cell of several lines': lined_table(rows, 370),
+            'full grid in another page frame': lined_table(rows, 370, down=True),
+            'caption and paragraph at the lines': ' '.join((
+                line('Table 1: Objects of the drive', 15, 373, 8), lined_table(rows, 370),
+                line('This paragraph follows the closing line.', 15, 268, 8))),
+            'no lines, paragraph below': ' '.join((
+                lined_table(rows, 370, across=False), line('This paragraph follows the table.', 15, 248, 8))),
+        }
+        for name, content in cases.items():
+            with self.subTest(name=name):
+                self.output = self.root / name.replace(' ', '-')
+                self.source.write_bytes(bold_pdf(content, media=200.22))
+                with self.observed_reviews():
+                    report = self.convert()
+                self.assertNotIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+                with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+                    self.assertEqual(list(csv.reader(f)), [[value.replace('\n', ' ') for value in row] for row in rows])
+
+    def test_resolved_review_still_writes_text_without_a_table(self):
+        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
+        from docling.datamodel.base_models import ConversionStatus, InputFormat
+        from docling.datamodel.document import ConversionResult, InputDocument
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+        from test_conversion_tables import ROWS
+
+        self.source.write_bytes(make_pdf([grid()]))
+        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
+        opinion = DoclingDocument(name='text opinion')
+        opinion.add_page(page_no=1, size=Size(width=200, height=200))
+        for col, (left, right) in enumerate(((15, 70), (70, 120), (120, 190))):
+            for row, (bottom, top) in enumerate(((145, 170), (120, 145), (95, 120))):
+                value = ROWS[row][col]
+                opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+                    page_no=1, charspan=(0, len(value)), bbox=BoundingBox(
+                        l=left, b=bottom, r=right, t=top, coord_origin=CoordOrigin.BOTTOMLEFT)))
+        result = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
+
+        def omit_item(pages):
+            page, = pages
+            blocks = [dataclasses.replace(block, text_item_indices=block.text_item_indices[:-1])
+                      if block.kind == 'table' else block for block in page.blocks]
+            return [dataclasses.replace(page, blocks=blocks)]
+
+        with (self.transform_first_pass(omit_item),
+              mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
+              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
+              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=result) as review):
+            report = self.convert()
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][0]['second_pass'], 'resolved')
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+        self.assertFalse(list(self.output.glob('tables/*.csv')))
+        document = (self.output / 'document.md').read_bytes()
+        for row in ROWS:
+            for value in row:
+                self.assertIn(value.encode('utf-8'), document)
+
+    def test_confirmed_headings_around_good_table_on_disputed_page(self):
+        from knowflake_convert import tables
+        entries = [('Parent', None, 0, 160), ('Above table', 0, 1, 390), ('Between tables', 0, 1, 275)]
+        content = ' '.join((line('Above table', 15, 390, 12), bold_table(GOOD, 365),
+                            line('Between tables', 15, 275, 12), bold_table(BAD, 245),
+                            line('Closing words', 15, 160, 8)))
+        pages = [line('Parent', 20, 160), content]
+        with mock.patch('test_analysis.make_pdf', return_value=bold_pdf(pages)):
+            self.source.write_bytes(outlined_pdf(entries, pages))
+        verdicts, verify = [], tables._verify
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][1]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][1]['second_pass_reasons'])
+        document = (self.output / 'document.md').read_bytes()
+        self.assertIn(b'## Above table', document)
+        self.assertIn(b'## Between tables', document)
+        self.assertIn(b'| Code', document)
+        self.assertLess(document.index(b'## Above table'), document.index(b'| Code'))
+        self.assertLess(document.index(b'| Code'), document.index(b'## Between tables'))
+        self.assertLess(document.index(b'## Between tables'), document.index(b'Min'))
+
+    def test_merged_cell_remains_text_beside_a_kept_table(self):
+        from knowflake_convert import tables
+        merged = [['Unit', 'Limit', 'Name'], ['', '1', 'low'], ['', '2', 'high']]
+        lower = bold_table(merged, 252).replace('15 220 m 190 220 l S', '70 220 m 190 220 l S')
+        lower += ' ' + line('003', 20, 219, 8)
+        content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8), lower))
+        self.source.write_bytes(bold_pdf(content))
+        verdicts, verify = [], tables._verify
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        kept = [item for item in mapping['items'] if item['kind'] == 'table']
+        self.assertEqual(len(kept), 1)
+        with (self.output / kept[0]['path']).open(encoding='utf-8', newline='') as f:
+            self.assertEqual(list(csv.reader(f)), GOOD)
+        document = (self.output / 'document.md').read_bytes()
+        for value in ('Unit', 'Limit', 'Name', '003', 'low', 'high'):
+            self.assertIn(value.encode(), document)
+
+    def test_overlapping_proposed_tables_are_not_kept_in_native_order(self):
+        from knowflake_convert import tables
+        verdicts, verify = [], tables._verify
+        content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8), bold_table(BAD, 252)))
+        self.source.write_bytes(bold_pdf(content))
+
+        def duplicate_proposal(pages):
+            page, = pages
+            first = next(block for block in page.blocks if block.kind == 'table')
+            return [dataclasses.replace(page, blocks=[*page.blocks, dataclasses.replace(first)])]
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with (self.transform_first_pass(duplicate_proposal), mock.patch.object(tables, '_verify', side_effect=record),
+              self.observed_reviews() as review):
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+        self.assertFalse(list(self.output.glob('tables/*.csv')))
+        document = (self.output / 'document.md').read_bytes()
+        for row in GOOD + BAD:
+            for value in row:
+                if value:
+                    self.assertIn(value.encode(), document)
+
+    def test_markup_and_hyphen_survive_beside_kept_table(self):
+        from knowflake_convert import tables
+        content = ' '.join((line('A *star* [note] inter-', 15, 390, 8), line('national words', 15, 380, 8),
+                            bold_table(GOOD, 350), line('Words between them', 15, 265, 8),
+                            bold_table(BAD, 230)))
+        self.source.write_bytes(bold_pdf(content))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertIn('inter\x02national', next(extraction).text)
+        verdicts, verify = [], tables._verify
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        document = (self.output / 'document.md').read_bytes()
+        self.assertNotIn(b'\x02', document)
+        self.assertIn(b'\\*star\\* \\[note\\] inter-\nnational words', document)
+        self.assertIn(b'| Code', document)
+
+    def test_interleaved_native_text_disqualifies_only_its_table(self):
+        grid_text = bold_table(GOOD, 370)
+        cut = grid_text.rindex('BT', 0, grid_text.index('(002)'))
+        grid_text = grid_text[:cut] + line('Stored in between', 15, 300, 8) + ' ' + grid_text[cut:]
+        self.source.write_bytes(bold_pdf(grid_text + ' ' + bold_table(BAD, 280)))
+        from knowflake_convert import tables
+        verify, verdicts = tables._verify, []
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+        self.assertFalse(list(self.output.glob('tables/*.csv')))
+        document = (self.output / 'document.md').read_bytes()
+        for row in GOOD + BAD:
+            for value in row:
+                if value:
+                    self.assertIn(value.encode(), document)
+        self.assertIn(b'Stored in between', document)
+
+    def test_csv_numbering_across_pages_ignores_unclear_tables(self):
+        other = [['Pin', 'Level', 'Signal'], ['11', '24', 'red'], ['12', '48', 'blue']]
+        third = [['Port', 'Mode', 'State'], ['21', '12', 'open'], ['22', '36', 'closed']]
+        for unclear in (False, True):
+            with self.subTest(unclear=unclear):
+                self.output = self.root / f'numbering-{unclear}'
+                if unclear:
+                    first = ' '.join((bold_table(GOOD, 385), line('First gap', 15, 315, 8),
+                                      bold_table(BAD, 290), line('Second gap', 15, 220, 8),
+                                      bold_table(other, 195)))
+                else:
+                    first = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8),
+                                      bold_table(other, 252)))
+                self.source.write_bytes(bold_pdf([first, bold_table(third, 370)]))
+                from knowflake_convert import tables as table_engine
+                verify, verdicts = table_engine._verify, []
+
+                def record(rects, box, native, corroboration, header=None, *, verify=verify, verdicts=verdicts):
+                    result = verify(rects, box, native, corroboration, header)
+                    verdicts.append(result is not None)
+                    return result
+
+                with mock.patch.object(table_engine, '_verify', side_effect=record), self.observed_reviews() as review:
+                    report = self.convert()
+                self.assertEqual(verdicts, [True, False, True, True] if unclear else [True, True, True])
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(report['pages'][0]['status'], 'partial' if unclear else 'text')
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                tables = [item for item in mapping['items'] if item['kind'] == 'table']
+                self.assertEqual([item['path'] for item in tables],
+                                 ['tables/0001.csv', 'tables/0002.csv', 'tables/0003.csv'])
+                self.assertEqual([item['locations'] for item in tables],
+                                 [[{'pdf_page': 1}], [{'pdf_page': 1}], [{'pdf_page': 2}]])
+                for item, expected in zip(tables, (GOOD, other, third), strict=True):
+                    with (self.output / item['path']).open(encoding='utf-8', newline='') as f:
+                        self.assertEqual(list(csv.reader(f)), expected)
 
     def test_long_document_first_pass_covers_last_pages(self):
         self.source.write_bytes(make_pdf([line(f'Page {n:04d} text', 20, 160) for n in range(1, 1002)]))

@@ -1,6 +1,6 @@
 # Knowflake: one knowledge base, many readers
 
-**2026-12-24 · Plans 0001–0005 and 0007 complete on `main` · `knowflake` 0.3.0 released 2026-12-23 · Plan 0006 integrated, final acceptance rejected, corrections under way.** See [Resume here](#resume-here), the [vocabulary](../CONTEXT.md) and the [current package](../README.md). The owner confirmed E1–E61, including E22a–f, and the converter and workspace decisions E62–E69 below. The owner accepted [Spec 0001 R4](specs/2026-12-16-0001-document-ingest.md) as the planning baseline and approved [Plan 0001 R1](plans/2026-12-16-0001-document-ingest.md) on 2026-12-17.
+**2026-12-25 · Plans 0001–0005 and 0007 complete on `main` · `knowflake` 0.3.0 released 2026-12-23 · Plan 0006 integrated, final acceptance rejected, corrections under way.** See [Resume here](#resume-here), the [vocabulary](../CONTEXT.md) and the [current package](../README.md). The owner confirmed E1–E61, including E22a–f, and the converter and workspace decisions E62–E69 below. The owner accepted [Spec 0001 R4](specs/2026-12-16-0001-document-ingest.md) as the planning baseline and approved [Plan 0001 R1](plans/2026-12-16-0001-document-ingest.md) on 2026-12-17.
 
 ## Two ways to use the same evidence
 
@@ -113,14 +113,14 @@ Related research: [Hermes grounded citations](research/2026-12-17-hermes-grounde
 
 ## Resume here
 
-State on 2026-12-24, `main` at `4ab759db5dc1a15e5e4c4742ad8de82616c51c72`.
+State on 2026-12-25, `main` at `217fe5b9fee4ac8a086635346b3fea02be3d4c49`.
 
 | Plan | State |
 | --- | --- |
 | 0001 source ingest and citations | Complete, [Epic #1](https://github.com/legout/knowflake/issues/1) closed |
 | 0002 PDF inspection, 0003 search speed, 0004 structure and layout | Complete, [#18](https://github.com/legout/knowflake/issues/18), [#22](https://github.com/legout/knowflake/issues/22) and [#30](https://github.com/legout/knowflake/issues/30) closed |
 | 0005 native PDF text | Complete, [Epic #36](https://github.com/legout/knowflake/issues/36) closed |
-| 0006 CPU PDF conversion | Steps 1–6 and 6a integrated ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) rejected and open. Step 6b merged ([#85](https://github.com/legout/knowflake/pull/85)); step 6c is [#86](https://github.com/legout/knowflake/issues/86). Epics [#44](https://github.com/legout/knowflake/issues/44) and [#58](https://github.com/legout/knowflake/issues/58) open |
+| 0006 CPU PDF conversion | Steps 1–6 and 6a integrated ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) rejected and open. Steps 6b–6d merged ([#85](https://github.com/legout/knowflake/pull/85), [#87](https://github.com/legout/knowflake/pull/87), [#89](https://github.com/legout/knowflake/pull/89)); step 6e is [#90](https://github.com/legout/knowflake/issues/90). Epics [#44](https://github.com/legout/knowflake/issues/44) and [#58](https://github.com/legout/knowflake/issues/58) open |
 | 0007 passage retrieval and S3 publication | Complete, [Epic #60](https://github.com/legout/knowflake/issues/60) closed |
 
 **Released.** `knowflake` 0.3.0 on 2026-12-23. `knowflake-convert` has no release.
@@ -129,11 +129,11 @@ State on 2026-12-24, `main` at `4ab759db5dc1a15e5e4c4742ad8de82616c51c72`.
 
 **Not verified:** platforms other than the tested Linux aarch64 with Python 3.12.
 
-**Why [#51](https://github.com/legout/knowflake/issues/51) was rejected.** The [full M03 run](https://github.com/legout/knowflake/issues/51#issuecomment-8017435145) kept pages, values and CPU assignments, but wrote no heading, so Core had no sections. LiteParse stopped at page 1,000, line-end hyphens and textless drawings rejected pages without cause (all corrected in step 6b), and a heading was written only when the layout of its whole page was accepted ([Spec R4](specs/2026-12-24-0006-r4-confirmed-headings.md), step 6c).
+**Why [#51](https://github.com/legout/knowflake/issues/51) was rejected.** The [full M03 run](https://github.com/legout/knowflake/issues/51#issuecomment-8017435145) kept pages, values and CPU assignments, but wrote no heading, so Core had no sections. LiteParse stopped at page 1,000, line-end hyphens and textless drawings rejected pages without cause (all corrected in step 6b), and a heading was written only when the layout of its whole page was accepted (corrected in step 6c, [Spec R4](specs/2026-12-24-0006-r4-confirmed-headings.md)). Step 6d made drawn tables usable on real page sizes. A page still gives up all its tables when one of them or its reading order is unclear; step 6e changes that ([Spec R5](specs/2026-12-25-0006-r5-tables-on-their-own.md)).
 
 **Next:**
 
-1. Review and owner-approved merge of step 6c ([#86](https://github.com/legout/knowflake/issues/86)).
+1. Review and owner-approved merge of step 6e ([#90](https://github.com/legout/knowflake/issues/90)).
 2. Repeat [#51](https://github.com/legout/knowflake/issues/51) on the merged result: installed wheels, Core sections and the full M03 run. [#58](https://github.com/legout/knowflake/issues/58) records the conversion cost investigation.
 
 Anything further, including steps 4–6 of the [order of work](#order-of-work), needs its own approval.
@@ -158,7 +158,7 @@ The owner chose to grow a common document model in stages (“B ist freigegeben�
 
 ## Local CPU PDF conversion (0006) · integrated, acceptance rejected
 
-[Spec R1](specs/2026-12-21-0006-cpu-pdf-conversion.md), amended by [R2](specs/2026-12-21-0006-r2-page-only-conversion.md), [R3](specs/2026-12-21-0006-r3-selective-docling-review.md) and [R4](specs/2026-12-24-0006-r4-confirmed-headings.md), and [Plan 0006](plans/2026-12-21-0006-cpu-pdf-conversion.md) own the contract. Steps 1–6 ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57)) and 6a ([#59](https://github.com/legout/knowflake/issues/59), [#69](https://github.com/legout/knowflake/pull/69)) are integrated. In [#51](https://github.com/legout/knowflake/issues/51), acceptance criteria 1 and 2 passed at `396fc3a`; the full M03 run failed on missing headings. See [Resume here](#resume-here).
+[Spec R1](specs/2026-12-21-0006-cpu-pdf-conversion.md), amended by [R2](specs/2026-12-21-0006-r2-page-only-conversion.md), [R3](specs/2026-12-21-0006-r3-selective-docling-review.md), [R4](specs/2026-12-24-0006-r4-confirmed-headings.md) and [R5](specs/2026-12-25-0006-r5-tables-on-their-own.md), and [Plan 0006](plans/2026-12-21-0006-cpu-pdf-conversion.md) own the contract. Steps 1–6 ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57)) and 6a ([#59](https://github.com/legout/knowflake/issues/59), [#69](https://github.com/legout/knowflake/pull/69)) are integrated. In [#51](https://github.com/legout/knowflake/issues/51), acceptance criteria 1 and 2 passed at `396fc3a`; the full M03 run failed on missing headings. See [Resume here](#resume-here).
 
 ## Passage retrieval and publication (0007) · completed 2026-12-23
 
