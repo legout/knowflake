@@ -29,13 +29,19 @@ EMPTY = [['Name', 'Unit', 'Note'], ['Speed', '', 'fast'], ['Force', 'N', '']]
 
 
 def bold_pdf(content):
-    stream = content.encode('latin-1')
-    objects = [b'<< /Type /Catalog /Pages 2 0 R >>',
-               b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
-               b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>',
+    pages = [content] if isinstance(content, str) else content
+    objects = [b'<< /Type /Catalog /Pages 2 0 R >>', None,
                b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
-               b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
-               b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'\nendstream']
+               b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>']
+    page_ids = []
+    for content in pages:
+        stream = content.encode('latin-1')
+        stream_id = len(objects) + 1
+        objects.append(b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'\nendstream')
+        page_ids.append(len(objects) + 1)
+        objects.append(b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>' % stream_id)
+    objects[1] = (b'<< /Type /Pages /Count %d /Kids [' % len(page_ids)
+                  + b' '.join(b'%d 0 R' % number for number in page_ids) + b'] >>')
     out, offsets = bytearray(b'%PDF-1.4\n'), []
     for number, body in enumerate(objects, 1):
         offsets.append(len(out))
@@ -289,6 +295,72 @@ class ConvertPdfTests(unittest.TestCase):
                     for value in row:
                         self.assertIn(value.encode(), document)
                 self.assertTrue(any(block['kind'] == 'notice' for block in page['blocks']))
+
+    def test_interleaved_native_text_disqualifies_only_its_table(self):
+        grid_text = bold_table(GOOD, 370)
+        cut = grid_text.rindex('BT', 0, grid_text.index('(002)'))
+        grid_text = grid_text[:cut] + line('Stored in between', 15, 300, 8) + ' ' + grid_text[cut:]
+        self.source.write_bytes(bold_pdf(grid_text + ' ' + bold_table(BAD, 280)))
+        from knowflake_convert import tables
+        verify, verdicts = tables._verify, []
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+        self.assertFalse(list(self.output.glob('tables/*.csv')))
+        document = (self.output / 'document.md').read_bytes()
+        for row in GOOD + BAD:
+            for value in row:
+                if value:
+                    self.assertIn(value.encode(), document)
+        self.assertIn(b'Stored in between', document)
+
+    def test_csv_numbering_across_pages_ignores_unclear_tables(self):
+        other = [['Pin', 'Level', 'Signal'], ['11', '24', 'red'], ['12', '48', 'blue']]
+        third = [['Port', 'Mode', 'State'], ['21', '12', 'open'], ['22', '36', 'closed']]
+        for unclear in (False, True):
+            with self.subTest(unclear=unclear):
+                self.output = self.root / f'numbering-{unclear}'
+                if unclear:
+                    first = ' '.join((bold_table(GOOD, 385), line('First gap', 15, 315, 8),
+                                      bold_table(BAD, 290), line('Second gap', 15, 220, 8),
+                                      bold_table(other, 195)))
+                else:
+                    first = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8),
+                                      bold_table(other, 252)))
+                self.source.write_bytes(bold_pdf([first, bold_table(third, 370)]))
+                from knowflake_convert import tables as table_engine
+                verify, verdicts = table_engine._verify, []
+
+                def record(rects, box, native, corroboration, header=None, *, verify=verify, verdicts=verdicts):
+                    result = verify(rects, box, native, corroboration, header)
+                    verdicts.append(result is not None)
+                    return result
+
+                with mock.patch.object(table_engine, '_verify', side_effect=record), self.observed_reviews() as review:
+                    report = self.convert()
+                self.assertEqual(verdicts, [True, False, True, True] if unclear else [True, True, True])
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(report['pages'][0]['status'], 'partial' if unclear else 'text')
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                tables = [item for item in mapping['items'] if item['kind'] == 'table']
+                self.assertEqual([item['path'] for item in tables],
+                                 ['tables/0001.csv', 'tables/0002.csv', 'tables/0003.csv'])
+                self.assertEqual([item['locations'] for item in tables],
+                                 [[{'pdf_page': 1}], [{'pdf_page': 1}], [{'pdf_page': 2}]])
+                for item, expected in zip(tables, (GOOD, other, third), strict=True):
+                    with (self.output / item['path']).open(encoding='utf-8', newline='') as f:
+                        self.assertEqual(list(csv.reader(f)), expected)
 
     def test_long_document_first_pass_covers_last_pages(self):
         self.source.write_bytes(make_pdf([line(f'Page {n:04d} text', 20, 160) for n in range(1, 1002)]))
