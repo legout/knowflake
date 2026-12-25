@@ -386,12 +386,13 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
                 for candidate in found if _tabular(candidate, native.spans)]
 
     places = _native_places(parsed, native, frame) if parsed is not None else {}
-    structure, reason = _structure(parsed, text, places, tables) if parsed is not None else (None, "page_unaccounted")
+    structure, reason = (_structure(parsed, text, places, () if DISPUTE in reasons else tables)
+                         if parsed is not None else (None, "page_unaccounted"))
     opinion = None
     if structure is None or reasons:
         if structure is None and DISPUTE not in reasons:  # an unverified table block also fails the body check
             reasons.add(reason)
-        structure = None  # disputed pages claim no table, whatever the outcome
+        structure = None  # a disputed page is written in reviewed or native order
         if DISPUTE in reasons:
             issues.add("table_unresolved")
         # A validated opinion is native text only: it never evidences a cell/header association, nor which of
@@ -418,21 +419,33 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
         issues.add("structure_unresolved")
         blocks.append(writer.block(_notice(number, "layout structure is unresolved; text follows native order"),
                                    number, "notice", "generated"))
-        written = headings.in_order(index, native, [(s["byte_range"][0], s["box"]) for s in native.spans], {
-            s["byte_range"][0]: b for b in headings.placed(index)
-            for line in b["place"] for s in _native_spans(native, *line)}, grids)
-        safe = list({id(b): b for b in written.values()}.values())  # by position in the text
+        kept = [t for t in tables if t["stretch"]]  # each replaces its own text and is one piece in the order check
+        inside = {s["byte_range"][0]: t for t in kept for s in _native_spans(native, *t["stretch"])}
+        pieces = []
+        for s in native.spans:
+            start = s["byte_range"][0]
+            if start not in inside:
+                pieces.append((start, s["box"]))
+            elif start == inside[start]["stretch"][0]:
+                pieces.append((None, inside[start]["box"]))
+        titles = [(b, [s["byte_range"][0] for line in b["place"] for s in _native_spans(native, *line)])
+                  for b in headings.placed(index)]
+        written = headings.in_order(index, native, pieces, {
+            start: b for b, starts in titles if inside.keys().isdisjoint(starts) for start in starts}, grids)
+        cuts = [(b["place"][0][0], b["place"][-1][1], b, None) for b in {id(b): b for b in written.values()}.values()]
+        cuts = sorted(cuts + [(*t["stretch"], None, t) for t in kept], key=lambda cut: cut[0])
         raw, end = text.encode("utf-8"), 0
-        for b in (*safe, None) if safe else ():
-            start = b["place"][0][0] if b else len(raw)
-            if spans := _native_spans(native, end, start):  # the text up to the next heading
+        for start, stop, b, table in (*cuts, (len(raw), None, None, None)) if cuts else ():
+            if spans := _native_spans(native, end, start):  # the text up to the next heading or table
                 span = [spans[0]["byte_range"][0], spans[-1]["byte_range"][1]]
                 blocks.append(writer.block(_native_lines(raw[slice(*span)].decode("utf-8")), number, "text", "native",
                                            _native_box(native, *span), [span]))
             if b:
                 blocks.append(_heading(b, native, number, writer))
-                end = b["place"][-1][1]
-        if not safe:
+            elif table:
+                blocks.append(writer.table(table, number))
+            end = stop
+        if not cuts:
             blocks.append(writer.block(_native_lines(text), number, "text", "native", list(native.page_box), None))
     else:
         pieces = [piece for block, groups in structure for piece in (

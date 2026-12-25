@@ -83,8 +83,9 @@ def _decode_copies(doc):
 
 
 def find_tables(parsed, frame, native, ruled):
-    """(verified tables, None) or ([], reason). A verified table holds ``rows`` (header first), its PDF ``box``,
-    the native ``spans`` byte ranges and the LiteParse ``items`` it covers."""
+    """(verified tables, reason if any proposed table is not verified else None). A verified table holds ``rows``
+    (header first), its PDF ``box``, the native ``spans`` byte ranges, the LiteParse ``items`` it covers and its
+    ``stretch`` of the native text, None unless it can replace that text whatever the rest of the page (C4d 2-3)."""
     blocks = parsed.blocks or []
     spans = native.spans
     proposed = [b for b in blocks if b.kind == "table"]
@@ -125,15 +126,30 @@ def find_tables(parsed, frame, native, ruled):
     for i, block in enumerate(blocks):
         if block.kind == "table" and not any(_overlaps(_block_box(block, frame), box) for _, _, box in ruled):
             tables.append(_borderless(blocks, i, items, frame, native))
-    if None in tables:
-        return [], DISPUTE
-    for table in tables:
+    boxes = [c[2] for c in ruled] + [t and t["box"] for t in tables[len(ruled):]]
+    proposals = [_block_box(b, frame) for b in proposed]
+    for n, table in enumerate(tables):
+        if table is None:
+            continue
         table["items"] = {k for k, item in enumerate(items) if _inside(_centre(_item_box(item, frame)), table["box"])}
         covered = sorted(c for k in table["items"] for c in items[k].text if not c.isspace())
         native_chars = sorted(c for row in table["rows"] for v in row for c in v if not c.isspace())
         if covered != native_chars:
-            return [], DISPUTE  # LiteParse does not account for exactly the table's native text
-    return tables, None
+            tables[n] = None  # LiteParse does not account for exactly the table's native text
+        elif not _alone(table, boxes[:n] + boxes[n + 1:], proposed, proposals, items):
+            table["stretch"] = None
+    return [t for t in tables if t], DISPUTE if None in tables else None
+
+
+def _alone(table, others, blocks, boxes, items):
+    """True when the verified ``table`` overlaps none of the ``others`` and just one LiteParse table block, with
+    box in ``boxes``, that proposes this table only: all its text lies in it and it overlaps no further block."""
+    if None in boxes or any(_overlaps(box, table["box"]) for box in others):
+        return False
+    own = [k for k, box in enumerate(boxes) if _overlaps(box, table["box"])]
+    return (len(own) == 1
+            and all(k in table["items"] for k in blocks[own[0]].text_item_indices if items[k].text.strip())
+            and not any(_overlaps(box, boxes[own[0]]) for k, box in enumerate(boxes) if k != own[0]))
 
 
 def _tabular(candidate, spans):
@@ -215,7 +231,9 @@ def _verify(rects, box, native, corroboration, header=None):
     """Rows of literal cell text, or None unless the grid is rectangular, every native span touching the table
     lies in exactly one cell, each cell is one non-empty contiguous native run, parsers agree, and the first
     row is evidenced as a header: ``True`` when LiteParse detected it, else the boxes of a separate positioned
-    line that falls one item per first-row cell and reads as labels over the body (``_labels``)."""
+    line that falls one item per first-row cell and reads as labels over the body (``_labels``). Either way its
+    first cell needs a letter and no bare number may stand in it twice. ``stretch`` is the native byte range of the
+    table's text, None when other text lies in between."""
     if (box is None or len(rects) < 2 or len(rects[0]) < 2
             or any(len(row) != len(rects[0]) or None in row for row in rects)):
         return None
@@ -254,7 +272,13 @@ def _verify(rects, box, native, corroboration, header=None):
             header and len(header) == len(rects[0])
             and all(_inside(_centre(b), rects[0][j]) for j, b in enumerate(header)) and _labels(rows)):
         return None  # a filled first row or a type change alone is not a header: its scope is ambiguous
-    return {"rows": rows, "box": list(box), "spans": ranges}
+    numbers = [value for value in rows[0] if _NUMBER.fullmatch(value)]
+    if not any(ch.isalpha() for ch in rows[0][0]) or len(set(numbers)) != len(numbers):
+        return None  # a data row such as "9 | 7 | 5" or "Speed: | 0 | PWM: | 0"
+    own = [index for row in cells for members in row for index in members]
+    first, last = min(own), max(own)
+    stretch = [spans[first]["byte_range"][0], spans[last]["byte_range"][1]] if last - first + 1 == len(own) else None
+    return {"rows": rows, "box": list(box), "spans": ranges, "stretch": stretch}
 
 
 def _labels(rows):
