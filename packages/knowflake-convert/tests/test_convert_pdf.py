@@ -346,6 +346,66 @@ class ConvertPdfTests(unittest.TestCase):
             for value in row:
                 self.assertIn(value.encode(), document)
 
+    def test_table_that_ends_between_two_rows_is_kept_as_text(self):
+        """Two printed tables with the same columns that the parsers propose as one (C4d 5)."""
+        from knowflake_convert import tables
+        upper = [['Bit number', 'Meaning', 'State of output'], ['16', 'reserved', 'off'], ['17', 'output', 'on']]
+        lower = [['Drive type', 'Pins', 'Plug'], ['A1', '9', 'CN3'], ['A2', '13', 'CN4']]
+        for drawn, gap in ((False, 4), (True, 2)):
+            for native_order in (False, True):
+                with self.subTest(drawn=drawn, gap=gap, native_order=native_order):
+                    self.output = self.root / f'ends-{drawn}-{native_order}'
+                    content = ' '.join(('0.5 w', bold_table(upper, 370), bold_table(lower, 370 - 48 - gap)))
+                    if native_order:
+                        content += ' ' + bold_table(BAD, 200)
+                    self.source.write_bytes(bold_pdf(content))
+                    verified, verify = [], tables._verify
+
+                    def record(*args, verify=verify, verified=verified, **options):
+                        result = verify(*args, **options)
+                        verified.append(result and result['rows'])
+                        return result
+
+                    # without drawn candidates LiteParse alone proposes the table, as where the page boxes differ
+                    ruled = contextlib.nullcontext() if drawn else mock.patch.object(
+                        tables.RuledTables, 'candidates', return_value=None)
+                    with (ruled, mock.patch.object(tables, '_verify', side_effect=record),
+                          self.observed_reviews() as review):
+                        report = self.convert()
+                    self.assertIn(upper + lower, verified)  # every other check passes
+                    page = report['pages'][0]
+                    self.assertEqual(review.call_count, 0)
+                    self.assertEqual(page['status'], 'partial')
+                    self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
+                    self.assertIn('table_unresolved', page['issues'])
+                    self.assertFalse(list(self.output.glob('tables/*.csv')))
+                    document = (self.output / 'document.md').read_bytes()
+                    for row in upper + lower:
+                        for value in row:
+                            self.assertIn(value.encode(), document)
+
+    def test_row_separators_of_one_table_are_not_its_end(self):
+        table = bold_table(GOOD, 370)
+        cells = ' '.join(f'{x + .25} {y + .25} {w - .5} 15.5 re S' for y in (354, 338, 322)
+                         for x, w in ((15, 55), (70, 50), (120, 70)))
+        text = table[table.index('BT'):]
+        cases = {
+            'thick line': f'0.5 w {table} 15 352.5 175 3 re f',
+            'doubled cell borders': f'0.2 w {cells} {text}',
+            'shaded header': f'0.5 w 0.8 g 15 354 175 16 re f 0 g {table}',
+            'double line under the header': f'0.4 w {table} 15 353 m 190 353 l S',
+        }
+        for name, content in cases.items():
+            with self.subTest(name=name):
+                self.output = self.root / name.replace(' ', '-')
+                self.source.write_bytes(bold_pdf(content))
+                with self.observed_reviews() as review:
+                    report = self.convert()
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(report['pages'][0]['status'], 'text')
+                with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+                    self.assertEqual(list(csv.reader(f)), GOOD)
+
     def test_resolved_review_still_writes_text_without_a_table(self):
         from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
         from docling.datamodel.base_models import ConversionStatus, InputFormat
