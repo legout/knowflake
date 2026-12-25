@@ -226,6 +226,7 @@ class ConvertPdfTests(unittest.TestCase):
 
     def test_good_table_is_kept_on_a_disputed_page_in_either_order(self):
         from knowflake_convert import tables
+        from knowflake_convert.conversion import _open_document, extract_page
 
         for bad_name, bad in [('missing header', BAD), ('empty cell', EMPTY)]:
             for good_first in (True, False):
@@ -272,6 +273,24 @@ class ConvertPdfTests(unittest.TestCase):
                                 self.assertIn(value.encode(), document)
                     self.assertIn(b'Words between them', document)
                     self.assertIn(b'Closing words of this page', document)
+                    source = _open_document(self.source.read_bytes())
+                    native = extract_page(source, 0).text.encode('utf-8')
+                    source.close()
+                    covered = []
+                    for block in page['blocks']:
+                        self.assertTrue(document[slice(*block['byte_range'])].decode('utf-8'))
+                        for start, end in block['native_byte_ranges'] or []:
+                            self.assertTrue(native[start:end].decode('utf-8'))
+                            covered.extend(range(start, end))
+                    nonspace = {i for i, byte in enumerate(native) if chr(byte).strip()}
+                    self.assertEqual(len(covered), len(set(covered)))
+                    self.assertEqual(set(covered) & nonspace, nonspace)
+                    for value in (b'Words between them', b'Closing words of this page'):
+                        self.assertTrue(any(value in b''.join(native[slice(*r)] for r in block['native_byte_ranges'] or [])
+                                            for block in page['blocks'] if block['kind'] == 'text'))
+                    for item in mapping['items']:
+                        if item['kind'] == 'text':
+                            self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
 
     def test_invalid_bold_headers_are_rejected_on_otherwise_accepted_pages(self):
         cases = [([['9', '7', '5'], ['IOx', 'IOy', 'IOz'], ['GND', 'VCC', 'NC']], (15, 70, 120, 190)),
@@ -339,6 +358,36 @@ class ConvertPdfTests(unittest.TestCase):
         for row in ROWS:
             for value in row:
                 self.assertIn(value.encode('utf-8'), document)
+
+    def test_confirmed_headings_around_good_table_on_disputed_page(self):
+        from knowflake_convert import tables
+        entries = [('Parent', None, 0, 160), ('Above table', 0, 1, 390), ('Between tables', 0, 1, 275)]
+        content = ' '.join((line('Above table', 15, 390, 12), bold_table(GOOD, 365),
+                            line('Between tables', 15, 275, 12), bold_table(BAD, 245),
+                            line('Closing words', 15, 160, 8)))
+        pages = [line('Parent', 20, 160), content]
+        with mock.patch('test_analysis.make_pdf', return_value=bold_pdf(pages)):
+            self.source.write_bytes(outlined_pdf(entries, pages))
+        verdicts, verify = [], tables._verify
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][1]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][1]['second_pass_reasons'])
+        document = (self.output / 'document.md').read_bytes()
+        self.assertIn(b'## Above table', document)
+        self.assertIn(b'## Between tables', document)
+        self.assertIn(b'| Code', document)
+        self.assertLess(document.index(b'## Above table'), document.index(b'| Code'))
+        self.assertLess(document.index(b'| Code'), document.index(b'## Between tables'))
+        self.assertLess(document.index(b'## Between tables'), document.index(b'Min'))
 
     def test_interleaved_native_text_disqualifies_only_its_table(self):
         grid_text = bold_table(GOOD, 370)
