@@ -315,6 +315,26 @@ class ConvertPdfTests(unittest.TestCase):
                         self.assertIn(value.encode(), document)
                 self.assertTrue(any(block['kind'] == 'notice' for block in page['blocks']))
 
+    def test_good_table_is_kept_beside_numeric_header_table(self):
+        numeric = [['9', '7', '5'], ['IOx', 'IOy', 'IOz'], ['GND', 'VCC', 'NC']]
+        content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8),
+                            bold_table(numeric, 252)))
+        self.source.write_bytes(bold_pdf(content))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        tables = [item for item in mapping['items'] if item['kind'] == 'table']
+        self.assertEqual([item['path'] for item in tables], ['tables/0001.csv'])
+        with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+            self.assertEqual(list(csv.reader(f)), GOOD)
+        document = (self.output / 'document.md').read_bytes()
+        for row in numeric:
+            for value in row:
+                self.assertIn(value.encode(), document)
+
     def test_resolved_review_still_writes_text_without_a_table(self):
         from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
         from docling.datamodel.base_models import ConversionStatus, InputFormat
