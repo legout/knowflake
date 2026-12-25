@@ -238,7 +238,7 @@ class ConvertPdfTests(unittest.TestCase):
                     verdicts = []
                     verify = tables._verify
 
-                    def record(rects, box, native, corroboration, header=None):
+                    def record(rects, box, native, corroboration, header=None, *, verify=verify, verdicts=verdicts):
                         result = verify(rects, box, native, corroboration, header)
                         verdicts.append((box[3], result is not None))
                         return result
@@ -295,6 +295,50 @@ class ConvertPdfTests(unittest.TestCase):
                     for value in row:
                         self.assertIn(value.encode(), document)
                 self.assertTrue(any(block['kind'] == 'notice' for block in page['blocks']))
+
+    def test_resolved_review_still_writes_text_without_a_table(self):
+        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
+        from docling.datamodel.base_models import ConversionStatus, InputFormat
+        from docling.datamodel.document import ConversionResult, InputDocument
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+        from test_conversion_tables import ROWS
+
+        self.source.write_bytes(make_pdf([grid()]))
+        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
+        opinion = DoclingDocument(name='text opinion')
+        opinion.add_page(page_no=1, size=Size(width=200, height=200))
+        for col, (left, right) in enumerate(((15, 70), (70, 120), (120, 190))):
+            for row, (bottom, top) in enumerate(((145, 170), (120, 145), (95, 120))):
+                value = ROWS[row][col]
+                opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+                    page_no=1, charspan=(0, len(value)), bbox=BoundingBox(
+                        l=left, b=bottom, r=right, t=top, coord_origin=CoordOrigin.BOTTOMLEFT)))
+        result = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
+
+        def omit_item(pages):
+            page, = pages
+            blocks = [dataclasses.replace(block, text_item_indices=block.text_item_indices[:-1])
+                      if block.kind == 'table' else block for block in page.blocks]
+            return [dataclasses.replace(page, blocks=blocks)]
+
+        with (self.transform_first_pass(omit_item),
+              mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
+              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
+              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=result) as review):
+            report = self.convert()
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][0]['second_pass'], 'resolved')
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+        self.assertFalse(list(self.output.glob('tables/*.csv')))
+        document = (self.output / 'document.md').read_bytes()
+        for row in ROWS:
+            for value in row:
+                self.assertIn(value.encode('utf-8'), document)
 
     def test_interleaved_native_text_disqualifies_only_its_table(self):
         grid_text = bold_table(GOOD, 370)
