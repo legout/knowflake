@@ -254,8 +254,11 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
                     self.assertIn('table_unresolved', page['issues'])
                     document = (self.output / 'document.md').read_bytes()
-                    self.assertTrue(any(block['kind'] == 'notice' and b'table' in
-                                        document[slice(*block['byte_range'])].lower() for block in page['blocks']))
+                    notices = b' '.join(document[slice(*block['byte_range'])].lower()
+                                        for block in page['blocks'] if block['kind'] == 'notice')
+                    self.assertIn(b'a table', notices)
+                    self.assertNotIn(b'every table', notices)
+                    self.assertNotIn(b'all tables', notices)
                     mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
                     kept = [item for item in mapping['items'] if item['kind'] == 'table']
                     self.assertEqual(len(kept), 1)
