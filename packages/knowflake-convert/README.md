@@ -375,7 +375,10 @@ its CSV and row locations only if it is a rectangular grid without merged or
 empty cells, all its text lies inside exactly one cell each, the parsers agree
 on every cell, and its first row is evidenced as a header. The first header cell
 must contain a letter, and no bare number may occur twice in the header, so a
-data row such as `9 | 7 | 5` is not taken for one. Where the layout of the rest
+data row such as `9 | 7 | 5` is not taken for one. Two printed tables that the
+parsers read as one are not written as a table if drawn lines show the blank
+strip between them (more than 0.8 points); a double line with a wider blank has
+the same effect. Without such lines this cannot be seen. Where the layout of the rest
 of the page is unresolved, a table is still kept if it also overlaps no other
 proposed table and its text is one unbroken stretch of the native page text; it
 replaces exactly that stretch. A page whose order came from a second opinion

@@ -88,7 +88,7 @@ Drive a multi-page fixture with easy pages and a late conflict, using independen
 
 ## 6e. Keep each table that is clear on its own — approved R5 delta
 
-[#90](https://github.com/legout/knowflake/issues/90), [Spec R5](../specs/2026-12-25-0006-r5-tables-on-their-own.md). `src/knowflake_convert/tables.py` verifies every proposed table separately, with the new header rule, and marks those that can stand alone; `conversion.py` puts them in place of their own text on pages in native order. Independent red tests are in `tests/test_convert_pdf.py`. A cell comparison of at least 100 newly kept tables with the printed pages is a merge condition (R5-F). Installed Core intake (R5-E) belongs to step 7.
+[#90](https://github.com/legout/knowflake/issues/90), [Spec R5](../specs/2026-12-25-0006-r5-tables-on-their-own.md). `src/knowflake_convert/tables.py` verifies every proposed table separately, with the new header rule, and marks those that can stand alone. It also withholds a table that drawn lines show to end between two rows (C4d 5, added after the cell check found one on M10 page 237, owner confirmation pending). `conversion.py` puts them in place of their own text on pages in native order. Independent red tests are in `tests/test_convert_pdf.py`. A cell comparison of at least 100 newly kept tables with the printed pages is a merge condition (R5-F). Installed Core intake (R5-E) belongs to step 7.
 
 ## 7. Verify the integrated wheels, Core handoff and long manual
 
