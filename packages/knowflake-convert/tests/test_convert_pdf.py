@@ -389,6 +389,63 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertLess(document.index(b'| Code'), document.index(b'## Between tables'))
         self.assertLess(document.index(b'## Between tables'), document.index(b'Min'))
 
+    def test_overlapping_proposed_tables_are_not_kept_in_native_order(self):
+        from knowflake_convert import tables
+        verdicts, verify = [], tables._verify
+        content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8), bold_table(BAD, 252)))
+        self.source.write_bytes(bold_pdf(content))
+
+        def duplicate_proposal(pages):
+            page, = pages
+            first = next(block for block in page.blocks if block.kind == 'table')
+            return [dataclasses.replace(page, blocks=[*page.blocks, dataclasses.replace(first)])]
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with (self.transform_first_pass(duplicate_proposal), mock.patch.object(tables, '_verify', side_effect=record),
+              self.observed_reviews() as review):
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+        self.assertFalse(list(self.output.glob('tables/*.csv')))
+        document = (self.output / 'document.md').read_bytes()
+        for row in GOOD + BAD:
+            for value in row:
+                if value:
+                    self.assertIn(value.encode(), document)
+
+    def test_markup_and_hyphen_survive_beside_kept_table(self):
+        from knowflake_convert import tables
+        content = ' '.join((line('A *star* [note] inter-', 15, 390, 8), line('national words', 15, 380, 8),
+                            bold_table(GOOD, 350), line('Words between them', 15, 265, 8),
+                            bold_table(BAD, 230)))
+        self.source.write_bytes(bold_pdf(content))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertIn('inter\x02national', next(extraction).text)
+        verdicts, verify = [], tables._verify
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        document = (self.output / 'document.md').read_bytes()
+        self.assertNotIn(b'\x02', document)
+        self.assertIn(b'\\*star\\* \\[note\\] inter-\nnational words', document)
+        self.assertIn(b'| Code', document)
+
     def test_interleaved_native_text_disqualifies_only_its_table(self):
         grid_text = bold_table(GOOD, 370)
         cut = grid_text.rindex('BT', 0, grid_text.index('(002)'))
