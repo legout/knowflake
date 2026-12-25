@@ -293,8 +293,8 @@ A page with an unverified table structure, or with recognized text that differs
 from the native text at the same place, is never sent to Docling, even if its
 reading order is also in dispute: the converter can check an opinion on text
 order, but not on cells or on which value is right. Such a page needs no
-models. It keeps its text and a visible notice, makes no table or row claim and
-is `partial`. Staging models and retrying does not resolve it; check it against
+models. It keeps its text and a visible notice, claims no rows for the unclear
+table and is `partial`. Staging models and retrying does not resolve it; check it against
 the original.
 
 **Output.** `output` must not exist yet, not even as an empty folder or a
@@ -369,6 +369,21 @@ margins of every page could be read.
 written as a heading. The text is kept, the page is `partial` and carries a
 notice. Until the next heading, its text then counts towards the previous
 section.
+
+**Tables.** Each table counts on its own. It is written as a Markdown table with
+its CSV and row locations only if it is a rectangular grid without merged or
+empty cells, all its text lies inside exactly one cell each, the parsers agree
+on every cell, and its first row is evidenced as a header. The first header cell
+must contain a letter, and no bare number may occur twice in the header, so a
+data row such as `9 | 7 | 5` is not taken for one. Where the layout of the rest
+of the page is unresolved, a table is still kept if it also overlaps no other
+proposed table and its text is one unbroken stretch of the native page text; it
+replaces exactly that stretch. A page whose order came from a second opinion
+holds no tables.
+
+`table_unresolved` and its notice mean that at least one table on the page did
+not pass; its text is kept as ordinary text without rows. Other tables on the
+page can still be complete, and the page is `partial` either way.
 
 **Second opinions in the report.** Each page has `second_pass_reasons`, what
 the first pass could not settle, and `second_pass`, what came of it:
