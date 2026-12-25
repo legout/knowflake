@@ -10,7 +10,6 @@ import copy
 import io
 import itertools
 import re
-from bisect import bisect_left, bisect_right
 
 from .inspection import InspectionError, _words
 
@@ -140,8 +139,13 @@ def find_tables(parsed, frame, native, ruled, drawn):
         native_chars = sorted(c for row in table["rows"] for v in row for c in v if not c.isspace())
         if covered != native_chars:
             tables[n] = None  # LiteParse does not account for exactly the table's native text
-        elif _ends_inside(table, lines := sorted(drawn(), key=_level) if lines is None else lines):
+            continue
+        lines = sorted(drawn(), key=_level) if lines is None else lines
+        rules = _rules(table["box"], lines)
+        if _ends_inside(table, rules):
             tables[n] = None  # two printed tables proposed as one: the lower rows have another header
+        elif n >= len(ruled) and _cut_off(table, rules, spans):
+            tables[n] = None  # LiteParse alone gives its extent, which leaves out text of the first or last row
         elif not _alone(table, boxes[:n] + boxes[n + 1:], proposed, proposals, items):
             table["stretch"] = None
     return [t for t in tables if t], DISPUTE if None in tables else None
@@ -158,28 +162,53 @@ def _alone(table, others, blocks, boxes, items):
             and not any(_overlaps(box, boxes[own[0]]) for k, box in enumerate(boxes) if k != own[0]))
 
 
-def _ends_inside(table, lines):
+def _rules(box, lines):
+    """[(height, left, right)], bottom up, of the drawn separators reaching over the whole width of ``box``. ``lines``
+    are sorted by height; blanks up to ``_STRIP`` belong to one separator, such as a thick line or the doubled borders
+    of adjacent cells."""
+    separators = []  # [bottom, top, lines]
+    for line in lines:
+        if line[1] <= box[0] or box[2] <= line[0]:
+            continue  # beside the table
+        if not separators or line[2] - separators[-1][1] > _STRIP:
+            separators.append([line[2], line[3], []])
+        separators[-1][1] = max(separators[-1][1], line[3])
+        separators[-1][2].append(line)
+    rules = []
+    for bottom, top, parts in separators:
+        pieces = []
+        for start, end, *_ in sorted(parts):
+            if pieces and start <= pieces[-1][1] + _JOINT:
+                pieces[-1][1] = max(pieces[-1][1], end)
+            else:
+                pieces.append([start, end])
+        rules += [((bottom + top) / 2, start, end) for start, end in pieces
+                  if start <= box[0] + 2 * _JOINT and end >= box[2] - _JOINT]
+    return rules
+
+
+def _ends_inside(table, rules):
     """True when a blank strip parts two rows: between their texts one drawn line over the whole width closes the
-    upper row and another opens the lower one. ``lines`` are sorted by height; blanks up to ``_STRIP`` belong to one
-    separator, such as a thick line or the doubled borders of adjacent cells."""
-    left, right = table["box"][0] + _JOINT, table["box"][2] - _JOINT
-    for (upper, _), (_, lower) in itertools.pairwise(table["middles"]):
-        separators = []  # [top, lines]
-        for line in lines[bisect_right(lines, lower, key=_level):bisect_left(lines, upper, key=_level)]:
-            if not separators or line[2] - separators[-1][0] > _STRIP:
-                separators.append([line[3], []])
-            separators[-1][0] = max(separators[-1][0], line[3])
-            separators[-1][1].append(line)
-        whole = 0
-        for _, parts in separators:
-            reach = left
-            for start, end, *_ in sorted(parts):
-                if start <= reach + _JOINT:
-                    reach = max(reach, end)
-            whole += reach >= right
-        if whole > 1:
-            return True
-    return False
+    upper row and another opens the lower one."""
+    return any(sum(lower < y < upper for y, *_ in rules) > 1
+               for (upper, _), (_, lower) in itertools.pairwise(table["middles"]))
+
+
+def _cut_off(table, rules, spans):
+    """True when text outside the table may belong to its first or last row. With drawn lines between its rows a row
+    ends at the next line, over that line's width. Otherwise text no farther away than the table's own rows stand
+    apart may belong to it."""
+    rows = table["middles"]
+    (low, last), (first, high) = rows[-1], rows[0]
+    apart = max(upper - lower for (upper, _), (_, lower) in itertools.pairwise(rows))
+    left, _, right, _ = table["box"]
+    below, above = (low - apart, left, right), (high + apart, left, right)
+    if any(low < y < high for y, *_ in rules):
+        below = next((rule for rule in reversed(rules) if rule[0] < low), below)
+        above = next((rule for rule in rules if rule[0] > high), above)
+    return any(start < box[2] and box[0] < end and bottom <= _centre(box)[1] <= top and not _overlaps(box, table["box"])
+               for bottom, top, start, end in ((below[0], last, *below[1:]), (first, *above))
+               for box in (span["box"] for span in spans))
 
 
 def _level(line):
