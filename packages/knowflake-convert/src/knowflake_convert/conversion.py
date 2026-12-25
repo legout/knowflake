@@ -39,12 +39,11 @@ from .inspection import (
     _words,
 )
 from .review import LINE_HYPHEN, Reviewer, native_words, reads_as
-from .tables import DISPUTE, RuledTables, _tabular, find_tables
+from .tables import DISPUTE, FRAME_SLACK, RuledTables, _tabular, find_tables
 from .visual import CONFLICT, Recognizer, no_visuals, read_visuals
 
 _KNOWN_ANNOT, _LAST_ANNOT = pdfium_c.FPDF_ANNOT_TEXT, pdfium_c.FPDF_ANNOT_REDACT  # PDFium's named subtypes
 _BATCH = 16  # pages LiteParse materializes at once
-_FRAME_SLACK = 0.01  # points two engines' page boxes may differ, e.g. by rounding
 _ORDER_SLACK = 0.5  # points a following block's top may sit above the previous one
 _INLINE = re.compile(r"([\\`*_\[\]<>&|~])")
 _LINE_START = re.compile(r"[#>+=-]")
@@ -358,11 +357,12 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
     tables, extra = [], []
     if parsed is not None:
         extra.append("liteparse")
-        candidates = []
+        candidates = None
         if inventory is None or inventory[3]:  # pdfplumber only where drawn paths could form a ruled grid
             candidates = ruled.candidates(index, native.page_box)
+        if candidates is not None:
             extra.append("pdfplumber")
-        tables, dispute = find_tables(parsed, frame, plain, candidates)
+        tables, dispute = find_tables(parsed, frame, plain, candidates or [])
         if dispute:
             reasons.add(dispute)
     extra += ["rapidocr"] if visuals.ran else []
@@ -375,8 +375,10 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
         if inventory is not None and not inventory[3]:
             return []
         try:
-            found = ruled.candidates(index, native.page_box, _FRAME_SLACK)
+            found = ruled.candidates(index, native.page_box)
         except Exception:
+            return []
+        if found is None:
             return []
         if "pdfplumber" not in extra:
             extra.insert(0, "pdfplumber")
@@ -627,8 +629,8 @@ def _frame(native, parsed):
     """The unrotated effective page box when LiteParse's page frame is that box, else None."""
     box = native.page_box
     if (parsed is None or box is None or native.rotation != 0
-            or abs(parsed.width - (box[2] - box[0])) > _FRAME_SLACK
-            or abs(parsed.height - (box[3] - box[1])) > _FRAME_SLACK):
+            or abs(parsed.width - (box[2] - box[0])) > FRAME_SLACK
+            or abs(parsed.height - (box[3] - box[1])) > FRAME_SLACK):
         return None
     return tuple(box)
 

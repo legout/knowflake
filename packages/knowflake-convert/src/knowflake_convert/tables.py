@@ -6,6 +6,7 @@ grid with one header row, every cell holds one contiguous native run, and the pr
 texts agree with those runs. Anything less is a dispute for the second opinion, never a guessed row.
 """
 
+import copy
 import io
 import itertools
 import re
@@ -13,6 +14,7 @@ import re
 from .inspection import InspectionError, _words
 
 DISPUTE = "table_structure_unresolved"
+FRAME_SLACK = 0.01  # points two engines' page boxes may differ per edge, e.g. by rounding
 _SLACK = 1.0  # points a native glyph box may extend past a cell edge
 _ALIGN = 0.5  # points two grid edges may differ and still be one line
 _NUMBER = re.compile(r"[+\-\u2212\u00b1]?\d+(?:[.,\s]\d+)*%?")  # a signed number in any script's digits
@@ -22,7 +24,7 @@ class RuledTables:
     """pdfplumber's ruled-table candidates, opened lazily once per conversion over the same snapshot bytes."""
 
     def __init__(self, data):
-        self.data, self.pdf, self.last = data, None, (None, ())
+        self.data, self.pdf, self.last = data, None, (None, None)
 
     @property
     def engine(self):
@@ -31,9 +33,9 @@ class RuledTables:
         from importlib.metadata import version
         return {"name": "pdfplumber", "version": version("pdfplumber")}
 
-    def candidates(self, index, page_box, slack=0):
-        """[(rows of PDF cell boxes or None, rows of cell texts, PDF table box)] for physical page ``index``, none
-        where an edge of its page box differs by more than ``slack``. The tables found last are kept, not read again."""
+    def candidates(self, index, page_box):
+        """[(rows of PDF cell boxes or None, rows of cell texts, PDF table box)] for physical page ``index``, or None
+        without detection where its page box is not usable. The last page's answer is kept, not read again."""
         if self.last[0] == index:
             return self.last[1]
         if self.pdf is None:
@@ -42,11 +44,15 @@ class RuledTables:
             except ImportError:
                 raise InspectionError("cpu_unavailable") from None
             self.pdf = pdfplumber.open(io.BytesIO(self.data))
+            _decode_copies(self.pdf.doc)
         page = self.pdf.pages[index]
+        contents = page.page_obj.contents
+        page.page_obj.contents = [copy.copy(c) for c in contents]  # decoded here, dropped below
         try:
-            if (any(abs(a - b) > slack for a, b in zip(page.bbox, page_box, strict=True))
+            if (any(abs(a - b) > FRAME_SLACK for a, b in zip(page.bbox, page_box, strict=True))
                     or page_box[0] != 0 or page_box[1] != 0):
-                return []  # another page frame: no checkable ruled evidence, not a veto
+                self.last = index, None  # another page frame: no checkable ruled evidence, not a veto
+                return None
             height = page_box[3]
 
             def box(cell):
@@ -56,11 +62,24 @@ class RuledTables:
                                 for table in page.find_tables()]
             return self.last[1]
         finally:
+            page.page_obj.contents = contents
             page.close()  # release the page's decoded objects
 
     def close(self):
         if self.pdf is not None:
             self.pdf.close()
+
+
+def _decode_copies(doc):
+    """Make pdfminer's ``doc`` resolve every stream to a fresh copy: a stream decodes in place and the document caches
+    it for good, so each page's forms and content would stay decoded. The cached original stays undecoded."""
+    from pdfminer.pdftypes import PDFStream
+    getobj = doc.getobj
+
+    def fresh(objid):
+        obj = getobj(objid)
+        return copy.copy(obj) if isinstance(obj, PDFStream) else obj
+    doc.getobj = fresh  # public method behind every reference; were it bypassed, only the retention would return
 
 
 def find_tables(parsed, frame, native, ruled):
