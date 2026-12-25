@@ -1,6 +1,7 @@
 """Public conversion and publication against synthetic PDF pages."""
 
 import contextlib
+import csv
 import dataclasses
 import hashlib
 import io
@@ -20,6 +21,39 @@ from rapidocr.utils.output import RapidOCROutput
 from test_conversion import line, make_pdf, outlined_pdf, with_annotation
 from test_conversion_tables import grid
 from test_conversion_visual import scanned_pdf
+
+
+GOOD = [['Code', 'Value', 'Remark'], ['001', '-5', 'tea'], ['002', '+8', 'milk']]
+BAD = [['', 'Min', 'Max'], ['003', '1', 'low'], ['004', '2', 'high']]
+EMPTY = [['Name', 'Unit', 'Note'], ['Speed', '', 'fast'], ['Force', 'N', '']]
+
+
+def bold_pdf(content):
+    stream = content.encode('latin-1')
+    objects = [b'<< /Type /Catalog /Pages 2 0 R >>',
+               b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+               b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 400] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>',
+               b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+               b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
+               b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'\nendstream']
+    out, offsets = bytearray(b'%PDF-1.4\n'), []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b'%d 0 obj\n' % number + body + b'\nendobj\n'
+    start = len(out)
+    out += b'xref\n0 %d\n0000000000 65535 f \n' % (len(objects) + 1)
+    out += b''.join(b'%010d 00000 n \n' % offset for offset in offsets)
+    out += b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, start)
+    return bytes(out)
+
+
+def bold_table(rows, top, xs=(15, 70, 120, 190)):
+    ys = [top - 16 * k for k in range(len(rows) + 1)]
+    rules = [f'{xs[0]} {y} m {xs[-1]} {y} l S' for y in ys]
+    rules += [f'{x} {ys[0]} m {x} {ys[-1]} l S' for x in xs]
+    cells = [line(value, xs[col] + 5, ys[row] - 11, 8).replace('/F1', '/F2' if row == 0 else '/F1')
+             for row, values in enumerate(rows) for col, value in enumerate(values) if value]
+    return ' '.join(rules + cells)
 
 
 class ConvertPdfTests(unittest.TestCase):
@@ -183,6 +217,78 @@ class ConvertPdfTests(unittest.TestCase):
                 for value in {value for row in rows for value in row}:
                     self.assertIn(value.encode(), document)
                 self.assertTrue(any(block['kind'] == 'notice' for block in report['pages'][0]['blocks']))
+
+    def test_good_table_is_kept_on_a_disputed_page_in_either_order(self):
+        from knowflake_convert import tables
+
+        for bad_name, bad in [('missing header', BAD), ('empty cell', EMPTY)]:
+            for good_first in (True, False):
+                with self.subTest(bad=bad_name, good_first=good_first):
+                    self.output = self.root / f'{bad_name}-{good_first}'
+                    rows = (GOOD, bad) if good_first else (bad, GOOD)
+                    content = ' '.join((bold_table(rows[0], 370), line('Words between them', 15, 285, 8),
+                                        bold_table(rows[1], 252), line('Closing words of this page', 15, 30, 8)))
+                    self.source.write_bytes(bold_pdf(content))
+                    verdicts = []
+                    verify = tables._verify
+
+                    def record(rects, box, native, corroboration, header=None):
+                        result = verify(rects, box, native, corroboration, header)
+                        verdicts.append((box[3], result is not None))
+                        return result
+
+                    with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+                        report = self.convert()
+                    self.assertEqual([v for _, v in sorted(verdicts, reverse=True)],
+                                     [good_first, not good_first])
+                    page = report['pages'][0]
+                    self.assertEqual(review.call_count, 0)
+                    self.assertEqual(page['status'], 'partial')
+                    self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+                    self.assertIn('table_unresolved', page['issues'])
+                    document = (self.output / 'document.md').read_bytes()
+                    self.assertTrue(any(block['kind'] == 'notice' and b'table' in
+                                        document[slice(*block['byte_range'])].lower() for block in page['blocks']))
+                    mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                    kept = [item for item in mapping['items'] if item['kind'] == 'table']
+                    self.assertEqual(len(kept), 1)
+                    table = kept[0]
+                    self.assertEqual(table['path'], 'tables/0001.csv')
+                    self.assertEqual(table['locations'], [{'pdf_page': 1}])
+                    self.assertEqual(table['rows'], [{'row': 1, 'locations': [{'pdf_page': 1}]},
+                                                     {'row': 2, 'locations': [{'pdf_page': 1}]}])
+                    with (self.output / table['path']).open(encoding='utf-8', newline='') as f:
+                        self.assertEqual(list(csv.reader(f)), GOOD)
+                    self.assertIn(b'| Code | Value | Remark |\n| --- | --- | --- |\n| 001 | -5 | tea |\n| 002 | +8 | milk |', document)
+                    for row in bad:
+                        for value in row:
+                            if value:
+                                self.assertIn(value.encode(), document)
+                    self.assertIn(b'Words between them', document)
+                    self.assertIn(b'Closing words of this page', document)
+
+    def test_invalid_bold_headers_are_rejected_on_otherwise_accepted_pages(self):
+        cases = [([['9', '7', '5'], ['IOx', 'IOy', 'IOz'], ['GND', 'VCC', 'NC']], (15, 70, 120, 190)),
+                 ([['Speed 1:', '0', 'PWM 1:', '0'], ['Speed 2:', '10', 'PWM 2:', '1'],
+                   ['Speed 3:', '20', 'PWM 3:', '2']], (15, 60, 105, 150, 190))]
+        for number, (rows, xs) in enumerate(cases):
+            with self.subTest(case=number):
+                self.output = self.root / f'header-{number}'
+                self.source.write_bytes(bold_pdf(bold_table(rows, 370, xs) + ' ' + line('Closing words', 15, 300, 8)))
+                with self.observed_reviews() as review:
+                    report = self.convert()
+                page = report['pages'][0]
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(page['status'], 'partial')
+                self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+                self.assertFalse(list(self.output.glob('tables/*.csv')))
+                document = (self.output / 'document.md').read_bytes()
+                for row in rows:
+                    for value in row:
+                        self.assertIn(value.encode(), document)
+                self.assertTrue(any(block['kind'] == 'notice' for block in page['blocks']))
 
     def test_long_document_first_pass_covers_last_pages(self):
         self.source.write_bytes(make_pdf([line(f'Page {n:04d} text', 20, 160) for n in range(1, 1002)]))
