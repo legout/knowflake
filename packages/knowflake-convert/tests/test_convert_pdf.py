@@ -278,8 +278,16 @@ class ConvertPdfTests(unittest.TestCase):
                     source.close()
                     covered = []
                     for block in page['blocks']:
-                        self.assertTrue(document[slice(*block['byte_range'])].decode('utf-8'))
-                        for start, end in block['native_byte_ranges'] or []:
+                        rendered = document[slice(*block['byte_range'])].decode('utf-8')
+                        self.assertTrue(rendered)
+                        ranges = block['native_byte_ranges'] or []
+                        source_text = ''.join(native[slice(*r)].decode('utf-8') for r in ranges)
+                        if block['kind'] == 'table':
+                            table_lines = rendered.splitlines()
+                            rendered = ''.join(table_lines[:1] + table_lines[2:]).replace('|', '')
+                        if block['kind'] in ('table', 'text'):
+                            self.assertEqual(''.join(source_text.split()), ''.join(rendered.split()))
+                        for start, end in ranges:
                             self.assertTrue(native[start:end].decode('utf-8'))
                             covered.extend(range(start, end))
                     nonspace = {i for i, byte in enumerate(native) if chr(byte).strip()}
@@ -408,6 +416,35 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertLess(document.index(b'## Above table'), document.index(b'| Code'))
         self.assertLess(document.index(b'| Code'), document.index(b'## Between tables'))
         self.assertLess(document.index(b'## Between tables'), document.index(b'Min'))
+
+    def test_merged_cell_remains_text_beside_a_kept_table(self):
+        from knowflake_convert import tables
+        merged = [['Unit', 'Limit', 'Name'], ['', '1', 'low'], ['', '2', 'high']]
+        lower = bold_table(merged, 252).replace('15 220 m 190 220 l S', '70 220 m 190 220 l S')
+        lower += ' ' + line('003', 20, 219, 8)
+        content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8), lower))
+        self.source.write_bytes(bold_pdf(content))
+        verdicts, verify = [], tables._verify
+
+        def record(rects, box, native, corroboration, header=None):
+            result = verify(rects, box, native, corroboration, header)
+            verdicts.append((box[3], result is not None))
+            return result
+
+        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['status'], 'partial')
+        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        kept = [item for item in mapping['items'] if item['kind'] == 'table']
+        self.assertEqual(len(kept), 1)
+        with (self.output / kept[0]['path']).open(encoding='utf-8', newline='') as f:
+            self.assertEqual(list(csv.reader(f)), GOOD)
+        document = (self.output / 'document.md').read_bytes()
+        for value in ('Unit', 'Limit', 'Name', '003', 'low', 'high'):
+            self.assertIn(value.encode(), document)
 
     def test_overlapping_proposed_tables_are_not_kept_in_native_order(self):
         from knowflake_convert import tables
