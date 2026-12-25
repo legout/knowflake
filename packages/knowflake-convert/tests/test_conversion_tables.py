@@ -1,6 +1,7 @@
 """Physical table evidence in synthetic digital PDFs (Spec 0006 C3–C5)."""
 
 import csv
+import gc
 import hashlib
 import importlib
 import importlib.util
@@ -49,6 +50,41 @@ def grid(*, ruled=True, variant=None):
     if variant == 'missing_parent':
         out.append(line('Limits', 76, 182, 8))
     return ' '.join(out)
+
+
+def drawn_grids_pdf(pages):
+    """``pages`` pages with a 2x2 grid each: the texts in the content stream, the rules in a form. Pages have their
+    own of both, except that the first and the last two inherit one form and the last two share one content stream.
+    ``/Contents`` is an array on even pages and the stream itself on odd ones."""
+    def text(code):
+        return '/Rules Do ' + ' '.join(line(value, x, y, 8) for value, x, y in (('Code', 20, 155), ('Value', 75, 155),
+                                                                                (code, 20, 130), ('5', 75, 130)))
+
+    data = make_pdf([text('shared' if i >= pages - 2 else f'{i:03}') for i in range(pages)])
+    rules = b' '.join([b'15 %d m 120 %d l S' % (y, y) for y in (170, 145, 120)]
+                      + [b'%d 120 m %d 170 l S' % (x, x) for x in (15, 70, 120)])
+    form = (b'<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Length %d >>\nstream\n' % len(rules)
+            + rules + b'\nendstream')
+    first = 5 + 2 * pages  # make_pdf numbers page i's content 5 + 2i and its page object 6 + 2i
+    resources = b' /Resources << /Font << /F1 3 0 R >> /XObject << /Rules %d 0 R >> >>'
+    objects = {2: b'<< /Type /Pages /Count %d /Kids [' % pages
+                  + b' '.join(b'%d 0 R' % (6 + 2 * i) for i in range(pages)) + b']' + resources % first + b' >>'}
+    for i in range(pages):
+        inherits = i == 0 or i >= pages - 2
+        content = 5 + 2 * min(i, pages - 2)
+        objects[first + i] = form
+        objects[6 + 2 * i] = (b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents '
+                              + (b'%d 0 R' if i % 2 else b'[%d 0 R]') % content
+                              + (b'' if inherits else resources % (first + i)) + b' >>')
+    out, previous = bytearray(data), int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+    entries = []
+    for number, body in objects.items():
+        entries.append(b'%d 1\n%010d 00000 n \n' % (number, len(out)))
+        out += b'%d 0 obj\n' % number + body + b'\nendobj\n'
+    start = len(out)
+    out += b'xref\n' + b''.join(entries)
+    out += b'trailer\n<< /Size %d /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n' % (first + pages, previous, start)
+    return bytes(out)
 
 
 @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
@@ -224,6 +260,27 @@ class TableConversionTests(unittest.TestCase):
         convert = self.stage_with_opinion()
         self.assertEqual(convert.call_count, 0, 'a supported explicit header needs no review')
         self.assert_exported_table()
+
+    def test_ruled_lookup_keeps_decoded_content_of_few_pages_only(self):
+        from knowflake_convert.tables import RuledTables
+        from pdfminer.pdftypes import PDFStream
+
+        def decoded():
+            gc.collect()
+            return sum(isinstance(o, PDFStream) and o.data is not None for o in gc.get_objects())
+
+        pages, before = 40, decoded()
+        ruled = RuledTables(drawn_grids_pdf(pages))
+        self.addCleanup(ruled.close)
+        kept = []
+        for i in range(pages):
+            (cells, texts, box), = ruled.candidates(i, [0, 0, 200, 200])
+            self.assertEqual(texts, [['Code', 'Value'], ['shared' if i >= pages - 2 else f'{i:03}', '5']])
+            self.assertEqual(cells, [[[15, 145, 70, 170], [70, 145, 120, 170]],
+                                     [[15, 120, 70, 145], [70, 120, 120, 145]]])
+            self.assertEqual(box, [15, 120, 120, 170])
+            kept.append(decoded() - before)
+        self.assertLessEqual(max(kept), 4, 'at most the two streams each of two pages, however many were read')
 
     def test_drawing_rules_alone_are_not_a_table(self):
         from knowflake_convert.conversion import stage_pdf

@@ -6,6 +6,7 @@ grid with one header row, every cell holds one contiguous native run, and the pr
 texts agree with those runs. Anything less is a dispute for the second opinion, never a guessed row.
 """
 
+import copy
 import io
 import itertools
 import re
@@ -43,7 +44,10 @@ class RuledTables:
             except ImportError:
                 raise InspectionError("cpu_unavailable") from None
             self.pdf = pdfplumber.open(io.BytesIO(self.data))
+            _decode_copies(self.pdf.doc)
         page = self.pdf.pages[index]
+        contents = page.page_obj.contents
+        page.page_obj.contents = [copy.copy(c) for c in contents]  # decoded here, dropped below
         try:
             if (any(abs(a - b) > FRAME_SLACK for a, b in zip(page.bbox, page_box, strict=True))
                     or page_box[0] != 0 or page_box[1] != 0):
@@ -58,11 +62,24 @@ class RuledTables:
                                 for table in page.find_tables()]
             return self.last[1]
         finally:
+            page.page_obj.contents = contents
             page.close()  # release the page's decoded objects
 
     def close(self):
         if self.pdf is not None:
             self.pdf.close()
+
+
+def _decode_copies(doc):
+    """Make pdfminer's ``doc`` resolve every stream to a fresh copy: a stream decodes in place and the document caches
+    it for good, so each page's forms and content would stay decoded. The cached original stays undecoded."""
+    from pdfminer.pdftypes import PDFStream
+    getobj = doc.getobj
+
+    def fresh(objid):
+        obj = getobj(objid)
+        return copy.copy(obj) if isinstance(obj, PDFStream) else obj
+    doc.getobj = fresh  # public method behind every reference; were it bypassed, only the retention would return
 
 
 def find_tables(parsed, frame, native, ruled):
