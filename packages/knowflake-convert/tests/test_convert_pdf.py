@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import hashlib
 import io
+import itertools
 import json
 import signal
 import tempfile
@@ -1005,14 +1006,14 @@ class ConvertPdfTests(unittest.TestCase):
         return ' '.join([f'{columns[0]} {y} m {columns[-1]} {y} l S' for y in levels]
                         + [f'{x} {levels[-1]} m {x} {top} l S' for x in columns])
 
+    def fractional(self, data):
+        """A page width that PDFium rounds differently from pdfplumber."""
+        self.assertIn(b' [0 0 200 200] /', data)
+        return data.replace(b' [0 0 200 200] /', b'[0 0 200.1 200]/')
+
     def test_title_between_two_drawn_tables_is_a_heading(self):
         drawn = f'{self.rules(180)} {self.rules(100)}'
-
-        def fractional(data):  # PDFium rounds this page width differently from pdfplumber
-            self.assertIn(b' [0 0 200 200] /', data)
-            return data.replace(b' [0 0 200 200] /', b'[0 0 200.1 200]/')
-
-        for edit in (None, fractional):
+        for edit in (None, self.fractional):
             for native in (False, True):
                 with self.subTest(native=native, fractional=bool(edit)):
                     headings, issues, blocks = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=native,
@@ -1023,7 +1024,7 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertEqual(' '.join(blocks).split(),
                                      '# CPU A Memory 100 KB Inputs 14 pcs # CPU B Memory 150 KB Inputs 24 pcs'.split())
 
-    def test_drawn_table_that_is_not_wholly_below_the_title_exempts_nothing(self):
+    def test_title_beside_text_outside_the_cells_above_and_below_it_stays_text(self):
         above, below = self.BETWEEN[1:5], self.BETWEEN[6:]
         title = self.BETWEEN[5]
         right = [('300 W', 130, 86), ('400 W', 130, 66)]
@@ -1043,18 +1044,37 @@ class ConvertPdfTests(unittest.TestCase):
                  ('3', 170, 66)], self.rules(100, columns=(110, 160, 190))),
             'title in a cell': ([*above, title, *below], self.rules(180, rows=6)),
             'two cards': (cards, f'{self.rules(180, columns=(10, 55, 100))} {self.rules(180, columns=(110, 150, 195))}'),
-            'two cards in one table': (cards, self.rules(180, columns=(10, 105, 195)))}
+            'two cards in one table': (cards, self.rules(180, columns=(10, 105, 195))),
+            'free text above, text in a hole of the grid below': (
+                [('Input', 15, 170), ('CPU C:', 110, 170), ('CPU B', 15, 145, 12), ('500 W', 15, 107), ('700 W', 116, 90),
+                 ('10 inputs', 15, 78)],
+                '10 64 88 61 re S 10 94 m 98 94 l S 10 34 180 30 re S 98 34 m 98 64 l S'),
+            'free text above, two grids 2 points apart below': (
+                [('CPU C:', 109, 170, 12), ('high power', 109, 158, 8), ('CPU B', 15, 145, 12),
+                 *((text, x, y) for y, row in ((104, ('Power', '500 W', 'Power', '700 W')), (73, ('Inputs', '10', 'Inputs', '14')))
+                   for text, x in zip(row, (15, 57, 109, 151), strict=True))],
+                ' '.join([f'{a} {y} m {b} {y} l S' for y in (120, 90, 60) for a, b in ((10, 97), (99, 190))]
+                         + [f'{x} 60 m {x} 120 l S' for x in (10, 52, 97, 99, 146, 190)])),
+            'table above, text in a hole of the grid below': (
+                [*above, title, ('500 W', 15, 87), ('700 W', 116, 70), ('10 inputs', 15, 58)],
+                self.rules(180) + ' 10 44 88 61 re S 10 74 m 98 74 l S 10 24 180 20 re S 98 24 m 98 44 l S'),
+            'text in a hole of the grid above, table below': (
+                [('Input', 15, 170), ('24 V', 116, 170), ('500 W', 15, 153), ('700 W', 116, 146), title, *below],
+                '10 165 180 20 re S 98 165 m 98 185 l S 10 135 88 30 re S 10 150 m 98 150 l S ' + self.rules(100))}
         for name, (lines, drawn) in cases.items():
-            for native in (False, True) if drawn else (True,):  # the page without lines needs a review anyway
-                with self.subTest(name, native=native):
+            for native, edit in itertools.product((False, True), (None, self.fractional)):
+                if not drawn and not native:
+                    continue  # the page without lines needs a review anyway
+                with self.subTest(name, native=native, fractional=bool(edit)):
                     entries = [('CPU B', None, 1, next(printed[2] for printed in lines if printed[0] == 'CPU B'))]
-                    headings, issues, blocks = self.headings_of(entries, lines, drawn=drawn, native=native)
+                    headings, issues, blocks = self.headings_of(entries, lines, drawn=drawn, native=native, edit=edit)
                     self.assertEqual(headings, [])
                     self.assertIn('heading_unresolved', issues)
                     self.assertEqual(sorted(' '.join(blocks).replace('|', ' ').split()),
                                      sorted(' '.join(printed[0] for printed in lines).split()))
 
     def test_drawn_tables_read_only_for_a_heading_are_reported_and_optional(self):
+        import pdfplumber
         import pypdfium2
         from pdfplumber.page import Page
         drawn = f'{self.rules(180)} {self.rules(100)}'
@@ -1084,11 +1104,20 @@ class ConvertPdfTests(unittest.TestCase):
             self.assertEqual(self.headings_of(self.MODELS[:1], safe, drawn=drawn, native=True)[0], ['# CPU A'])
             self.assertEqual((found.call_count, engines()), (0, (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling'])))
         self.assertEqual(self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True, edit=cropped)[0], ['# CPU A'])
-        with mock.patch.object(Page, 'find_tables', side_effect=RuntimeError('damaged')):
-            headings, issues, _ = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True)
-        self.assertEqual(headings, ['# CPU A'])
-        self.assertIn('heading_unresolved', issues)
-        self.assertEqual(engines(), (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling']))
+        def malformed(data):  # the other page's box; pdfplumber fails on it again when it is closed
+            self.assertIn(b'/Rotate 0 ', data)
+            return data.replace(b'/Rotate 0 ', b'/ArtBox[] ', 1)
+
+        failures = {
+            'opening': (mock.patch.object(pdfplumber, 'open', side_effect=RuntimeError('damaged')), None),
+            'detection': (mock.patch.object(Page, 'find_tables', side_effect=RuntimeError('damaged')), None),
+            'pages and closing': (contextlib.nullcontext(), malformed)}
+        for name, (failure, edit) in failures.items():
+            with self.subTest(name), failure:
+                headings, issues, _ = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True, edit=edit)
+                self.assertEqual(headings, ['# CPU A'])
+                self.assertIn('heading_unresolved', issues)
+                self.assertEqual(engines(), (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling']))
 
     def test_heading_that_interrupts_the_right_column_stays_text_on_accepted_pages(self):
         # Read by columns, "Right start" belongs below the heading; read by rows, above it.

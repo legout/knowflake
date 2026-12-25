@@ -166,7 +166,8 @@ def stage_pdf(source, staging_directory, *, artifacts_path=None, images=False):
             raise
         raise InspectionError("conversion_failed") from None
     finally:
-        ruled.close()
+        with contextlib.suppress(Exception):  # it reads the pages again; what was needed of them is already read
+            ruled.close()
 
 
 def _stage(data, staging, created, reviewer, ruled, recognizer, images):
@@ -370,7 +371,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
 
     @functools.cache
     def grids():
-        """Boxes of the page's drawn tables, only for the place of a heading; none when they cannot be read."""
+        """[(box, cell boxes)] of the page's drawn tables, only to place a heading; none when they cannot be read."""
         if inventory is not None and not inventory[3]:
             return []
         try:
@@ -379,7 +380,8 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
             return []
         if "pdfplumber" not in extra:
             extra.insert(0, "pdfplumber")
-        return [candidate[-1] for candidate in found if _tabular(candidate, native.spans)]
+        return [(candidate[-1], [cell for row in candidate[0] for cell in row if cell])
+                for candidate in found if _tabular(candidate, native.spans)]
 
     places = _native_places(parsed, native, frame) if parsed is not None else {}
     structure, reason = _structure(parsed, text, places, tables) if parsed is not None else (None, "page_unaccounted")

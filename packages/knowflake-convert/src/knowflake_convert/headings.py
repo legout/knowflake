@@ -94,8 +94,8 @@ class Headings:
         """The entries of ``written`` {piece key: bookmark} whose heading keeps its place among the page's ``pieces``
         [(key, box)] in emitted order (Spec 0006 R4, C4b). Lines wholly in a page margin are ignored if they repeat,
         are bare page numbers, or repeat but for a number advancing with the page; the last only if the margins of
-        every page are known. Text without a position is never safe. ``grids()`` gives the boxes of the page's
-        drawn tables; it is called only where they can decide."""
+        every page are known. Text without a position is never safe. ``grids()`` gives [(box, cell boxes)] of the
+        page's drawn tables; it is called only where they can decide."""
         if not written:
             return {}
         paged = self.complete and not self.unplaced
@@ -298,14 +298,18 @@ def _printed(pieces):
 def _keeps_place(boxes, n, grids):
     """True when all text above the heading ``boxes[n]`` comes before it and all text below it after it, nothing stands
     beside it or wholly left of it below, and no neighboring column stands wholly right of it both above and below.
-    Cells of a drawn table wholly below the heading that reaches under it are no such column."""
+    There is no such column if all that text, above and below, lies in cells of drawn tables that reach over the
+    heading from wholly above it, or under it from wholly below."""
     box, before, after = boxes[n], boxes[:n], boxes[n + 1:]
     middle = _middle(box)
     if not (all(_middle(other) >= box[3] and other[1] >= middle for other in before)
             and all(_middle(other) <= box[1] and other[3] <= middle and other[2] > box[0] for other in after)):
         return False
-    column = [other for other in after if other[0] >= box[2]]
-    if not column or not any(other[0] >= box[2] for other in before):
+    above, below = ([other for other in side if other[0] >= box[2]] for side in (before, after))
+    if not above or not below:
         return True
-    under = [grid for grid in grids() if grid[3] <= box[1] and grid[0] < box[2] and box[0] < grid[2]]
-    return all(any(_holds(grid, other) for grid in under) for other in column)
+    near = [(grid, cells) for grid, cells in grids() if grid[0] < box[2] and box[0] < grid[2]]
+    over = [cell for grid, cells in near if grid[1] >= box[3] for cell in cells]
+    under = [cell for grid, cells in near if grid[3] <= box[1] for cell in cells]
+    return all(any(_holds(cell, other) for cell in cells)
+               for column, cells in ((above, over), (below, under)) for other in column)
