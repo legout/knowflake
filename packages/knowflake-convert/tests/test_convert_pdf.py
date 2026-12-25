@@ -3,6 +3,8 @@
 import contextlib
 import dataclasses
 import hashlib
+import io
+import itertools
 import json
 import signal
 import tempfile
@@ -15,7 +17,7 @@ from knowflake_convert import InspectionError, inspect_pdf
 from PIL import Image, ImageDraw
 from rapidocr import RapidOCR
 from rapidocr.utils.output import RapidOCROutput
-from test_conversion import line, make_pdf, with_annotation
+from test_conversion import line, make_pdf, outlined_pdf, with_annotation
 from test_conversion_tables import grid
 from test_conversion_visual import scanned_pdf
 
@@ -477,6 +479,788 @@ class ConvertPdfTests(unittest.TestCase):
             self.assertEqual(list(csv.reader(csv_file)), [['Code', 'Value', 'Remark'],
                                                           ['001', '-5', 'cafØ, tea'],
                                                           ['002', '+8', 'say "hi"']])
+
+    def test_bookmarked_heading_above_excluded_table_keeps_gap_without_review(self):
+        from docling.document_converter import DocumentConverter
+
+        content = ' '.join((line('Inventory', 20, 190, 8), grid(variant='missing_parent')))
+        self.source.write_bytes(outlined_pdf([('Easy page', None, 0, 160),
+                                              ('Inventory', 0, 1, 190)],
+                                             [line('Easy page', 20, 160), content]))
+        with (mock.patch.object(DocumentConverter, 'initialize_pipeline', side_effect=AssertionError('model accessed')),
+              mock.patch.object(DocumentConverter, 'convert', side_effect=AssertionError('model accessed')) as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_bytes()
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        page = report['pages'][1]
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(page['second_pass'], 'not_needed')
+        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+        self.assertIn('table_unresolved', page['issues'])
+        self.assertFalse(any(item['kind'] == 'table' and {'pdf_page': 2} in item['locations']
+                             for item in mapping['items']))
+        self.assertTrue(any(block['kind'] == 'notice' and document[slice(*block['byte_range'])].strip()
+                            for block in page['blocks']))
+        self.assertIn(b'## Inventory', document)
+
+    def test_numbered_native_heading_keeps_printed_number(self):
+        content = ' '.join((line('9.10.1 Interface', 20, 190, 8), grid(variant='missing_parent')))
+        self.source.write_bytes(outlined_pdf([('9.10 Controller', None, 0, 160),
+                                              ('Interface', 0, 1, 190)],
+                                             [line('9.10 Controller', 20, 160), content]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        document = (self.output / 'document.md').read_bytes()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
+        self.assertIn(b'## 9.10.1 Interface', document)
+
+    def test_unresolved_page_preserves_section_order(self):
+        content = ' '.join((line('Before new section', 20, 170), line('New section', 20, 140, 12),
+                            line('After new section', 20, 110)))
+        self.source.write_bytes(outlined_pdf([('Previous section', None, 0, 160),
+                                              ('New section', None, 1, 140)],
+                                             [line('Previous section', 20, 160, 12), content]))
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        expected = ('# Previous section', 'Before new section', '# New section', 'After new section')
+        for value in expected:
+            self.assertIn(value, document)
+        self.assertEqual([document.index(value) for value in expected],
+                         sorted(document.index(value) for value in expected))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            native = list(extraction)[1].text.encode('utf-8')
+        raw = document.encode('utf-8')
+        blocks = [b for b in report['pages'][1]['blocks'] if b['method'] == 'native']
+        self.assertEqual([b['kind'] for b in blocks], ['text', 'heading', 'text'])
+        self.assertEqual([raw[slice(*b['byte_range'])].decode().strip() for b in blocks],
+                         ['Before new section', '# New section', 'After new section'])
+        native_parts = [b''.join(native[slice(*r)] for r in b['native_byte_ranges']).strip().replace(b' ', b'')
+                        for b in blocks]
+        self.assertEqual(native_parts, [b'Beforenewsection', b'Newsection', b'Afternewsection'])
+
+    def test_unconfirmed_bookmark_titles_remain_plain_with_notice(self):
+        cases = (
+            ('wrong_parent', [('9.11 Controller', None, 0, 160), ('Interface', 0, 1, 140)],
+             '9.10.1 Interface'),
+            ('wrong_own_number', [('9.10 Controller', None, 0, 160), ('9.10.2 Interface', 0, 1, 140)],
+             '9.10.1 Interface'),
+            ('inside_sentence', [('Interface', None, 1, 140)], 'The Interface is available'),
+            ('shared_line', [('Interface', None, 1, 140), ('Interface', None, 1, 140)], 'Interface'),
+            ('overlapping_two_line_title', [('Interface module', None, 1, 140), ('module', None, 1, 130)],
+             'Interface) Tj 0 -14 Td (module'),
+        )
+        for name, entries, title in cases:
+            with self.subTest(case=name):
+                self.output = self.root / name
+                self.source.write_bytes(outlined_pdf(entries, [line(entries[0][0], 20, 160),
+                                                               line(title, 20, 140, 12)]))
+                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+                      self.observed_reviews() as review):
+                    report = self.convert()
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                page = report['pages'][1]
+                self.assertEqual(review.call_count, 1)
+                self.assertFalse(any(block['kind'] == 'heading' for block in page['blocks']))
+                self.assertIn(title.rpartition('(')[2], document)
+                self.assertIn('heading_unresolved', page['issues'])
+                self.assertTrue(any(block['kind'] == 'notice' and 'bookmarked heading' in
+                                    document.encode()[slice(*block['byte_range'])].decode()
+                                    for block in page['blocks']))
+
+    def test_bookmark_does_not_change_page_outcome_or_reviews(self):
+        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
+        from docling.datamodel.base_models import ConversionStatus, InputFormat
+        from docling.datamodel.document import ConversionResult, InputDocument
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+
+        pages = [line('Parent', 20, 160, 12),
+                 ' '.join((line('Section title', 20, 160, 12), line('Section body', 20, 130)))]
+        for outcome in ('accepted', 'resolved', 'unresolved'):
+            observations = []
+            for bookmarked in (False, True):
+                self.output = self.root / f'{outcome}-{bookmarked}'
+                data = (outlined_pdf([('Parent', None, 0, 160), ('Section title', 0, 1, 160)], pages)
+                        if bookmarked else make_pdf(pages))
+                self.source.write_bytes(data)
+                source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
+                opinion = DoclingDocument(name='review')
+                opinion.add_page(page_no=2, size=Size(width=200, height=200))
+                if outcome == 'resolved':
+                    for value, (bottom, top) in (('Section title', (157, 176)), ('Section body', (127, 142))):
+                        opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+                            page_no=2, charspan=(0, len(value)), bbox=BoundingBox(
+                                l=18, b=bottom, r=120, t=top, coord_origin=CoordOrigin.BOTTOMLEFT)))
+                result = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
+                first_pass = (self.transform_first_pass(lambda items: [p for p in items if p.page_num != 2])
+                              if outcome != 'accepted' else contextlib.nullcontext())
+                with (first_pass, mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
+                      mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
+                      mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=result) as review):
+                    report = self.convert()
+                document = (self.output / 'document.md').read_bytes()
+                page = report['pages'][1]
+                notices = [document[slice(*b['byte_range'])] for b in page['blocks'] if b['kind'] == 'notice']
+                observations.append((page['status'], page['second_pass'], page['second_pass_reasons'],
+                                     page['issues'], notices, review.call_count))
+                if bookmarked:
+                    with self.subTest(outcome=outcome, check='heading'):
+                        self.assertIn(b'## Section title', document)
+            with self.subTest(outcome=outcome, check='outcome unchanged'):
+                self.assertEqual(observations[0], observations[1])
+                self.assertEqual(observations[1][1], {'accepted': 'not_needed', 'resolved': 'resolved',
+                                                       'unresolved': 'unresolved'}[outcome])
+
+    def test_out_of_order_native_text_makes_boundary_unsafe(self):
+        for name, lines in (
+            ('above_stored_after', (('Title', 140), ('Above title', 170), ('Below title', 110))),
+            ('below_stored_before', (('Below title', 110), ('Title', 140), ('Above title', 170))),
+        ):
+            with self.subTest(case=name):
+                self.output = self.root / name
+                content = ' '.join(line(text, 20, y) for text, y in lines)
+                self.source.write_bytes(outlined_pdf([('Title', None, 1, 140)],
+                                                     [line('First page', 20, 160), content]))
+                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+                      self.observed_reviews() as review):
+                    report = self.convert()
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                self.assertEqual(review.call_count, 1)
+                self.assertFalse(any(block['kind'] == 'heading' for block in report['pages'][1]['blocks']))
+                self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+                self.assertIn('bookmarked heading', document)
+                positions = [document.index(text) for text, _ in lines]
+                self.assertEqual(positions, sorted(positions))
+
+    def test_repeated_margin_and_page_number_do_not_block_safe_heading(self):
+        content = ' '.join((line('2', 20, 10), line('New topic', 20, 150, 12),
+                            line('Body text', 20, 110), line('Running header', 20, 190)))
+        self.source.write_bytes(outlined_pdf([('New topic', None, 1, 150)],
+                                             [line('Running header', 20, 190), content]))
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        self.assertIn('# New topic', document)
+        self.assertIn('Body text', document)
+        self.assertEqual(document.count('Running header'), 2)
+
+    def test_footer_with_an_advancing_page_number_does_not_block_a_safe_heading(self):
+        cases = {  # margin line of page 1 and its height, that of page 2, ignored
+            'number first': ('19 1 SUMMARY', 10, '20 1 SUMMARY', True),
+            'number last': ('1 SUMMARY 19', 10, '1 SUMMARY 20', True),
+            'number does not follow the page': ('19 1 SUMMARY', 10, '21 1 SUMMARY', False),
+            'number unchanged at one end, other text': ('19 1 SUMMARY', 10, '20 2 SUMMARY', False),
+            'number at different ends': ('19 SUMMARY', 10, 'SUMMARY 20', False),
+            'other margin': ('19 1 SUMMARY', 190, '20 1 SUMMARY', False),
+            'decimal section number': ('1.1 SUMMARY', 10, '1.2 SUMMARY', False)}
+        for name, (first, y, footer, ignored) in cases.items():
+            with self.subTest(name):
+                headings, issues, blocks = self.headings_of(
+                    [('New topic', None, 1, 150)],
+                    [(footer, 20, 10), ('New topic', 20, 150, 12), ('Body text', 20, 110)],
+                    first=first, first_y=y, native=True)
+                self.assertEqual(headings, ['# New topic'] if ignored else [])
+                self.assertEqual('heading_unresolved' in issues, not ignored)
+                self.assertTrue(blocks[0].startswith(footer))
+        # In the body the same line is a row, not a footer.
+        headings, _, _ = self.headings_of(
+            [('New topic', None, 1, 150)], [('20 1 SUMMARY', 20, 30), ('New topic', 20, 150, 12), ('Body', 20, 110)],
+            first='19 1 SUMMARY', first_y=30, native=True)
+        self.assertEqual(headings, [])
+
+    def test_unread_page_leaves_a_numbered_footer_in_the_order_check(self):
+        from knowflake_convert import headings
+        read, align = headings.extract_page, headings._aligned_slots
+
+        def damaged(document, index):
+            page = read(document, index)
+            if index == 2:
+                page.status, page.text, page.spans = 'failed', None, []
+            return page
+
+        def unread(textpage, page_box, text):
+            if text == 'Third page':
+                raise ValueError('unreadable character slot')
+            return align(textpage, page_box, text)
+
+        def unaligned(textpage, page_box, text):
+            return [None] * len(text) if text == 'Third page' else align(textpage, page_box, text)
+
+        self.source.write_bytes(outlined_pdf([('New topic', None, 1, 150)], [
+            line('19 1 SUMMARY', 20, 10),
+            ' '.join((line('20 1 SUMMARY', 20, 10), line('New topic', 20, 150, 12), line('Body text', 20, 110))),
+            line('Third page', 20, 160)]))
+        cases = {'read': (read, align), 'extraction failed': (damaged, align),
+                 'positions failed': (read, unread), 'positions not aligned': (read, unaligned)}
+        for name, (extract, slots) in cases.items():
+            self.output = self.root / name
+            with (self.subTest(name), self.observed_reviews(),
+                  self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+                  mock.patch.object(headings, 'extract_page', extract),
+                  mock.patch.object(headings, '_aligned_slots', slots)):
+                report = self.convert()
+                self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'],
+                                 ['# New topic'] if name == 'read' else [])
+                self.assertEqual('heading_unresolved' in report['pages'][1]['issues'], name != 'read')
+
+    def test_margin_line_that_runs_into_the_body_stays_in_the_order_check(self):
+        # PDFium joins a page number and the vertical label that starts above it into one native line.
+        def footer(text, x, label):
+            return f'{line(text, 70, 10)} BT /F1 10 Tf 0 1 -1 0 {x} 60 Tm ({label}) Tj ET'
+
+        cases = {  # margin text of both pages, x and text of the label, native line of page 2
+            'advancing number': ('1', '2', 80, 'CAUTION', '2 CAUTION'),
+            'other number': ('1', '3', 80, 'CAUTION', '3 CAUTION'),
+            'repeated line': ('Manual', 'Manual', 105, 'CAUTION', 'Manual CAUTION'),
+            'bare number': ('First', '2', 75.7, '015', '2015')}
+        for name, (first, second, x, label, native) in cases.items():
+            with self.subTest(name):
+                self.output = self.root / name
+                self.source.write_bytes(outlined_pdf([('Topic', None, 1, 145)], [
+                    footer(first, x, label),
+                    ' '.join((footer(second, x, label), line('Topic', 20, 145), line('After', 20, 120)))]))
+                with knowflake_convert.extract_pdf(self.source) as extraction:
+                    self.assertEqual(list(extraction)[1].text.splitlines(), [native, 'Topic', 'After'])
+                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+                      self.observed_reviews()):
+                    report = self.convert()
+                self.assertEqual(self.native_blocks(report), [('text', f'{native}\nTopic\nAfter')])
+                self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+
+    def test_two_line_heading_caps_depth_and_escapes_markdown(self):
+        entries: list[tuple[str, int | None, int | None, int | None]] = [
+            (f'Parent {n}', n - 1 if n else None, None, None) for n in range(6)]
+        entries.append(('Alpha [beta] & gamma #', 5, 1, 160))
+        content = ' '.join((line('Before heading', 20, 185), line('Alpha [beta] &', 20, 160, 12),
+                            line('gamma #', 20, 148, 12), line('After heading', 20, 110)))
+        self.source.write_bytes(outlined_pdf(entries, [line('First page', 20, 160), content]))
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        self.assertIn(r'###### Alpha \[beta\] \& gamma \#', document)
+        self.assertEqual(document.count('Alpha'), 1)
+        self.assertLess(document.index('Before heading'), document.index('Alpha'))
+        self.assertLess(document.index('gamma'), document.index('After heading'))
+
+    def test_heading_with_native_line_end_hyphen_has_no_control_character(self):
+        content = ' '.join((line('inter-', 20, 160, 12), line('national', 20, 148, 12),
+                            line('Body text', 20, 110)))
+        self.source.write_bytes(outlined_pdf([('inter-national', None, 1, 160)],
+                                             [line('First page', 20, 160), content]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertIn('inter\x02national', list(extraction)[1].text)
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_bytes()
+        self.assertEqual(review.call_count, 1)
+        headings = [b for b in report['pages'][1]['blocks'] if b['kind'] == 'heading']
+        self.assertEqual(len(headings), 1)
+        title = document[slice(*headings[0]['byte_range'])]
+        self.assertIn(b'inter-', title)
+        self.assertIn(b'national', title)
+        self.assertNotIn(b'\x02', document)
+
+    def test_running_header_bookmark_remains_plain_with_notice(self):
+        self.source.write_bytes(outlined_pdf([('Running title', None, 1, 190)],
+                                             [line('Running title', 20, 190),
+                                              ' '.join((line('Running title', 20, 190),
+                                                        line('Body text', 20, 140)))]))
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews() as review):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertEqual(review.call_count, 1)
+        self.assertNotIn('\n# Running title', document)
+        self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+        self.assertIn('bookmarked heading', document)
+        self.assertEqual(document.count('Running title'), 2)
+
+    def test_no_bookmark_does_not_invent_heading(self):
+        self.source.write_bytes(make_pdf([line('An unbookmarked title', 20, 160, 16)]))
+        with self.observed_reviews() as review:
+            self.convert()
+        self.assertEqual(review.call_count, 0)
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertIn('An unbookmarked title', document)
+        self.assertNotIn('\n# An unbookmarked title', document)
+
+    def test_bookmark_matching_only_ocr_does_not_create_heading(self):
+        from test_conversion_visual import controlled_lines, raster
+        from test_outline import outlined_pdf as add_outline
+
+        data = scanned_pdf(raster())
+        with mock.patch('test_outline.make_pdf', return_value=data):
+            self.source.write_bytes(add_outline([('Limit: -5 to +8 mm', None, 0, 130)]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertNotIn('Limit: -5 to +8 mm', next(extraction).text)
+        with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+              mock.patch.object(RapidOCR, '__call__', autospec=True,
+                                side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])),
+              self.observed_reviews()):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertIn('Limit:', document)
+        self.assertFalse(any(b['kind'] == 'heading' for b in report['pages'][0]['blocks']))
+
+    def test_bookmark_without_vertical_position_is_not_a_heading_and_readers_unchanged(self):
+        self.source.write_bytes(outlined_pdf([('Title without position', None, 0, None)],
+                                             [line('Title without position', 20, 160, 12)]))
+        before_inspection = inspect_pdf(self.source)
+        before_analysis = knowflake_convert.analyze_pdf(self.source)
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            before_text = [page.text for page in extraction]
+        with self.observed_reviews() as review:
+            self.convert()
+        self.assertEqual(review.call_count, 0)
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertIn('Title without position', document)
+        self.assertNotIn('\n# Title without position', document)
+        self.assertEqual(inspect_pdf(self.source), before_inspection)
+        self.assertEqual(knowflake_convert.analyze_pdf(self.source), before_analysis)
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertEqual([page.text for page in extraction], before_text)
+
+    def native_blocks(self, report, page=2):
+        document = (self.output / 'document.md').read_bytes()
+        return [(b['kind'], document[slice(*b['byte_range'])].decode())
+                for b in report['pages'][page - 1]['blocks'] if b['method'] == 'native']
+
+    def test_heading_is_split_from_its_accepted_block_only_at_its_own_position(self):
+        # One paragraph for LiteParse; the title's text also stands alone in the last line.
+        content = ' '.join(line(text, 20, y) for text, y in
+                           (('Before title', 160), ('Title', 148), ('After title', 136), ('Title', 60)))
+        self.source.write_bytes(outlined_pdf([('Title', None, 1, 148)], [line('First page', 20, 160), content]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(self.native_blocks(report), [('text', 'Before title'), ('heading', '# Title'),
+                                                      ('text', 'After title'), ('text', 'Title')])
+        self.assertEqual(report['pages'][1]['status'], 'text')
+
+    def test_word_of_a_printed_sentence_stored_as_its_own_native_line_is_not_a_heading(self):
+        content = ' '.join((line('The', 20, 140, 12), line('is ready', 110, 140, 12), line('Next line', 20, 100, 12),
+                            line('Interface', 51, 140, 12)))
+        self.source.write_bytes(outlined_pdf([('Interface', None, 1, 140)], [line('First page', 20, 160), content]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertIn('Interface', list(extraction)[1].text.splitlines())
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertFalse(any(kind == 'heading' for kind, _ in self.native_blocks(report)))
+        self.assertEqual(report['pages'][1]['issues'], ['heading_unresolved'])
+
+    def test_heading_is_split_from_its_reviewed_block(self):
+        from docling.datamodel.base_models import ConversionStatus
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+
+        content = ' '.join(line(text, 20, y) for text, y in
+                           (('Before title', 160), ('Title', 148), ('After title', 136)))
+        self.source.write_bytes(outlined_pdf([('Title', None, 1, 148)], [line('First page', 20, 160), content]))
+        opinion = DoclingDocument(name='review')
+        opinion.add_page(page_no=2, size=Size(width=200, height=200))
+        value = 'Before title Title After title'
+        opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+            page_no=2, charspan=(0, len(value)),
+            bbox=BoundingBox(l=18, b=132, r=120, t=172, coord_origin=CoordOrigin.BOTTOMLEFT)))
+        result = mock.Mock(status=ConversionStatus.SUCCESS, document=opinion)
+        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+              self.observed_reviews(),
+              mock.patch.object(DocumentConverter, 'convert', return_value=result)):
+            report = self.convert()
+        self.assertEqual(report['pages'][1]['second_pass'], 'resolved')
+        self.assertEqual(self.native_blocks(report),
+                         [('text', 'Before title'), ('heading', '# Title'), ('text', 'After title')])
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            native = list(extraction)[1].text.encode('utf-8')
+        ranges = [b['native_byte_ranges'] for b in report['pages'][1]['blocks'] if b['method'] == 'native']
+        self.assertEqual([b' '.join(native[slice(*r)] for r in block) for block in ranges],
+                         [b'Before title', b'Title', b'After title'])
+
+    def test_bookmark_title_in_a_verified_table_is_not_a_heading(self):
+        self.source.write_bytes(outlined_pdf([('Remark', None, 1, 155)], [line('Easy page', 20, 160), grid()]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual([kind for kind, _ in self.native_blocks(report)], ['table'])
+        self.assertEqual(report['pages'][1]['issues'], ['heading_unresolved'])
+
+    def test_missing_page_leaves_margin_title_unconfirmed(self):
+        # The unread page could repeat the title in its margin; a title in the page body needs no such evidence.
+        from knowflake_convert import conversion, headings
+        read = conversion.extract_page
+
+        def damaged(document, index, **kwargs):
+            page = read(document, index, **kwargs)
+            if index == 2:
+                page.status, page.text, page.spans = 'failed', None, []
+            return page
+
+        content = ' '.join((line('Margin title', 20, 190), line('Body title', 20, 120), line('Body text', 20, 80)))
+        self.source.write_bytes(outlined_pdf([('Margin title', None, 1, 190), ('Body title', None, 1, 120)],
+                                             [line('First page', 20, 160), content, line('Unread page', 20, 160)]))
+        with mock.patch.object(conversion, 'extract_page', damaged), mock.patch.object(headings, 'extract_page', damaged):
+            report = self.convert()
+        self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'], ['# Body title'])
+        self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+
+    def headings_of(self, entries, lines, *, first='First page', first_y=160, native=False, drawn='', edit=None):
+        """Headings and issues of page 2 with these printed lines, all of whose text must survive in output order."""
+        self.output = self.root / f'reading-{len(list(self.root.iterdir()))}'
+        self.source.write_bytes(outlined_pdf(entries, [line(first, 20, first_y),
+                                                       ' '.join([drawn, *(line(*printed) for printed in lines)])]))
+        if edit:
+            self.source.write_bytes(edit(self.source.read_bytes()))
+        first_pass = (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2])
+                      if native else contextlib.nullcontext())
+        with first_pass, self.observed_reviews() as review:
+            report = self.convert()
+        page = report['pages'][1]
+        self.assertEqual((review.call_count, page['second_pass']), (1, 'unresolved') if native else (0, 'not_needed'))
+        blocks = self.native_blocks(report)
+        self.assertEqual(sorted(' '.join(text.removeprefix('# ').removeprefix('## ') for _, text in blocks).split()),
+                         sorted(' '.join(printed[0] for printed in lines).split()))
+        return [text for kind, text in blocks if kind == 'heading'], page['issues'], [text for _, text in blocks]
+
+    def test_heading_beside_a_neighboring_column_stays_text(self):
+        entries = [('Model A:', None, 1, 170), ('Model B', None, 1, 155)]
+        interleaved = [('Model A:', 15, 170), ('500 watts', 15, 132), ('2 Model B', 110, 155, 12), ('700 watts', 110, 110)]
+        self.assertEqual(self.headings_of(entries, interleaved),
+                         (['# Model A:'], ['heading_unresolved'],
+                          ['# Model A:', '2 Model B', '500 watts', '700 watts']))
+        finished = [(text, x, y - drop) for x, drop, name, value in ((15, 0, 'Model A:', '500 watts'),
+                                                                    (110, 15, '2 Model B', '700 watts'))
+                    for text, y in ((name, 170), ('Rated power', 158), (value, 146))]
+        self.assertEqual(self.headings_of(entries, finished),
+                         (['# Model A:'], ['heading_unresolved'],
+                          ['# Model A:', 'Rated power\n500 watts', '2 Model B\nRated power\n700 watts']))
+
+    def test_value_never_falls_under_the_model_beside_it(self):
+        two = [('Model A:', None, 1, 170), ('Model B', None, 1, 155)]
+        one = [('Model A', None, 1, 145)]
+        frames = '10 100 85 80 re S 105 100 85 80 re S'
+
+        def cards(x, *shared):
+            return [('Model A:', 15, 170), ('2 Model B', 110, 155, 12), ('500 W', x, 132), ('700 W', 151, 110), *shared]
+
+        def side(x):
+            return [('Input', 15, 170), ('Model B:', 110, 170), ('Model A', 15, 145, 12), ('500 watts', 15, 100),
+                    ('700 W', x, 90)]
+
+        shared = ('All models require protection', 15, 70)
+        cases = {
+            'shared line below': (two, cards(62, shared), ''), 'framed': (two, cards(62, shared), frames),
+            'no shared line': (two, cards(62), ''), 'values under the labels': (two, cards(15, shared), ''),
+            'column right of the heading': (one, side(156), ''), 'framed column': (one, side(156), '105 65 87 120 re S'),
+            'column of equal left edges': (one, side(110), '')}
+        for name, (entries, lines, drawn) in cases.items():
+            for native in (False, True):
+                with self.subTest(name, native=native):
+                    headings, issues, blocks = self.headings_of(entries, lines, drawn=drawn, native=native)
+                    self.assertEqual(headings, ['# Model A:'] if entries is two else [])
+                    self.assertIn('heading_unresolved', issues)
+                    self.assertEqual(' '.join(blocks).removeprefix('# ').split(),
+                                     ' '.join(printed[0] for printed in lines).split())
+
+    def test_value_never_falls_under_the_model_beside_it_above_an_excluded_table(self):
+        cards = [('Model A:', 15, 170), ('2 Model B', 110, 155, 12), ('500 W', 62, 132), ('700 W', 151, 110),
+                 ('All models require protection', 15, 70)]
+        table = f"q 1 0 0 0.3 0 0 cm {grid(variant='missing_parent')} Q"
+        self.source.write_bytes(outlined_pdf([('Model A:', None, 1, 170), ('Model B', None, 1, 155)], [
+            line('First page', 20, 160), ' '.join([*(line(*printed) for printed in cards), table])]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        page = report['pages'][1]
+        self.assertEqual((review.call_count, page['second_pass']), (0, 'not_needed'))
+        self.assertIn('table_unresolved', page['issues'])
+        self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'], ['# Model A:'])
+        self.assertIn('heading_unresolved', page['issues'])
+
+    MODELS = [('CPU A', None, 1, 188), ('CPU B', None, 1, 118)]
+    BETWEEN = [('CPU A', 15, 188), ('Memory', 20, 166), ('100 KB', 120, 166), ('Inputs', 20, 146), ('14 pcs', 120, 146),
+               ('CPU B', 15, 118, 12),
+               ('Memory', 20, 86), ('150 KB', 120, 86), ('Inputs', 20, 66), ('24 pcs', 120, 66)]
+
+    @staticmethod
+    def rules(top, *, rows=2, columns=(15, 110, 185)):
+        """The lines of a drawn table with rows of 20 points."""
+        levels = [top - 20 * n for n in range(rows + 1)]
+        return ' '.join([f'{columns[0]} {y} m {columns[-1]} {y} l S' for y in levels]
+                        + [f'{x} {levels[-1]} m {x} {top} l S' for x in columns])
+
+    def fractional(self, data):
+        """A page width that PDFium rounds differently from pdfplumber."""
+        self.assertIn(b' [0 0 200 200] /', data)
+        return data.replace(b' [0 0 200 200] /', b'[0 0 200.1 200]/')
+
+    def test_title_between_two_drawn_tables_is_a_heading(self):
+        drawn = f'{self.rules(180)} {self.rules(100)}'
+        for edit in (None, self.fractional):
+            for native in (False, True):
+                with self.subTest(native=native, fractional=bool(edit)):
+                    headings, issues, blocks = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=native,
+                                                                edit=edit)
+                    self.assertEqual(headings, ['# CPU A', '# CPU B'])
+                    self.assertNotIn('heading_unresolved', issues)
+                    self.assertEqual('table_unresolved' in issues, not native)
+                    self.assertEqual(' '.join(blocks).split(),
+                                     '# CPU A Memory 100 KB Inputs 14 pcs # CPU B Memory 150 KB Inputs 24 pcs'.split())
+
+    def test_title_beside_text_outside_the_cells_above_and_below_it_stays_text(self):
+        above, below = self.BETWEEN[1:5], self.BETWEEN[6:]
+        title = self.BETWEEN[5]
+        right = [('300 W', 130, 86), ('400 W', 130, 66)]
+        cards = [('CPU A', 15, 166), ('CPU B', 115, 166), ('Power', 15, 146), ('500 W', 60, 146), ('Power', 115, 146),
+                 ('700 W', 155, 146)]
+        cases = {
+            'no lines': ([*above, title, *below], ''),
+            'table above, column text below': ([*above, title, *right], self.rules(180)),
+            'table below, column text beside it': (
+                [('Input', 130, 166), title, ('Memory', 20, 86), ('150', 70, 86), ('300 W', 130, 86), ('Inputs', 20, 66),
+                 ('24', 70, 66), ('400 W', 130, 66)], self.rules(100, columns=(15, 65, 105))),
+            'table beside the title': (
+                [('Memory', 115, 166), ('1', 170, 166), title, ('Inputs', 115, 86), ('2', 170, 86)],
+                self.rules(180, rows=6, columns=(110, 160, 190))),
+            'table below, not under the title': (
+                [('Memory', 115, 166), ('1', 170, 166), title, ('Inputs', 115, 86), ('2', 170, 86), ('Relays', 115, 66),
+                 ('3', 170, 66)], self.rules(100, columns=(110, 160, 190))),
+            'title in a cell': ([*above, title, *below], self.rules(180, rows=6)),
+            'two cards': (cards, f'{self.rules(180, columns=(10, 55, 100))} {self.rules(180, columns=(110, 150, 195))}'),
+            'two cards in one table': (cards, self.rules(180, columns=(10, 105, 195))),
+            'free text above, text in a hole of the grid below': (
+                [('Input', 15, 170), ('CPU C:', 110, 170), ('CPU B', 15, 145, 12), ('500 W', 15, 107), ('700 W', 116, 90),
+                 ('10 inputs', 15, 78)],
+                '10 64 88 61 re S 10 94 m 98 94 l S 10 34 180 30 re S 98 34 m 98 64 l S'),
+            'free text above, two grids 2 points apart below': (
+                [('CPU C:', 109, 170, 12), ('high power', 109, 158, 8), ('CPU B', 15, 145, 12),
+                 *((text, x, y) for y, row in ((104, ('Power', '500 W', 'Power', '700 W')), (73, ('Inputs', '10', 'Inputs', '14')))
+                   for text, x in zip(row, (15, 57, 109, 151), strict=True))],
+                ' '.join([f'{a} {y} m {b} {y} l S' for y in (120, 90, 60) for a, b in ((10, 97), (99, 190))]
+                         + [f'{x} 60 m {x} 120 l S' for x in (10, 52, 97, 99, 146, 190)])),
+            'table above, text in a hole of the grid below': (
+                [*above, title, ('500 W', 15, 87), ('700 W', 116, 70), ('10 inputs', 15, 58)],
+                self.rules(180) + ' 10 44 88 61 re S 10 74 m 98 74 l S 10 24 180 20 re S 98 24 m 98 44 l S'),
+            'text in a hole of the grid above, table below': (
+                [('Input', 15, 170), ('24 V', 116, 170), ('500 W', 15, 153), ('700 W', 116, 146), title, *below],
+                '10 165 180 20 re S 98 165 m 98 185 l S 10 135 88 30 re S 10 150 m 98 150 l S ' + self.rules(100))}
+        for name, (lines, drawn) in cases.items():
+            for native, edit in itertools.product((False, True), (None, self.fractional)):
+                if not drawn and not native:
+                    continue  # the page without lines needs a review anyway
+                with self.subTest(name, native=native, fractional=bool(edit)):
+                    entries = [('CPU B', None, 1, next(printed[2] for printed in lines if printed[0] == 'CPU B'))]
+                    headings, issues, blocks = self.headings_of(entries, lines, drawn=drawn, native=native, edit=edit)
+                    self.assertEqual(headings, [])
+                    self.assertIn('heading_unresolved', issues)
+                    self.assertEqual(sorted(' '.join(blocks).replace('|', ' ').split()),
+                                     sorted(' '.join(printed[0] for printed in lines).split()))
+
+    def test_drawn_tables_read_only_for_a_heading_are_reported_and_optional(self):
+        import pdfplumber
+        import pypdfium2
+        from pdfplumber.page import Page
+        drawn = f'{self.rules(180)} {self.rules(100)}'
+
+        def cropped(data):
+            document = pypdfium2.PdfDocument(data)
+            document[1].set_cropbox(0, 0, 199, 200)
+            document.save(target := io.BytesIO())
+            document.close()
+            return target.getvalue()
+
+        def engines():
+            report = json.loads((self.output / 'report.json').read_text(encoding='utf-8'))
+            return [page['engines'] for page in report['pages']][1], [engine['name'] for engine in report['engines']]
+
+        find = Page.find_tables
+        with mock.patch.object(Page, 'find_tables', autospec=True, side_effect=find) as found:
+            for native in (False, True):
+                found.reset_mock()
+                self.assertEqual(self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=native)[0],
+                                 ['# CPU A', '# CPU B'])
+                self.assertEqual(found.call_count, 1)
+            self.assertEqual(engines(), (['pdfium', 'pdfplumber', 'docling'],
+                                         ['pdfium', 'liteparse', 'pdfplumber', 'docling']))
+            found.reset_mock()
+            safe = [self.BETWEEN[0], *self.BETWEEN[6:]]  # nothing above it: no table needs to be read
+            self.assertEqual(self.headings_of(self.MODELS[:1], safe, drawn=drawn, native=True)[0], ['# CPU A'])
+            self.assertEqual((found.call_count, engines()), (0, (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling'])))
+        self.assertEqual(self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True, edit=cropped)[0], ['# CPU A'])
+        def malformed(data):  # the other page's box; pdfplumber fails on it again when it is closed
+            self.assertIn(b'/Rotate 0 ', data)
+            return data.replace(b'/Rotate 0 ', b'/ArtBox[] ', 1)
+
+        failures = {
+            'opening': (mock.patch.object(pdfplumber, 'open', side_effect=RuntimeError('damaged')), None),
+            'detection': (mock.patch.object(Page, 'find_tables', side_effect=RuntimeError('damaged')), None),
+            'pages and closing': (contextlib.nullcontext(), malformed)}
+        for name, (failure, edit) in failures.items():
+            with self.subTest(name), failure:
+                headings, issues, _ = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True, edit=edit)
+                self.assertEqual(headings, ['# CPU A'])
+                self.assertIn('heading_unresolved', issues)
+                self.assertEqual(engines(), (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling']))
+
+    def test_heading_that_interrupts_the_right_column_stays_text_on_accepted_pages(self):
+        # Read by columns, "Right start" belongs below the heading; read by rows, above it.
+        lines = [('Left start', 15, 170), ('Right start', 110, 170), ('Model B', 15, 145, 12), ('700 watts', 15, 100)]
+        self.assertEqual(self.headings_of([('Model B', None, 1, 145)], lines)[0], ['# Model B'])
+        headings, issues, blocks = self.headings_of([('Model B', None, 1, 145)], [*lines, ('Right end', 110, 90)])
+        self.assertEqual((headings, issues), ([], ['heading_unresolved']))
+        self.assertEqual(blocks, ['Left start', 'Right start', 'Model B', '700 watts', 'Right end'])
+
+    def test_heading_over_a_continued_left_column_is_unsafe_in_native_order(self):
+        lines = [('Model A:', 15, 170), ('Model B', 110, 155), ('500 watts', 15, 132), ('700 watts', 110, 110)]
+        headings, issues, _ = self.headings_of([('Model B', None, 1, 155)], lines, native=True)
+        self.assertEqual(headings, [])
+        self.assertIn('heading_unresolved', issues)
+        # Nor does a line across both columns tell whose value stands below it.
+        lines.insert(2, ('Both models share these limits today', 15, 143))
+        self.assertEqual(self.headings_of([('Model B', None, 1, 155)], lines, native=True)[0], [])
+
+    def test_centred_title_over_two_columns_stays_text(self):
+        # "Short" stands wholly left of the title and below it: it could belong to another section.
+        lines = [('Title', 88, 170), ('Short', 15, 145), ('Left column line is', 15, 133), ('Left end', 15, 121),
+                 ('Right col', 125, 140), ('is here', 125, 128), ('Right end', 125, 116)]
+        for native in (False, True):
+            with self.subTest(native=native):
+                headings, issues, _ = self.headings_of([('Title', None, 1, 170)], lines, native=native)
+                self.assertEqual(headings, [])
+                self.assertIn('heading_unresolved', issues)
+
+    def test_text_within_a_running_line_is_not_exempt(self):
+        footer = 'Manual' + ' ' * 40 + 'Edition'
+        for extra, expected in (([], ['# Title']), ([('Changed', 70, 10)], [])):
+            with self.subTest(extra=extra):
+                headings, _, _ = self.headings_of(
+                    [('Title', None, 1, 150)],
+                    [(footer, 20, 10), ('Before', 20, 175), *extra, ('Title', 20, 150), ('After', 20, 110)],
+                    first=footer, first_y=10, native=True)
+                self.assertEqual(headings, expected)
+
+    def test_heading_stays_text_inside_a_reviewed_block_in_another_order(self):
+        from docling.datamodel.base_models import ConversionStatus
+        from docling.document_converter import DocumentConverter
+        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
+        from docling_core.types.doc.common.reference import ProvenanceItem
+        from docling_core.types.doc.document import DoclingDocument
+        from docling_core.types.doc.labels import DocItemLabel
+
+        reversed_lines = [('Model B', 20, 135), ('Model A: 500 watts', 20, 149), ('700 watts', 20, 121)]
+        beside = [('Model A:', 15, 170), ('Model B', 110, 155, 12), ('500 W', 62, 132), ('700 W', 151, 110),
+                  ('All models require protection', 15, 70)]
+        for lines, box in ((reversed_lines, (18, 118, 125, 162)), (beside, (10, 60, 195, 185))):
+            with self.subTest(lines[0][0]):
+                self.output = self.root / lines[0][0]
+                self.source.write_bytes(outlined_pdf([('Model B', None, 1, lines[lines is beside][2])], [
+                    line('First page', 20, 160), ' '.join(line(*printed) for printed in lines)]))
+                opinion = DoclingDocument(name='review')
+                opinion.add_page(page_no=2, size=Size(width=200, height=200))
+                value = ' '.join(printed[0] for printed in lines)
+                left, bottom, right, top = box
+                opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
+                    page_no=2, charspan=(0, len(value)),
+                    bbox=BoundingBox(l=left, b=bottom, r=right, t=top, coord_origin=CoordOrigin.BOTTOMLEFT)))
+                result = mock.Mock(status=ConversionStatus.SUCCESS, document=opinion)
+                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
+                      self.observed_reviews(),
+                      mock.patch.object(DocumentConverter, 'convert', return_value=result)):
+                    report = self.convert()
+                self.assertEqual(self.native_blocks(report), [('text', value)])
+                page = report['pages'][1]
+                self.assertEqual((page['second_pass'], page['issues']), ('resolved', ['heading_unresolved']))
+
+    def test_heading_band_uses_baselines_inside_the_page(self):
+        cases = {  # title baseline and size, bookmark height, confirmed; the band is 33 below to 8 above
+            'far below': (94, 10, 135, False), 'just below': (101, 10, 135, False), 'lower end': (102, 10, 135, True),
+            'upper end': (143, 10, 135, True), 'just above': (144, 10, 135, False),
+            'target off the page': (187, 12, 220, False), 'target at the page edge': (170, 12, 200, True)}
+        for name, (y, size, target, confirmed) in cases.items():
+            with self.subTest(name):
+                headings, issues, _ = self.headings_of([('Title', None, 1, target)],
+                                                       [('Title', 20, y, size), ('After', 20, 60)])
+                self.assertEqual((headings, issues), (['# Title'], []) if confirmed else ([], ['heading_unresolved']))
+
+    def test_margin_uses_the_baseline(self):
+        # The page is 200 high: a baseline at 19 is in the bottom margin, one at 177 is not in the top margin.
+        for native in (False, True):
+            with self.subTest(native=native):
+                headings, issues, _ = self.headings_of([('Title', None, 1, 19)], [('Before', 20, 80), ('Title', 20, 19)],
+                                                       first='Title', first_y=19, native=native)
+                self.assertEqual(headings, [])
+                self.assertIn('heading_unresolved', issues)
+        headings, issues, _ = self.headings_of(
+            [('Title', None, 1, 115)], [('Title', 20, 115), ('Body', 20, 85), ('Continued', 20, 177)],
+            first='Continued', first_y=177, native=True)
+        self.assertEqual(headings, [])
+        self.assertIn('heading_unresolved', issues)
+
+    def test_number_stored_apart_from_its_title_is_not_dropped(self):
+        entries = [('1 Parent', None, 0, 160), ('Title', 0, 1, 135)]
+        for number in ('3.4', '1.2', '7'):  # another parent's, this parent's, a bare one
+            for x in (47, 120):
+                with self.subTest(number=number, x=x):
+                    headings, issues, _ = self.headings_of(
+                        entries, [(number, 20, 135), ('Body', 47, 95), ('Title', x, 135)], first='1 Parent')
+                    self.assertEqual((headings, issues), ([], ['heading_unresolved']))
+        for number, size, y in (('3.4', 28, 135), ('3.4', 36, 135), ('1.2', 24, 135), ('Code            3.4', 28, 135),
+                                ('7', 28, 10)):  # one baseline, another size; the last stands in the margin
+            for native in (False, True):
+                with self.subTest(number=number, size=size, native=native):
+                    headings, issues, _ = self.headings_of(
+                        [('1 Parent', None, 0, 160), ('Title', 0, 1, y)],
+                        [(number, 10, y, size), ('Body', 150, 95), ('Title', 150, y)], first='1 Parent', native=native)
+                    self.assertEqual(headings, [])
+                    self.assertIn('heading_unresolved', issues)
+        for number, expected in (('3.4', []), ('1.2', ['## 1.2 Title'])):  # stored together: one printed line
+            with self.subTest(number=number):
+                self.assertEqual(self.headings_of(entries, [(number, 20, 135), ('Title', 47, 135), ('Body', 47, 95)],
+                                                  first='1 Parent')[0], expected)
+
+    def test_notice_for_a_title_across_recognized_lines_of_one_region(self):
+        from test_conversion_visual import controlled_lines
+        from test_outline import outlined_pdf as add_outline
+
+        drawn = Image.new('RGB', (1200, 360), 'white')
+        for row in (40, 200):
+            ImageDraw.Draw(drawn).text((40, row), 'Printed', fill='black', font_size=74)
+        one = b'BT /F1 12 Tf 20 180 Td (Running header) Tj ET q 180 0 0 90 10 60 cm /Im1 Do Q'
+        two = b'BT /F1 12 Tf 20 180 Td (Running header) Tj ET q 90 0 0 60 10 110 cm /Im1 Do Q q 90 0 0 60 10 20 cm /Im1 Do Q'
+        cases = {  # page, title, lines read in each region, notice
+            'one region': (one, 'System Controls', ['System', 'Controls'], True),
+            'line-end hyphen': (one, 'inter-national', ['inter-', 'national'], True),
+            'not adjacent': (one, 'System Controls', ['Controls', 'System'], False),
+            'two regions': (two, 'Controls System', ['System', 'Controls'], False),
+            'native and recognized': (one, 'header System', ['System', 'Controls'], False)}
+        for name, (contents, title, read, notice) in cases.items():
+            with self.subTest(name):
+                self.output = self.root / name
+                with mock.patch('test_outline.make_pdf', return_value=scanned_pdf(drawn, contents)):
+                    self.source.write_bytes(add_outline([(title, None, 0, 130)]))
+                with (mock.patch.object(RapidOCR, '__init__', return_value=None),
+                      mock.patch.object(RapidOCR, '__call__', autospec=True, side_effect=controlled_lines(read)),
+                      self.observed_reviews()):
+                    page = self.convert(images=True)['pages'][0]
+                self.assertFalse(any(b['kind'] == 'heading' for b in page['blocks']))
+                self.assertEqual(page['issues'], ['heading_unresolved'] if notice else [])
 
     def test_failed_required_late_call_does_not_publish(self):
         from docling.document_converter import DocumentConverter

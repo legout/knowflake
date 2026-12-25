@@ -105,7 +105,7 @@ def _supported(document, number, native):
         inside = [i for i, s in enumerate(spans) if i not in claimed
                   and left - _SLACK <= (s["box"][0] + s["box"][2]) / 2 <= right + _SLACK
                   and bottom - _SLACK <= (s["box"][1] + s["box"][3]) / 2 <= top + _SLACK]
-        value = _native_words(text, [spans[i] for i in inside])
+        value = native_words(text, [spans[i] for i in inside])
         if not inside or not reads_as(value, _words(item.text)):
             return None  # the opinion's text is not the native text, in native order, at its position
         if len(_columns([spans[i] for i in inside])) != 1:
@@ -132,7 +132,7 @@ def reads_as(native, other):
     return len(other) in ends
 
 
-def _native_words(text, spans):
+def native_words(text, spans):
     """Native text of ``spans`` (in native order) with whitespace normalised; adjacent spans join directly."""
     out, end = [], None
     for s in spans:

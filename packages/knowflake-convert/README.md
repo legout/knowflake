@@ -342,6 +342,34 @@ Otherwise it shows the status, page counts and the pages with each issue;
 errors go to stderr. If the result cannot be printed after publication, the
 command exits 1 and the folder stays valid; read `report.json` instead.
 
+**Headings.** They come only from the PDF's bookmarks; a document without
+bookmarks gets none. A bookmark becomes a Markdown heading, at its own depth
+(at most six), when exactly one place near its target position consists of one
+or two complete lines of the page's native text equal to its title. The line
+may print a section number that the bookmark lacks (`9.10.1 Interface`); the
+heading keeps the printed line. It stays ordinary text if the number contradicts the
+parent's, if the line is a running header or footer, if two bookmarks claim it,
+if it was recognized by OCR, or if a section number stands before it on its
+printed line but is stored elsewhere in the page. This does not depend on the
+page's status, so a heading can stand above an unresolved table. On every page
+a heading is written only if everything printed above it comes before it in the
+reading copy and everything printed below it after it, if nothing stands beside
+it, if no text below it stands wholly left of it, and if no text stands wholly
+right of it both above and below (a neighboring column). It is no such column if
+all that text, above and below, stands in cells of drawn tables that reach over
+or under the title, so a title between two drawn tables is a heading; between
+tables without lines, or with other text to its upper right, it stays text.
+Titles on pages with real columns mostly stay text. Ignored in this comparison
+are only lines that stand wholly in the top or bottom margin: repeated lines,
+bare page numbers and lines that repeat except for a number at one end that
+advances with the page (`20 1 SUMMARY`, `22 1 SUMMARY`), the last only if the
+margins of every page could be read.
+
+`heading_unresolved` means that the page shows a bookmark's title that was not
+written as a heading. The text is kept, the page is `partial` and carries a
+notice. Until the next heading, its text then counts towards the previous
+section.
+
 **Second opinions in the report.** Each page has `second_pass_reasons`, what
 the first pass could not settle, and `second_pass`, what came of it:
 
