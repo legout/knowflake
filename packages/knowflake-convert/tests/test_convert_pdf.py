@@ -488,6 +488,51 @@ class ConvertPdfTests(unittest.TestCase):
                 for text in (text for row in rows for value in row for text in value.split('\n')):
                     self.assertIn(text, document)
 
+    def test_drawn_table_that_runs_on_past_its_outer_lines_is_kept_as_text(self):
+        """A row at a page break has no outer line, so no drawn cell: the grid ends before it (C4d 1)."""
+        from knowflake_convert import tables
+        rows, xs = [['Raw', 'Measured'], ['-10', '-9.93'], ['-8', '-7.95']], (15, 100, 190)
+        closed = lined_table(rows, 370, xs=xs)  # lines at 370, 354, 338 and 322
+
+        def columns(top, bottom):
+            return ' '.join(f'{x} {top} m {x} {bottom} l S' for x in xs)
+
+        cases = {
+            'open last row': (322, 306, line('-9', 20, 311, 8) + ' ' + line('-8.83', 105, 311, 8), False),
+            'open row above the header': (386, 370, line('Unit V', 20, 375, 8) + ' ' + line('Port 1', 105, 375, 8), False),
+            'open lines without text': (322, 306, '', True),
+            'paragraph at the closed grid': (370, 322, line('This paragraph follows directly.', 15, 314, 8), True),
+        }
+        for name, (top, bottom, text, kept) in cases.items():
+            content = ' '.join((closed, columns(370, 322), columns(top, bottom), text))
+            for native_order in (False, True):
+                with self.subTest(name=name, native_order=native_order):
+                    self.output = self.root / f'{name}-{native_order}'.replace(' ', '-')
+                    self.source.write_bytes(bold_pdf(content + (' ' + bold_table(BAD, 200) if native_order else '')))
+                    verified, verify = [], tables._verify
+
+                    def record(*args, verify=verify, verified=verified, **options):
+                        result = verify(*args, **options)
+                        verified.append(result and result['rows'])
+                        return result
+
+                    with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews():
+                        report = self.convert()
+                    self.assertIn(rows, verified)  # every other check passes
+                    written = []
+                    for path in sorted(self.output.glob('tables/*.csv')):
+                        with path.open(encoding='utf-8', newline='') as f:
+                            written.append(list(csv.reader(f)))
+                    self.assertEqual(written, [rows] if kept else [])
+                    page = report['pages'][0]
+                    if not kept:
+                        self.assertEqual(page['status'], 'partial')
+                        self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
+                        self.assertIn('table_unresolved', page['issues'])
+                        document = (self.output / 'document.md').read_text(encoding='utf-8')
+                        for value in (value for row in rows for value in row):
+                            self.assertIn(value, document)
+
     def test_table_complete_at_both_edges_is_kept(self):
         rows = [['Index', 'Object', 'Meaning of the value'], ['6080h', 'VAR', 'Highest motor speed\nUnit: rpm'],
                 ['6083h', 'VAR', 'Acceleration\nUnit: rpm/s'], ['6086h', 'VAR', 'Selection\n-1: S-curve']]  # ends at 276
