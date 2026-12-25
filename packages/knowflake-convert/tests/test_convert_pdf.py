@@ -1011,6 +1011,63 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertIn(b' [0 0 200 200] /', data)
         return data.replace(b' [0 0 200 200] /', b'[0 0 200.1 200]/')
 
+    def test_fractional_drawn_grid_preserves_cells_and_mapping(self):
+        import csv
+
+        import pdfplumber
+        import pypdfium2
+        from test_conversion_tables import ROWS
+
+        data = make_pdf([line('Easy page', 20, 160), grid()])
+        for fractional in (False, True):
+            with self.subTest(fractional=fractional):
+                self.output = self.root / str(fractional)
+                self.source.write_bytes(self.fractional(data) if fractional else data)
+                if fractional:
+                    with pypdfium2.PdfDocument(self.source) as pdf, pdfplumber.open(self.source) as plumber:
+                        self.assertNotEqual(pdf[1].get_width(), plumber.pages[1].width)
+                with self.observed_reviews() as review:
+                    report = self.convert()
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
+                with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+                    self.assertEqual(list(csv.reader(f)), ROWS)
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                table, = [item for item in mapping['items'] if item['kind'] == 'table']
+                self.assertEqual(table['path'], 'tables/0001.csv')
+                self.assertEqual(table['locations'], [{'pdf_page': 2}])
+                self.assertEqual(table['rows'], [{'row': 1, 'locations': [{'pdf_page': 2}]},
+                                                 {'row': 2, 'locations': [{'pdf_page': 2}]}])
+
+    def test_drawn_detection_engine_only_when_page_frame_is_usable(self):
+        from pdfplumber.page import Page
+
+        drawing = ' '.join([line('Circuit diagram', 20, 180),
+                            '15 95 175 75 re S 70 95 m 70 170 l S 15 145 m 190 145 l S'])
+        self.source.write_bytes(make_pdf([drawing]))
+        original_init, original_find = Page.__init__, Page.find_tables
+
+        def shifted(page, *args, **kwargs):
+            original_init(page, *args, **kwargs)
+            left, top, right, bottom = page.bbox
+            page.bbox = (left, top, right + 0.22, bottom)
+
+        for usable in (True, False):
+            with self.subTest(usable=usable):
+                self.output = self.root / str(usable)
+                patch = contextlib.nullcontext() if usable else mock.patch.object(Page, '__init__', shifted)
+                with (patch, mock.patch.object(Page, 'find_tables', autospec=True, side_effect=original_find) as find,
+                      self.observed_reviews() as review):
+                    report = self.convert()
+                self.assertEqual(find.call_count, int(usable))
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(('pdfplumber' in report['pages'][0]['engines'],
+                                  'pdfplumber' in [engine['name'] for engine in report['engines']]),
+                                 (usable, usable))
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+                self.assertFalse(list(self.output.glob('tables/*.csv')))
+
     def test_title_between_two_drawn_tables_is_a_heading(self):
         drawn = f'{self.rules(180)} {self.rules(100)}'
         for edit in (None, self.fractional):
