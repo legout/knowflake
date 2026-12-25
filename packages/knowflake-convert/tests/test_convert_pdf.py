@@ -1068,6 +1068,81 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
                 self.assertFalse(list(self.output.glob('tables/*.csv')))
 
+    def test_unproposed_drawn_tables_are_disputed(self):
+        layouts = {
+            'empty cell': ([('Name', 22, 150, 8), ('Meaning', 112, 150, 8),
+                            ('Gamma words', 22, 130, 8), ('Delta words', 112, 110, 8)],
+                           self.rules(160, rows=3, columns=(20, 110, 190))),
+            'merged side heading': ([('Power', 22, 130, 8), ('Input value is high', 72, 150, 8),
+                                     ('Output value is low', 72, 130, 8), ('Other value is mid', 72, 110, 8)],
+                                    self.rules(160, rows=3, columns=(70, 190)) + ' 20 100 50 60 re S'),
+        }
+        for name, (words, drawing) in layouts.items():
+            for fractional in (False, True):
+                with self.subTest(layout=name, fractional=fractional):
+                    self.output = self.root / f'{name}-{fractional}'
+                    data = make_pdf([' '.join([*(line(*word) for word in words), drawing])])
+                    self.source.write_bytes(self.fractional(data) if fractional else data)
+                    kinds = []
+
+                    def observe(pages):
+                        kinds.extend(block.kind for page in pages for block in page.blocks)
+                        return pages
+
+                    with self.transform_first_pass(observe), self.observed_reviews() as review:
+                        report = self.convert()
+                    self.assertTrue(kinds)
+                    self.assertNotIn('table', kinds)
+                    page = report['pages'][0]
+                    self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+                    self.assertEqual((report['status'], page['status'], page['second_pass'], review.call_count),
+                                     ('partial', 'partial', 'not_needed', 0))
+                    document = (self.output / 'document.md').read_bytes()
+                    self.assertTrue(any(b['kind'] == 'notice' and b'table' in document[slice(*b['byte_range'])].lower()
+                                        for b in page['blocks']))
+                    for text, *_ in words:
+                        self.assertIn(text.encode(), document)
+                    self.assertFalse(any(b['kind'] == 'table' for b in page['blocks']))
+                    mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                    self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
+                    self.assertFalse(list(self.output.glob('tables/*.csv')))
+
+    def test_nonzero_origin_does_not_use_drawn_detection(self):
+        from pdfplumber.page import Page
+
+        content = ' '.join((line('Circuit diagram', 30, 190),
+                            '25 105 175 75 re S 80 105 m 80 180 l S 25 155 m 200 155 l S'))
+        data = make_pdf([content])
+        self.assertIn(b' [0 0 200 200] /', data)
+        self.source.write_bytes(data.replace(b' [0 0 200 200] /', b' [10 10 210 210] /'))
+        find = Page.find_tables
+        with (mock.patch.object(Page, 'find_tables', autospec=True, side_effect=find) as found,
+              self.observed_reviews() as review):
+            report = self.convert()
+        self.assertEqual(found.call_count, 0)
+        self.assertEqual(review.call_count, 0)
+        self.assertNotIn('pdfplumber', report['pages'][0]['engines'])
+        self.assertNotIn('pdfplumber', [engine['name'] for engine in report['engines']])
+        self.assertIn('Circuit diagram', (self.output / 'document.md').read_text(encoding='utf-8'))
+        self.assertFalse(list(self.output.glob('tables/*.csv')))
+
+    def test_fractional_heading_and_table_share_drawn_detection(self):
+        from pdfplumber.page import Page
+
+        drawn = f'{self.rules(180)} {self.rules(100)}'
+        find = Page.find_tables
+        results = []
+        for fractional in (False, True):
+            with self.subTest(fractional=fractional):
+                with mock.patch.object(Page, 'find_tables', autospec=True, side_effect=find) as found:
+                    result = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn,
+                                              edit=self.fractional if fractional else None)
+                self.assertEqual(found.call_count, 1)
+                results.append(result)
+                self.assertEqual(result[0], ['# CPU A', '# CPU B'])
+                self.assertIn('table_unresolved', result[1])
+        self.assertEqual(results[0], results[1])
+
     def test_title_between_two_drawn_tables_is_a_heading(self):
         drawn = f'{self.rules(180)} {self.rules(100)}'
         for edit in (None, self.fractional):
