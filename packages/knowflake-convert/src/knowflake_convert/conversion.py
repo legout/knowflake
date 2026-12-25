@@ -28,7 +28,7 @@ from pathlib import Path
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .analysis import _clip, horizontal_lines
+from .analysis import _clip, drawn_lines
 from .extraction import extract_page
 from .headings import Headings
 from .inspection import (
@@ -639,15 +639,15 @@ def _columns(items):
 
 
 def _drawn_lines(document, index):
-    """The page's drawn horizontal lines; none when they cannot be read."""
+    """The page's drawn horizontal and vertical lines; none when they cannot be read."""
     try:
         page = document.get_page(index)
         try:
-            return horizontal_lines(page)
+            return drawn_lines(page)
         finally:
             page.close()
     except Exception:
-        return []
+        return [], []
 
 
 def _frame(native, parsed):

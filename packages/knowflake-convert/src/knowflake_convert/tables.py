@@ -88,7 +88,7 @@ def find_tables(parsed, frame, native, ruled, drawn):
     """(verified tables, reason if any proposed table is not verified else None). A verified table holds ``rows``
     (header first), its PDF ``box``, the native ``spans`` byte ranges, the LiteParse ``items`` it covers and its
     ``stretch`` of the native text, None unless it can replace that text whatever the rest of the page (C4d 2-3).
-    ``drawn()`` gives the page's ``horizontal_lines``; it is called at most once, and only for a verified table."""
+    ``drawn()`` gives the page's ``drawn_lines``; it is called at most once, and only for a verified table."""
     blocks = parsed.blocks or []
     spans = native.spans
     proposed = [b for b in blocks if b.kind == "table"]
@@ -140,12 +140,13 @@ def find_tables(parsed, frame, native, ruled, drawn):
         if covered != native_chars:
             tables[n] = None  # LiteParse does not account for exactly the table's native text
             continue
-        lines = sorted(drawn(), key=_level) if lines is None else lines
-        rules = _rules(table["box"], lines)
+        lines = [sorted(found, key=_level) for found in drawn()] if lines is None else lines
+        left, bottom, right, top = table["box"]
+        rules, columns = _rules((left, right), lines[0]), _rules((bottom, top), lines[1])
         if _ends_inside(table, rules):
             tables[n] = None  # two printed tables proposed as one: the lower rows have another header
-        elif n >= len(ruled) and _cut_off(table, rules, spans):
-            tables[n] = None  # LiteParse alone gives its extent, which leaves out text of the first or last row
+        elif _cut_off(table, rules, columns, spans, n < len(ruled)):
+            tables[n] = None  # text of its first or last printed row stands outside it
         elif not _alone(table, boxes[:n] + boxes[n + 1:], proposed, proposals, items):
             table["stretch"] = None
     return [t for t in tables if t], DISPUTE if None in tables else None
@@ -162,28 +163,28 @@ def _alone(table, others, blocks, boxes, items):
             and not any(_overlaps(box, boxes[own[0]]) for k, box in enumerate(boxes) if k != own[0]))
 
 
-def _rules(box, lines):
-    """[(height, left, right)], bottom up, of the drawn separators reaching over the whole width of ``box``. ``lines``
-    are sorted by height; blanks up to ``_STRIP`` belong to one separator, such as a thick line or the doubled borders
-    of adjacent cells."""
-    separators = []  # [bottom, top, lines]
-    for line in lines:
-        if line[1] <= box[0] or box[2] <= line[0]:
-            continue  # beside the table
-        if not separators or line[2] - separators[-1][1] > _STRIP:
-            separators.append([line[2], line[3], []])
-        separators[-1][1] = max(separators[-1][1], line[3])
-        separators[-1][2].append(line)
+def _rules(reach, lines):
+    """[(level, start, end)] of the drawn separators over the whole ``reach`` of a table: its row separators from
+    ``lines[0]`` with their height, left and right end, or its column separators from ``lines[1]`` with their x, lower
+    and upper end. ``lines`` are sorted by level; blanks up to ``_STRIP`` belong to one separator, such as a thick line
+    or the doubled borders of adjacent cells."""
+    separators = []  # [low edge, high edge]
+    for start, end, low, high in lines:
+        if start >= reach[1] or end <= reach[0]:
+            continue  # beside the table: it can only prolong a separator
+        if not separators or low - separators[-1][1] > _STRIP:
+            separators.append([low, high])
+        separators[-1][1] = max(separators[-1][1], high)
     rules = []
-    for bottom, top, parts in separators:
+    for low, high in separators:
         pieces = []
-        for start, end, *_ in sorted(parts):
+        for start, end, *_ in sorted(line for line in lines if line[2] <= high and low <= line[3]):
             if pieces and start <= pieces[-1][1] + _JOINT:
                 pieces[-1][1] = max(pieces[-1][1], end)
             else:
                 pieces.append([start, end])
-        rules += [((bottom + top) / 2, start, end) for start, end in pieces
-                  if start <= box[0] + 2 * _JOINT and end >= box[2] - _JOINT]
+        rules += [((low + high) / 2, start, end) for start, end in pieces
+                  if start <= reach[0] + 2 * _JOINT and end >= reach[1] - _JOINT]
     return rules
 
 
@@ -194,21 +195,26 @@ def _ends_inside(table, rules):
                for (upper, _), (_, lower) in itertools.pairwise(table["middles"]))
 
 
-def _cut_off(table, rules, spans):
-    """True when text outside the table may belong to its first or last row. With drawn lines between its rows a row
-    ends at the next line, over that line's width. Otherwise text no farther away than the table's own rows stand
-    apart may belong to it."""
+def _cut_off(table, rules, columns, spans, grid):
+    """True when text outside the table may belong to its first or last row. Where column lines run on past the table,
+    the row between them is open. A drawn ``grid`` else ends at its own lines. A table from LiteParse alone ends at
+    the next line over its width if lines part its rows; otherwise text no farther away than its own rows stand apart
+    may belong to it."""
     rows = table["middles"]
     (low, last), (first, high) = rows[-1], rows[0]
-    apart = max(upper - lower for (upper, _), (_, lower) in itertools.pairwise(rows))
-    left, _, right, _ = table["box"]
-    below, above = (low - apart, left, right), (high + apart, left, right)
-    if any(low < y < high for y, *_ in rules):
-        below = next((rule for rule in reversed(rules) if rule[0] < low), below)
-        above = next((rule for rule in rules if rule[0] > high), above)
+    left, bottom, right, top = table["box"]
+    columns = [(bottom, top), *((start, end) for x, start, end in columns if left - _JOINT <= x <= right + _JOINT)]
+    regions = [(min(start for start, _ in columns), last, left, right),
+               (first, max(end for _, end in columns), left, right)]
+    if not grid:
+        apart = max(upper - lower for (upper, _), (_, lower) in itertools.pairwise(rows))
+        below, above = (low - apart, left, right), (high + apart, left, right)
+        if any(low < y < high for y, *_ in rules):
+            below = next((rule for rule in reversed(rules) if rule[0] < low), below)
+            above = next((rule for rule in rules if rule[0] > high), above)
+        regions += [(below[0], last, *below[1:]), (first, *above)]
     return any(start < box[2] and box[0] < end and bottom <= _centre(box)[1] <= top and not _overlaps(box, table["box"])
-               for bottom, top, start, end in ((below[0], last, *below[1:]), (first, *above))
-               for box in (span["box"] for span in spans))
+               for bottom, top, start, end in regions for box in (span["box"] for span in spans))
 
 
 def _level(line):

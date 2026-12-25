@@ -15,7 +15,7 @@ Today a page gives up all its tables as soon as one table, or the reading order 
 
 A table is kept, whatever happens to the rest of its page, if **all** of these hold:
 
-1. It passes every existing check on its own: rectangular grid, no merged or empty cell, all text inside exactly one cell, the parsers agree, proven header. No check is relaxed. *Clarified 2026-12-25:* a table is complete only if no text of its last or first row stands outside it.
+1. It passes every existing check on its own: rectangular grid, no merged or empty cell, all text inside exactly one cell, the parsers agree, proven header. No check is relaxed. *Clarified 2026-12-25:* a table is complete only if no text of its last or first row stands outside it, also where its column lines run on past its outer row lines and text stands between them.
 2. It overlaps no other proposed table.
 3. Its text is one unbroken stretch of the native page text. If other text of the page lies in between, it is not kept.
 4. **New:** the first header cell contains a letter, and no bare number occurs twice in the header row. This stops a first data row such as "9 | 7 | 5 | 3 | 1" from becoming a header. It applies to all tables, also on accepted pages.
@@ -53,7 +53,7 @@ First pass without Docling and OCR on main `217fe5b`, rules 1 to 4:
 | B01, German, 100 pages | 1 | 2 |
 | M07, B04, Q01, Q05, Q08 | 0 | 0 |
 
-**Measured on 2026-12-25 with the implementation**, rules 1 to 5 and the clarification of rule 1: M03 288, M05 73, M06 58, M14 61, M09 32, M10 5, B01 1, the others 0; 518 tables together. Nineteen tables counted in the prototype ended inside their last printed cell (M09 6, M14 13) and are text now. One overlap each in M03, M14 and B01 (rule 2) and M10 page 237 (rule 5) make up the rest of the difference.
+**Measured on 2026-12-25 with the implementation**, rules 1 to 5 and the clarification of rule 1: M03 288, M05 71, M06 55, M14 61, M09 32, M10 5, B01 1, the others 0; 513 tables together. Nineteen tables counted in the prototype ended inside their last printed cell (M09 6, M14 13), and five drawn tables at a page break lacked their last printed row (M05 2, M06 3); all are text now. One overlap each in M03, M14 and B01 (rule 2) and M10 page 237 (rule 5) make up the rest of the difference.
 
 Rule 4 rejects four tables here, one of them written today (M05 page 148, first row "Speed 1: | 0 | PWM 1: | 0"). The headers and first rows were read for plausibility; the cells were **not** yet compared with the printed pages. Most remaining drawn tables have merged or empty cells and stay text.
 
