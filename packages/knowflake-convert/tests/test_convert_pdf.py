@@ -97,6 +97,93 @@ class ConvertPdfTests(unittest.TestCase):
         with mock.patch.object(LiteParse, 'parse_batches', wrapped):
             yield
 
+    def test_clear_grid_with_surrounding_text_needs_no_review(self):
+        content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
+        self.source.write_bytes(make_pdf([content]))
+        with self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 0)
+        self.assertEqual(report['pages'][0]['second_pass'], 'not_needed')
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
+
+    def test_table_survives_unaccounted_text_after_first_pass(self):
+        self.source.write_bytes(make_pdf([grid() + ' ' + line('After table', 20, 70)]))
+
+        def omit_after(pages):
+            page, = pages
+            blocks = [dataclasses.replace(block, text_item_indices=[i for i in block.text_item_indices
+                      if page.text_items[i].text != 'After table']) for block in page.blocks]
+            return [dataclasses.replace(page, blocks=blocks)]
+
+        with self.transform_first_pass(omit_after), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 1)
+        self.assertIn('page_unaccounted', report['pages'][0]['second_pass_reasons'])
+        self.assertEqual(report['pages'][0]['second_pass'], 'unresolved')
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
+        self.assertIn(b'After table', (self.output / 'document.md').read_bytes())
+
+    def test_table_survives_an_inconclusive_reading_order_review(self):
+        content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
+        self.source.write_bytes(make_pdf([content]))
+
+        def conflict(pages):
+            page, = pages
+            items = list(page.text_items)
+            before = next(item for item in items if item.text == 'Before table')
+            after = next(i for i, item in enumerate(items) if item.text == 'After table')
+            items[after] = dataclasses.replace(items[after], y=before.y)
+            return [dataclasses.replace(page, text_items=items)]
+
+        with self.transform_first_pass(conflict), self.observed_reviews() as review:
+            report = self.convert()
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(review.call_args.kwargs['page_range'], (1, 1))
+        page = report['pages'][0]
+        self.assertEqual(page['second_pass'], 'unresolved')
+        self.assertIn('reading_order_conflict', page['second_pass_reasons'])
+        document = (self.output / 'document.md').read_bytes()
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
+        self.assertLess(document.index(b'Before table'), document.index(b'| Code'))
+        self.assertLess(document.index(b'| Code'), document.index(b'After table'))
+        for block in page['blocks']:
+            self.assertTrue(document[slice(*block['byte_range'])].decode('utf-8'))
+        for item in mapping['items']:
+            if item['kind'] == 'text':
+                self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
+
+    def test_numeric_first_row_or_repeated_header_number_is_not_a_table(self):
+        cases = {
+            'numeric': [['9', '7', '5', '3', '1'], ['8', '6', '4', '2', '0'],
+                        ['7', '5', '3', '1', '9']],
+            'repeated number': [['Speed 1:', '0', 'PWM 1:', '0'], ['Fast', '2', 'Pulse', '3'],
+                                ['Slow', '4', 'Level', '5']],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name=name):
+                self.output = self.root / name
+                columns = [15 + 175 * n / len(rows[0]) for n in range(len(rows[0]) + 1)]
+                rules = [f'{columns[0]} {y} m {columns[-1]} {y} l S' for y in (170, 145, 120, 95)]
+                rules += [f'{x} 95 m {x} 170 l S' for x in columns]
+                cells = [line(value, columns[i] + 2, y, 7) for row, y in zip(rows, (155, 130, 105), strict=True)
+                         for i, value in enumerate(row)]
+                self.source.write_bytes(make_pdf([' '.join(rules + cells)]))
+                with self.observed_reviews() as review:
+                    report = self.convert()
+                document = (self.output / 'document.md').read_bytes()
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertEqual(review.call_count, 0)
+                self.assertEqual(report['pages'][0]['status'], 'partial')
+                self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+                self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
+                self.assertFalse(list(self.output.glob('tables/*.csv')))
+                for value in {value for row in rows for value in row}:
+                    self.assertIn(value.encode(), document)
+                self.assertTrue(any(block['kind'] == 'notice' for block in report['pages'][0]['blocks']))
+
     def test_long_document_first_pass_covers_last_pages(self):
         self.source.write_bytes(make_pdf([line(f'Page {n:04d} text', 20, 160) for n in range(1, 1002)]))
         with self.observed_reviews() as review:
