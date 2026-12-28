@@ -209,10 +209,9 @@ class ConvertCliTests(unittest.TestCase):
                 result = self.cli('--json', inject='no_models', env=env)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 report = json.loads(result.stdout)
-                self.assertEqual(report['status'], 'partial')
+                self.assertEqual((report['schema_version'], report['status']), (1, 'partial'))
                 page = report['pages'][2]
-                self.assertEqual(page['status'], 'partial')
-                self.assertIn('structure_unresolved', page['issues'])
+                self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved']))
                 document = (self.output / 'document.md').read_bytes()
                 self.assertIn(b'layout structure is unresolved; text follows native order', document)
                 values = [b'CPU 200 kB', b'Last lower text', b'Right upper', b'Right lower']

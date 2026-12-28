@@ -11,6 +11,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import signal
 import tempfile
 import unittest
@@ -25,7 +26,7 @@ from rapidocr import RapidOCR
 from rapidocr.utils.output import RapidOCROutput
 from test_conversion import line, make_pdf, outlined_pdf, with_annotation, without_models
 from test_conversion_tables import grid
-from test_conversion_visual import scanned_pdf
+from test_conversion_visual import controlled_lines, raster, scanned_pdf
 
 
 GOOD = [['Code', 'Value', 'Remark'], ['001', '-5', 'tea'], ['002', '+8', 'milk']]
@@ -80,6 +81,23 @@ def lined_table(rows, top, across=True, down=False, xs=(15, 60, 100, 190)):
     rules = [f'{xs[0]} {y} m {xs[-1]} {y} l S' for y in ys] if across else []
     rules += [f'{x} {ys[0]} m {x} {ys[-1]} l S' for x in xs] if down else []
     return ' '.join(['0.5 w', *rules, *cells])
+
+
+def unreadable_page(data, number):
+    """Redefine one ``make_pdf`` page (1-based) with a zero-width CropBox in an incremental update: PDFium cannot read
+    its text (Spec 0004 R2), so the converter meets a failed native page."""
+    previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+    size = re.search(rb'/Size (\d+)', data).group(1)
+    number = 6 + 2 * (number - 1)  # make_pdf numbers page i's content 5 + 2i and its page object 6 + 2i
+    match = re.search(rb'\n%d 0 obj\n(.*?)\nendobj' % number, data, re.DOTALL)
+    assert match is not None
+    out = bytearray(data)
+    offset = len(out)
+    out.extend(b'%d 0 obj\n' % number + match.group(1)[:-2] + b' /CropBox [20 0 20 200] >>\nendobj\n')
+    xref = len(out)
+    out.extend(b'xref\n%d 1\n%010d 00000 n \n' % (number, offset))
+    out.extend(b'trailer\n<< /Size %s /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n' % (size, previous, xref))
+    return bytes(out)
 
 
 class ConvertPdfTests(unittest.TestCase):
@@ -1117,6 +1135,67 @@ class ConvertPdfTests(unittest.TestCase):
     def test_public_success_persists_report_and_utf8_mapping(self):
         self.assertFalse(self.output.exists())
         self.assert_published(self.convert())
+
+    def test_report_pages_carry_coverage_engines_issues_and_blocks_only(self):
+        """Spec 0006 R6 C5: no review field; each page's engines list only the engines that ran."""
+        conflict = ' '.join((line('CPU 200 kB', 20, 160), line('Last lower text', 20, 130),
+                             line('Right upper', 110, 160), line('Right lower', 110, 130)))
+        digital = self.source
+        digital.write_bytes(unreadable_page(make_pdf([line('Easy page', 20, 160), conflict, '',
+                                                      line('Unreadable page', 20, 160)]), 4))
+        scanned = self.root / 'scanned.pdf'
+        scanned.write_bytes(scanned_pdf(raster()))
+        kinds = [  # document, pdf_page, status, method, issues, engines
+            (digital, 1, 'text', 'native', [], ['pdfium', 'liteparse']),
+            (digital, 2, 'partial', 'native', ['structure_unresolved'], ['pdfium', 'liteparse']),
+            (digital, 3, 'blank', 'native', [], ['pdfium']),
+            (digital, 4, 'failed', 'unknown', ['native_text_unavailable'], ['pdfium']),
+            (scanned, 1, 'partial', 'mixed', ['visual_content_omitted'], ['pdfium', 'liteparse', 'rapidocr'])]
+        folders, reports = {}, {}
+        for source in (digital, scanned):  # the digital pages need no OCR; the scan reads its two lines
+            self.source = source
+            self.output = folders[source] = self.root / source.stem
+            with mock.patch.object(RapidOCR, '__call__', controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])):
+                reports[source] = self.convert()
+        for source, number, status, method, issues, engines in kinds:
+            with self.subTest(pdf_page=f'{source.stem}:{number}'):
+                page = reports[source]['pages'][number - 1]
+                self.assertEqual((page['pdf_page'], page['status'], page['method'], page['issues'], page['engines']),
+                                 (number, status, method, issues, engines))
+                mapping = json.loads((folders[source] / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertEqual(mapping['coverage']['pages'][number - 1],
+                                 {'pdf_page': number, 'status': status, 'method': method, 'issues': issues})
+                self.assertEqual(set(page), {'pdf_page', 'status', 'method', 'engines', 'issues', 'blocks'})
+                for block in page['blocks']:
+                    self.assertEqual(set(block), {'kind', 'method', 'byte_range', 'box', 'native_byte_ranges'})
+        for report in reports.values():
+            self.assertEqual(report['schema_version'], 1)
+            self.assertEqual(set(report), {'schema_version', 'kind', 'status', 'source_sha256', 'page_count',
+                                           'engines', 'pages', 'assets'})
+            self.assertNotIn('docling', [engine['name'] for engine in report['engines']])
+            self.assertTrue(all('docling' not in page['engines'] for page in report['pages']))
+            self.assertEqual(report['status'], 'partial')
+        self.assertEqual([engine['name'] for engine in reports[scanned]['engines']],
+                         ['pdfium', 'liteparse', 'rapidocr'])
+        document = (folders[digital] / 'document.md').read_bytes()
+        self.assertEqual(document.count(b'<!-- pdf_page:'), 4)
+        self.assertNotIn(b'Unreadable page', document)  # nothing is invented for a failed page
+        self.assertIn(b'*Conversion notice (PDF page 4): native text could not be read; no text is given.*', document)
+        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+                      document)
+
+    def test_second_opinion_leaves_no_error_code_nor_staging_parameter(self):
+        """Spec 0006 R6 C3 and C6, and the interface note on #97: ``stage_pdf`` loses ``artifacts_path``."""
+        import inspect
+
+        from knowflake_convert import conversion, inspection
+        for code in ('docling_unavailable', 'docling_failed'):
+            with self.subTest(code=code):
+                self.assertNotIn(code, inspection.REMEDIES)
+                with self.assertRaises(KeyError):
+                    inspection.InspectionError(code)
+        self.assertNotIn('docling', ' '.join(inspection.REMEDIES.values()).lower())
+        self.assertNotIn('artifacts_path', inspect.signature(conversion.stage_pdf).parameters)
 
     def test_partial_graphic_is_published_as_a_gap(self):
         image = Image.new('RGB', (1200, 360), 'white')
