@@ -137,7 +137,7 @@ State on 2026-12-26, `main` at `09edb705d0d92e51306f5c573436cd3e0fbd32b9`.
 
 **Next:**
 
-1. Cleanup, authorized by the owner on 2026-12-26: [#93](https://github.com/legout/knowflake/issues/93) retire `analyze` (done), [#94](https://github.com/legout/knowflake/issues/94) simplify conversion, [#95](https://github.com/legout/knowflake/issues/95) preflight publication and keep fatal causes. Lanes and dispatch: the foreman. Stop before each merge.
+1. Cleanup, authorized by the owner on 2026-12-26: [#93](https://github.com/legout/knowflake/issues/93) retire `analyze` (done), [#94](https://github.com/legout/knowflake/issues/94) simplify conversion (done), [#95](https://github.com/legout/knowflake/issues/95) preflight publication and keep fatal causes. Lanes and dispatch: the foreman. Stop before each merge.
 2. [#97](https://github.com/legout/knowflake/issues/97) removes the Docling second opinion (Spec 0006 R6; depends on #94). Acceptance is a full M03 run without any model: 782 headings, 288 tables, 1,376 `partial` pages, wall time and peak RSS against #51. Merge is the owner's.
 3. [#98](https://github.com/legout/knowflake/issues/98) probes table and order proposers for a native-text-proven tier (spike). Spec 0006 R7 only after the owner reads its note.
 4. [#92](https://github.com/legout/knowflake/issues/92): visible notice for private-use characters, authorized 2026-12-26.

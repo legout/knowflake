@@ -10,7 +10,6 @@ import contextlib
 import copy
 import csv
 import ctypes
-import functools
 import hashlib
 import io
 import itertools
@@ -28,8 +27,8 @@ from pathlib import Path
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .extraction import extract_page
-from .geometry import _clip, drawn_lines
+from .extraction import LINE_HYPHEN, extract_page
+from .geometry import _clip, _union, drawn_lines
 from .headings import Headings
 from .inspection import (
     _FORM_DEPTH,
@@ -38,7 +37,7 @@ from .inspection import (
     _read_snapshot,
     _words,
 )
-from .review import LINE_HYPHEN, Reviewer, native_words, reads_as
+from .review import Reviewer, native_words, reads_as
 from .tables import DISPUTE, FRAME_SLACK, RuledTables, _tabular, find_tables
 from .visual import CONFLICT, Recognizer, no_visuals, read_visuals
 
@@ -369,7 +368,6 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
     if "ocr_native_conflict" in visuals.issues:
         reasons.add(CONFLICT)
 
-    @functools.cache
     def grids():
         """[(box, cell boxes)] of the page's drawn tables, only to place a heading; none when they cannot be read."""
         if inventory is not None and not inventory[3]:
@@ -428,10 +426,9 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
                 pieces.append((start, s["box"]))
             elif start == inside[start]["stretch"][0]:
                 pieces.append((None, inside[start]["box"]))
-        titles = [(b, [s["byte_range"][0] for line in b["place"] for s in _native_spans(native, *line)])
-                  for b in headings.placed(index)]
-        written = headings.in_order(index, native, pieces, {
-            start: b for b, starts in titles if inside.keys().isdisjoint(starts) for start in starts}, grids)
+        written = headings.in_order(index, native, pieces, _placed_as(
+            (b, starts) for b, starts in _title_starts(headings.placed(index), native)
+            if inside.keys().isdisjoint(starts)), grids)
         cuts = [(b["place"][0][0], b["place"][-1][1], b, None) for b in {id(b): b for b in written.values()}.values()]
         cuts = sorted(cuts + [(*t["stretch"], None, t) for t in kept], key=lambda cut: cut[0])
         raw, end = text.encode("utf-8"), 0
@@ -669,12 +666,6 @@ def _pdf_box(item, frame):
     return None if box is None else list(box)
 
 
-def _union(boxes):
-    if not boxes or None in boxes:
-        return None
-    return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
-
-
 def _heading(b, native, number, writer):
     """The confirmed bookmark's own native lines as one Markdown line."""
     b["written"] = True
@@ -695,15 +686,21 @@ def _runs(groups, heading_of):
         yield run[0][0], [part for _, _, part in run]
 
 
+def _placed_as(found):
+    """{piece key: bookmark} from (bookmark, the keys of the pieces that make up its heading)."""
+    return {key: b for b, keys in found for key in keys}
+
+
+def _title_starts(placed, native):
+    """(bookmark, first byte of each native span of its lines)."""
+    return ((b, [s["byte_range"][0] for line in b["place"] for s in _native_spans(native, *line)]) for b in placed)
+
+
 def _in_opinion(placed, opinion, native):
     """{first byte of a native span: bookmark} for the headings that lie whole and unbroken in one opinion block."""
     at = {span[0]: (n, k) for n, (_, _, spans) in enumerate(opinion) for k, span in enumerate(spans)}
-    written = {}
-    for b in placed:
-        members = [s["byte_range"][0] for line in b["place"] for s in _native_spans(native, *line)]
-        if _unbroken([at.get(start) for start in members]):
-            written.update(dict.fromkeys(members, b))
-    return written
+    return _placed_as((b, starts) for b, starts in _title_starts(placed, native)
+                      if _unbroken([at.get(start) for start in starts]))
 
 
 def _in_structure(placed, structure, items, native, frame):
@@ -714,7 +711,7 @@ def _in_structure(placed, structure, items, native, frame):
     at = {id(item): (n, k) for n, (_, groups) in enumerate(structure)
           for k, item in enumerate(itertools.chain.from_iterable(groups or ()))}
     rows = sorted(((box[1] + box[3]) / 2, k, box) for k, item in enumerate(items) if (box := _pdf_box(item, frame)))
-    raw, written = native.text.encode("utf-8"), {}
+    raw, found = native.text.encode("utf-8"), []
     for b in placed:
         members = {}
         for line in b["place"]:
@@ -725,8 +722,8 @@ def _in_structure(placed, structure, items, native, frame):
         title = "".join(raw[slice(*line)].decode("utf-8") for line in b["place"]).replace(LINE_HYPHEN, "-")
         if (_unbroken([at.get(id(item)) for item in members])
                 and "".join("".join(item.text for item in members).split()) == "".join(title.split())):
-            written.update((id(item), b) for item in members)
-    return written
+            found.append((b, [id(item) for item in members]))
+    return _placed_as(found)
 
 
 def _unbroken(places):

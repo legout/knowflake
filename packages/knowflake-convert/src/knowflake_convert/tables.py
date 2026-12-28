@@ -11,6 +11,7 @@ import io
 import itertools
 import re
 
+from .geometry import _union
 from .inspection import InspectionError, _words
 
 DISPUTE = "table_structure_unresolved"
@@ -40,6 +41,7 @@ class RuledTables:
         without detection where its page box is not usable. The last page's answer is kept, not read again."""
         if self.last[0] == index:
             return self.last[1]
+        self.last = index, None  # a page that cannot be read is not tried again
         if self.pdf is None:
             try:
                 import pdfplumber
@@ -53,8 +55,7 @@ class RuledTables:
         try:
             if (any(abs(a - b) > FRAME_SLACK for a, b in zip(page.bbox, page_box, strict=True))
                     or page_box[0] != 0 or page_box[1] != 0):
-                self.last = index, None  # another page frame: no checkable ruled evidence, not a veto
-                return None
+                return None  # another page frame: no checkable ruled evidence, not a veto
             height = page_box[3]
 
             def box(cell):
@@ -374,12 +375,6 @@ def _cell_box(cell, frame):
 
 def _block_box(block, frame):
     return None if block.bbox is None else _item_box(block.bbox, frame)
-
-
-def _union(boxes):
-    if not boxes or None in boxes:
-        return None
-    return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
 
 
 def _centre(b):

@@ -25,7 +25,10 @@ def _zone(line, page_box):
 
 
 def _union(boxes):
-    return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+    """The box around all ``boxes``; None when there is none or one of them is unknown."""
+    if not boxes or None in boxes:
+        return None
+    return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
 
 
 def _page_box(page):

@@ -9,9 +9,9 @@ returned opinion is evidence to check against PDFium's positioned native text, n
 import io
 from importlib.metadata import version
 
+from .extraction import LINE_HYPHEN
 from .inspection import InspectionError, _words
 
-LINE_HYPHEN = "\x02"  # PDFium's one character for a hyphen and the line break after it
 _SLACK = 1.0  # points a native span centre may sit outside the opinion's box
 _LAYOUT_MODEL = "docling-project/docling-layout-heron"
 _TABLE_MODEL = "docling-project/docling-models:model_artifacts/tableformer/accurate"
