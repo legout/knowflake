@@ -138,7 +138,7 @@ State on 2026-12-28, `main` at `b354a35a2854370a63f24f28ed92833bdec3253f` plus t
 **Next:**
 
 1. Cleanup, authorized by the owner on 2026-12-26: [#93](https://github.com/legout/knowflake/issues/93) retire `analyze` (done), [#94](https://github.com/legout/knowflake/issues/94) simplify conversion (done), [#95](https://github.com/legout/knowflake/issues/95) preflight publication and keep fatal causes (done). Lanes and dispatch: the foreman. Stop before each merge.
-2. [#97](https://github.com/legout/knowflake/issues/97) removed the Docling second opinion ([Spec 0006 R6](specs/2026-12-26-0006-r6-no-second-opinion.md), done): merged as [PR #102](https://github.com/legout/knowflake/pull/102), and its full M03 run passed with 46 min, 1.47 GB peak, 782 headings, 288 tables and 1,376 `partial` pages.
+2. [#97](https://github.com/legout/knowflake/issues/97) removed the Docling second opinion ([Spec 0006 R6](specs/2026-12-26-0006-r6-no-second-opinion.md), done): merged as [PR #102](https://github.com/legout/knowflake/pull/102), and its full M03 run passed with 46 min, 1.51 GB peak, 782 headings, 288 tables and 1,376 `partial` pages.
 3. [#92](https://github.com/legout/knowflake/issues/92) (done): pages with private-use characters say so and are `partial`.
 4. **Next:** [#98](https://github.com/legout/knowflake/issues/98) probes table and order proposers for a native-text-proven tier (spike). Spec 0006 R7 only after the owner reads its note.
 5. Phase 2 of [#58](https://github.com/legout/knowflake/issues/58); a converter release is a separate owner gate.
