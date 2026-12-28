@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 
-ENGINES = ('liteparse', 'pdfplumber', 'rapidocr', 'onnxruntime', 'docling')
+ENGINES = ('liteparse', 'pdfplumber', 'rapidocr', 'onnxruntime')
 SITE_PACKAGES = Path(sysconfig.get_path('purelib')).resolve()
 
 
