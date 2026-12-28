@@ -14,10 +14,9 @@ from typing import NamedTuple
 
 import pypdfium2.raw as pdfium_c
 
-from .extraction import _aligned_slots, extract_page
+from .extraction import LINE_HYPHEN, _aligned_slots, extract_page
 from .geometry import _NUMBERED, _PREFIXED, _union, _zone
 from .inspection import _SAME_LINE, _read_outline, _words
-from .review import LINE_HYPHEN
 
 _LINE = re.compile(r"[^\r\n\x02]*\x02|[^\r\n\x02]+")  # a line-end hyphen belongs to the line it ends
 _NUMBER = re.compile(r"\d+(?:\.\d+)*\.?")

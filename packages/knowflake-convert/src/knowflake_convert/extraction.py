@@ -13,6 +13,8 @@ import pypdfium2.raw as pdfium_c
 from .geometry import _clip, _page_box
 from .inspection import InspectionError, _open_document, _read_outline, _read_snapshot
 
+LINE_HYPHEN = "\x02"  # PDFium's one character for a hyphen and the line break after it
+
 
 def extract_pdf(path, *, pages=None, characters=False):
     """Open one snapshot of a local PDF as a forward-only context yielding selected pages in physical order."""

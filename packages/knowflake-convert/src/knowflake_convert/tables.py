@@ -11,6 +11,7 @@ import io
 import itertools
 import re
 
+from .geometry import _union
 from .inspection import InspectionError, _words
 
 DISPUTE = "table_structure_unresolved"
@@ -26,7 +27,7 @@ class RuledTables:
     """pdfplumber's ruled-table candidates, opened lazily once per conversion over the same snapshot bytes."""
 
     def __init__(self, data):
-        self.data, self.pdf, self.last = data, None, (None, None)
+        self.data, self.pdf, self.last, self.kept = data, None, (None, None), (None, None)
 
     @property
     def engine(self):
@@ -40,6 +41,7 @@ class RuledTables:
         without detection where its page box is not usable. The last page's answer is kept, not read again."""
         if self.last[0] == index:
             return self.last[1]
+        self.last = index, None  # a page that cannot be read is not tried again
         if self.pdf is None:
             try:
                 import pdfplumber
@@ -53,8 +55,7 @@ class RuledTables:
         try:
             if (any(abs(a - b) > FRAME_SLACK for a, b in zip(page.bbox, page_box, strict=True))
                     or page_box[0] != 0 or page_box[1] != 0):
-                self.last = index, None  # another page frame: no checkable ruled evidence, not a veto
-                return None
+                return None  # another page frame: no checkable ruled evidence, not a veto
             height = page_box[3]
 
             def box(cell):
@@ -66,6 +67,12 @@ class RuledTables:
         finally:
             page.page_obj.contents = contents
             page.close()  # release the page's decoded objects
+
+    def grids(self, index, found, spans):
+        """[(box, cell boxes)] of the ``found`` candidates of page ``index`` that hold text, built once per page."""
+        if self.kept[0] != index:
+            self.kept = index, [(c[-1], [x for r in c[0] for x in r if x]) for c in found if _tabular(c, spans)]
+        return self.kept[1]
 
     def close(self):
         if self.pdf is not None:
@@ -374,12 +381,6 @@ def _cell_box(cell, frame):
 
 def _block_box(block, frame):
     return None if block.bbox is None else _item_box(block.bbox, frame)
-
-
-def _union(boxes):
-    if not boxes or None in boxes:
-        return None
-    return [min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)]
 
 
 def _centre(b):
