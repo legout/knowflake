@@ -133,9 +133,11 @@ State on 2026-12-26, `main` at `09edb705d0d92e51306f5c573436cd3e0fbd32b9`.
 
 **Converter review 2026-12-26.** Byte ranges, escaping, CSV, the R5 table logic, heading matching, per-page memory and the validation before publication hold against the spec. The complexity is architectural: two design generations in one package (the Spec 0004 `inspect`/`analyze`/`extract` tools and the 0006 `convert` pipeline), three ordering paths per page with the heading placement written three times, and a Docling second opinion that costs 57 % of the run for 11 pages. Three operational holes: publication depends on an exclusive rename that is checked only after the whole run, a fatal conversion keeps no cause, and `inspect` echoes stray arguments.
 
+**`analyze` retired ([#93](https://github.com/legout/knowflake/issues/93)).** `knowflake-convert analyze` and `analyze_pdf` are removed ([Spec 0004 R4](specs/2026-12-19-0004-pdf-structure-and-layout.md)); `inspect`, `extract` and `convert` are unchanged.
+
 **Next:**
 
-1. Cleanup, authorized by the owner on 2026-12-26: [#93](https://github.com/legout/knowflake/issues/93) retire `analyze`, [#94](https://github.com/legout/knowflake/issues/94) simplify conversion, [#95](https://github.com/legout/knowflake/issues/95) preflight publication and keep fatal causes. Lanes and dispatch: the foreman. Stop before each merge.
+1. Cleanup, authorized by the owner on 2026-12-26: [#93](https://github.com/legout/knowflake/issues/93) retire `analyze` (done), [#94](https://github.com/legout/knowflake/issues/94) simplify conversion, [#95](https://github.com/legout/knowflake/issues/95) preflight publication and keep fatal causes. Lanes and dispatch: the foreman. Stop before each merge.
 2. [#97](https://github.com/legout/knowflake/issues/97) removes the Docling second opinion (Spec 0006 R6; depends on #94). Acceptance is a full M03 run without any model: 782 headings, 288 tables, 1,376 `partial` pages, wall time and peak RSS against #51. Merge is the owner's.
 3. [#98](https://github.com/legout/knowflake/issues/98) probes table and order proposers for a native-text-proven tier (spike). Spec 0006 R7 only after the owner reads its note.
 4. [#92](https://github.com/legout/knowflake/issues/92): visible notice for private-use characters, authorized 2026-12-26.

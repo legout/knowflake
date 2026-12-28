@@ -1,5 +1,7 @@
 # 0004 · Analyse PDF structure and layout without choosing a parser
 
+**R4 · Retired · owner decision 2026-12-26 ([#93](https://github.com/legout/knowflake/issues/93)).** The `analyze` command and `analyze_pdf` are removed from the unreleased converter; nothing outside the package used them. `inspect` and `extract` are unchanged. The geometry and heading-number helpers that extraction and conversion share stay, in `knowflake_convert/geometry.py`. The text below is history and no longer a contract for the package.
+
 **R2 · Owner-approved amendment to R1 on 2026-12-19.** Only L2, L5, A2 and A6 change. [PDFium probe](https://github.com/legout/knowflake/issues/31#issuecomment-7871088915): a valid inherited Letter page and a malformed inherited media box can produce identical geometry. Analysis reports effective geometry, not validation of the PDF page tree. No schema change.
 
 ## Outcome
