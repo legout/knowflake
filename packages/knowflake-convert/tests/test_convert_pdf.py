@@ -2,19 +2,23 @@
 
 import contextlib
 import csv
+import ctypes
 import dataclasses
+import errno
 import hashlib
 import io
 import itertools
 import json
+import logging
 import signal
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import knowflake_convert
-from knowflake_convert import InspectionError, inspect_pdf
+from knowflake_convert import InspectionError, conversion, inspect_pdf
 from PIL import Image, ImageDraw
 from rapidocr import RapidOCR
 from rapidocr.utils.output import RapidOCROutput
@@ -1120,6 +1124,69 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertEqual((target / 'keep').read_bytes(), b'unchanged')
                 if kind == 'file':
                     self.assertEqual(target.read_bytes(), b'unchanged')
+
+    def test_missing_exclusive_rename_fails_before_any_conversion(self):
+        def failing(number):
+            def rename(*_args):
+                ctypes.set_errno(number)
+                return -1
+            return SimpleNamespace(renameat2=rename, renamex_np=rename)
+
+        folder = self.root / 'folder'
+        folder.mkdir()
+        original = self.source.read_bytes()
+        libcs = {errno.errorcode[n]: failing(n) for n in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP)}
+        for case, libc in {**libcs, 'symbol missing': SimpleNamespace()}.items():
+            with self.subTest(case=case):
+                primitive = SimpleNamespace(CDLL=lambda *a, _libc=libc, **k: _libc, get_errno=ctypes.get_errno)
+                with (mock.patch.object(conversion, 'ctypes', primitive),
+                      mock.patch.object(conversion, 'stage_pdf', wraps=conversion.stage_pdf) as stage,
+                      self.assertRaises(InspectionError) as caught):
+                    knowflake_convert.convert_pdf(self.source, output=folder / 'reading')
+                self.assertEqual(caught.exception.code, 'output_unavailable')
+                stage.assert_not_called()
+                self.assertEqual(list(folder.iterdir()), [])
+                self.assertEqual(self.source.read_bytes(), original)
+
+    def test_fatal_conversion_keeps_its_cause_in_one_debug_record(self):
+        from liteparse import LiteParse
+        from liteparse.types import ParseError
+        from rapidocr.inference_engine.onnxruntime import ONNXRuntimeError
+
+        def inconsistent(_source, staging, **_kwargs):
+            for name in ('document.md', 'mapping.json', 'report.json'):
+                (staging / name).write_bytes(b'not JSON')
+
+        image = Image.new('RGB', (1200, 360), 'white')
+        ImageDraw.Draw(image).rectangle((100, 100, 500, 250), fill='black')
+        scan = scanned_pdf(image)
+        cases = {
+            'parser error': (None, ParseError, [mock.patch.object(
+                LiteParse, 'parse_batches', side_effect=ParseError('PRIVATE excerpt'))]),
+            'backend error': (None, RuntimeError, [mock.patch.object(
+                LiteParse, 'parse_batches', side_effect=RuntimeError('PRIVATE excerpt'))]),
+            'inconsistent output': (None, json.JSONDecodeError, [mock.patch.object(
+                conversion, 'stage_pdf', side_effect=inconsistent)]),
+            'recognition error': (scan, ONNXRuntimeError, [
+                mock.patch.object(RapidOCR, '__init__', return_value=None),
+                mock.patch.object(RapidOCR, '__call__', side_effect=ONNXRuntimeError('PRIVATE excerpt'))]),
+        }
+        logger = logging.getLogger('knowflake_convert')
+        for case, (data, cause, patches) in cases.items():
+            with self.subTest(case=case), contextlib.ExitStack() as stack:
+                if data:
+                    self.source.write_bytes(data)
+                for patch in patches:
+                    stack.enter_context(patch)
+                with self.assertLogs(logger, 'DEBUG') as logs, self.assertRaises(InspectionError) as caught:
+                    self.convert()
+                self.assertEqual(caught.exception.code, 'conversion_failed')
+                [record] = logs.records
+                self.assertEqual(record.levelno, logging.DEBUG)
+                assert record.exc_info is not None
+                self.assertIs(record.exc_info[0], cause)
+                self.assertFalse(self.output.exists())
+        self.assertEqual((logger.level, logger.handlers), (logging.NOTSET, []))
 
     def test_invalid_source_and_attachment_leave_destination_available_for_retry(self):
         original = self.source.read_bytes()

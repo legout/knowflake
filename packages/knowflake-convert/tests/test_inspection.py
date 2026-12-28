@@ -188,6 +188,10 @@ class InspectionTests(unittest.TestCase):
         self.check_error(Path(__file__).parent / 'fixtures' / 'password.pdf', 'password_required')
         run = self.cli('inspect', '--not-an-option')
         self.assertEqual(run.returncode, 2)
+        run = self.cli('inspect', self.pdf(make_pdf([TEXT])), 'PRIVATE_EXTRA.pdf')
+        self.assertEqual((run.returncode, run.stdout), (2, ''))
+        self.assertIn('unrecognized or invalid arguments', run.stderr)
+        self.assertNotIn('PRIVATE_EXTRA', run.stderr)
         retired = self.cli('analyze', self.pdf(make_pdf([TEXT])))
         self.assertEqual((retired.returncode, retired.stdout), (2, ''))
 

@@ -10,6 +10,7 @@ import contextlib
 import copy
 import csv
 import ctypes
+import errno
 import hashlib
 import io
 import itertools
@@ -49,6 +50,7 @@ _LINE_START = re.compile(r"[#>+=-]")
 _ORDERED = re.compile(r"\d+(?=[.)](?:\s|$))")  # digits of an ordered-list marker, not of a decimal value
 _ENGINE_LOGGERS = ("docling", "docling_core", "docling_ibm_models", "docling_parse", "pdfminer", "pdfplumber")
 _SILENT = logging.NullHandler()
+_LOG = logging.getLogger("knowflake_convert")  # causes hold paths and text: DEBUG only, no handler or level
 
 
 def convert_pdf(source, *, output, images=False):
@@ -70,7 +72,10 @@ def convert_pdf(source, *, output, images=False):
         with tempfile.TemporaryDirectory(prefix=".knowflake-convert-", dir=target.parent,
                                          ignore_cleanup_errors=True) as private:
             staging = Path(private) / "output"  # its own folder: published with ordinary permissions
-            staging.mkdir()
+            # Fail before the long run where the file system or libc cannot publish: rename a probe into place.
+            probe = Path(private) / "probe"
+            probe.mkdir()
+            _publish(probe, staging)
             # Read here, not from Docling's settings: those are fixed at import and turn "" into the current directory.
             stage_pdf(source, staging, artifacts_path=os.environ.get("DOCLING_ARTIFACTS_PATH") or None, images=images)
             report = _validated(staging)
@@ -81,6 +86,7 @@ def convert_pdf(source, *, output, images=False):
     except OSError:
         raise InspectionError("output_unavailable") from None
     except Exception:
+        _LOG.debug("conversion_failed", exc_info=True)
         raise InspectionError("conversion_failed") from None
 
 
@@ -135,9 +141,13 @@ def _publish(staging, target):
     libc = ctypes.CDLL(None, use_errno=True)
     old, new = os.fsencode(staging), os.fsencode(target)
     if sys.platform == "darwin":
-        failed = libc.renamex_np(old, new, 4)  # RENAME_EXCL
+        name, args = "renamex_np", (old, new, 4)  # RENAME_EXCL
     else:
-        failed = libc.renameat2(-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+        name, args = "renameat2", (-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    rename = getattr(libc, name, None)
+    if rename is None:  # e.g. glibc before 2.28
+        raise OSError(errno.ENOSYS, "not published")
+    failed = rename(*args)
     if failed:  # also where the filesystem has no exclusive rename: refuse rather than risk replacing
         raise OSError(ctypes.get_errno(), "not published")
 
@@ -162,6 +172,7 @@ def stage_pdf(source, staging_directory, *, artifacts_path=None, images=False):
                 path.rmdir() if path.is_dir() else path.unlink(missing_ok=True)
         if isinstance(error, (InspectionError, KeyboardInterrupt, SystemExit)):
             raise
+        _LOG.debug("conversion_failed", exc_info=True)
         raise InspectionError("conversion_failed") from None
     finally:
         with contextlib.suppress(Exception):  # it reads the pages again; what was needed of them is already read
@@ -194,6 +205,7 @@ def _stage(data, staging, created, reviewer, ruled, recognizer, images):
                         pages.append(_convert_page(document, index, parsed, inventory[index],
                                                    headings, writer, reviewer, ruled, recognizer, images))
             except ParseError:
+                _LOG.debug("conversion_failed", exc_info=True)
                 raise InspectionError("conversion_failed") from None
     finally:
         document.close()
