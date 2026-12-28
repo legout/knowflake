@@ -7,7 +7,6 @@ import hashlib
 import html
 import importlib
 import importlib.util
-import inspect
 import json
 import re
 import tempfile
@@ -135,58 +134,14 @@ class DigitalConversionTests(unittest.TestCase):
         self.stage = self.root / 'stage'
         self.stage.mkdir()
 
-    def convert(self, review_result=None):
+    def convert(self):
         # An internal staging seam only, not a proposed public API. The builder
         # may change this single adapter if its staging operation has another name.
         self.assertIsNotNone(importlib.util.find_spec('knowflake_convert.conversion'),
                              'digital staging operation is not implemented')
         module = importlib.import_module('knowflake_convert.conversion')
-        if review_result is None:
+        with without_models():  # Spec 0006 R6: no page may need the second-opinion packages
             return module.stage_pdf(self.source, self.stage)
-        from docling.document_converter import DocumentConverter
-        models = self.root / 'models'
-        models.mkdir(exist_ok=True)
-        convert_mock = (mock.patch.object(DocumentConverter, 'convert', autospec=True, side_effect=review_result)
-                        if callable(review_result) else
-                        mock.patch.object(DocumentConverter, 'convert', return_value=review_result))
-        with (mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None), convert_mock):
-            return module.stage_pdf(self.source, self.stage, artifacts_path=models)
-
-    def inconclusive_column_opinion(self):
-        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
-        from docling.datamodel.base_models import ConversionStatus, InputFormat
-        from docling.datamodel.document import ConversionResult, InputDocument
-        from docling_core.types.doc.base import Size
-        from docling_core.types.doc.document import DoclingDocument
-
-        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
-        opinion = DoclingDocument(name='inconclusive')
-        opinion.add_page(page_no=2, size=Size(width=200, height=200))
-        return ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
-
-    def inconclusive_page_opinions(self, *pages):
-        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
-        from docling.datamodel.base_models import ConversionStatus, InputFormat
-        from docling.datamodel.document import ConversionResult, InputDocument
-        from docling.document_converter import DocumentConverter
-        from docling_core.types.doc.base import Size
-        from docling_core.types.doc.document import DoclingDocument
-
-        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
-        signature = inspect.signature(DocumentConverter.convert)
-
-        def inconclusive(converter, *args, **kwargs):
-            parameters = signature.bind(converter, *args, **kwargs)
-            parameters.apply_defaults()
-            start, end = parameters.arguments['page_range']
-            self.assertLessEqual(start, end)
-            self.assertTrue(set(range(start, end + 1)).issubset(pages))
-            opinion = DoclingDocument(name='inconclusive')
-            for page in range(start, end + 1):
-                opinion.add_page(page_no=page, size=Size(width=200, height=200))
-            return ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
-
-        return inconclusive
 
     def outputs(self):
         document = (self.stage / 'document.md').read_bytes()
@@ -229,13 +184,11 @@ class DigitalConversionTests(unittest.TestCase):
                                        ('before heading', 'left top', 'left bottom', 'right top', 'right bottom', 'repeat')), 1):
             for value in values:
                 self.assertIn(value, native[page - 1])
-        # The second page has competing column orders, so review may be inconclusive.
-        opinion = self.inconclusive_column_opinion()
         with mock.patch('socket.create_connection', side_effect=AssertionError('network forbidden')):
             LiteParse = importlib.import_module('liteparse').LiteParse
             batches = list(LiteParse(ocr_enabled=False, quiet=True).parse_batches(data, batch_size=1))
             self.assertEqual([p.page_num for b in batches for p in b.result.pages], [1, 2])
-            self.convert(opinion)
+            self.convert()
         document, mapping, report = self.outputs()
         text = document.decode('utf-8')
         self.assertNotIn('\r', text)
@@ -256,26 +209,28 @@ class DigitalConversionTests(unittest.TestCase):
         self.assertIn('tag', text)
         # The body preceding the real heading cannot belong to that heading.
         self.assertLess(text.index('before heading'), text.rindex('2 Later'))
+        # Stored row by row; LiteParse's block reads the page column by column, and that verified order is written.
         positions = [text.index(s) for s in ('left top', 'left bottom', 'right top', 'right bottom')]
-        if positions != sorted(positions):
-            self.assertTrue(any(p['status'] in ('partial', 'unknown', 'failed')
-                                for p in mapping['coverage']['pages'] if p['pdf_page'] == 2))
-            self.assertNotEqual(report['status'], 'ok')
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual([p['status'] for p in mapping['coverage']['pages']], ['text', 'text'])
+        self.assertEqual(report['status'], 'ok')
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_supplementary_unicode_byte_slice(self):
         data = unicode_pdf(r'BT /F2 12 Tf 20 140 Td (A\201B) Tj ET')
         self.assertIn('A😀B', self.source_text(data)[0])
         self.source.write_bytes(data)
-        self.convert(self.inconclusive_page_opinions(1))
-        document, mapping, _ = self.outputs()
+        self.convert()
+        document, mapping, report = self.outputs()
+        page = report['pages'][0]
+        self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved']))  # a code block
+        self.assertIn(b'layout structure is unresolved; text follows native order', document)
         self.assert_occurrence(document, mapping, 'A😀B', 1)
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_replacing_path_does_not_mix_source_revisions(self):
         data = digital_pdf()
         self.source.write_bytes(data)
-        opinion = self.inconclusive_column_opinion()
         replacement = self.root / 'replacement.pdf'
         replacement.write_bytes(make_pdf([line('different replacement', 20, 150)]))
         original = pypdfium2.PdfDocument.__init__
@@ -287,7 +242,7 @@ class DigitalConversionTests(unittest.TestCase):
 
         with mock.patch.object(pypdfium2.PdfDocument, '__init__', replace_then_open):
             try:
-                self.convert(opinion)
+                self.convert()
             except InspectionError as error:
                 self.assertEqual(error.code, 'source_changed')
             else:
@@ -474,7 +429,8 @@ class DigitalConversionTests(unittest.TestCase):
         LiteParse = importlib.import_module('liteparse').LiteParse
         self.source.write_bytes(digital_pdf())
         original = LiteParse.parse_batches
-        for fault in ('missing', 'duplicate', 'cap'):
+        for fault, statuses in (('missing', ['text', 'partial']), ('duplicate', ['partial', 'partial']),
+                                ('cap', ['partial', 'partial'])):  # a capped parser returns no blocks at all
             with self.subTest(fault=fault):
                 for path in self.stage.iterdir():
                     path.unlink()
@@ -492,15 +448,18 @@ class DigitalConversionTests(unittest.TestCase):
                         elif _fault == 'duplicate':
                             pages = [dataclasses.replace(p, page_num=1) if p.page_num == 2 else p for p in pages]
                         yield dataclasses.replace(batch, result=dataclasses.replace(batch.result, pages=pages))
-                opinion = self.inconclusive_page_opinions(*((2,) if fault == 'missing' else (1, 2)))
                 with mock.patch.object(LiteParse, 'parse_batches', damaged):
-                    try:
-                        self.convert(opinion)
-                    except InspectionError:
-                        self.assertTrue(observed, 'fault did not reach LiteParse')
-                        continue
+                    self.convert()
                 self.assertTrue(observed, 'fault did not reach LiteParse')
-                _, mapping, report = self.outputs()
-                self.assertNotEqual(report['status'], 'ok')
-                self.assertTrue(any(p['status'] in ('partial', 'unknown', 'failed')
-                                    for p in mapping['coverage']['pages']))
+                document, mapping, report = self.outputs()
+                self.assertEqual(report['status'], 'partial')
+                self.assertEqual([p['status'] for p in report['pages']], statuses)
+                self.assertEqual([p['status'] for p in mapping['coverage']['pages']], statuses)
+                self.assertEqual([p['issues'] for p in report['pages']],
+                                 [[] if status == 'text' else ['structure_unresolved'] for status in statuses])
+                self.assertIn(b'layout structure is unresolved; text follows native order', document)
+                text = document.decode('utf-8')
+                for value in ('Ma\u00df: 10 \u00b5m', 'before heading', 'left top', 'left bottom', 'right top',
+                              'right bottom'):
+                    self.assertEqual(text.count(value), 1, value)
+                self.assertEqual(text.count('repeat'), 2)
