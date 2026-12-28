@@ -38,7 +38,7 @@ from .inspection import (
     _read_snapshot,
     _words,
 )
-from .review import Reviewer, native_words, reads_as
+from .review import Reviewer, native_words
 from .tables import DISPUTE, FRAME_SLACK, RuledTables, find_tables
 from .visual import CONFLICT, Recognizer, no_visuals, read_visuals
 
@@ -616,6 +616,18 @@ def _structure(parsed, text, places, tables=()):
             return None, "reading_order_conflict"  # LiteParse and the measured columns disagree
         result.append((block, groups))
     return result, None
+
+
+def reads_as(native, other):
+    """True when ``other`` is the native words; only at a native line-end hyphen may it join the line parts."""
+    if native == other:
+        return True
+    first, *rest = native.split(LINE_HYPHEN)
+    ends = {len(first)} if other.startswith(first) else set()  # where in ``other`` the parts so far can end
+    for part in rest:
+        starts = {end + len(joint) for end in ends for joint in ("", "-", "- ") if other.startswith(joint, end)}
+        ends = {start + len(part) for start in starts if other.startswith(part, start)}
+    return len(other) in ends
 
 
 def _joined(items, text, places):

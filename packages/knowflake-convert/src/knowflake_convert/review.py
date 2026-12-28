@@ -9,7 +9,6 @@ returned opinion is evidence to check against PDFium's positioned native text, n
 import io
 from importlib.metadata import version
 
-from .extraction import LINE_HYPHEN
 from .inspection import InspectionError, _words
 
 _SLACK = 1.0  # points a native span centre may sit outside the opinion's box
@@ -106,6 +105,7 @@ def _supported(document, number, native):
                   and left - _SLACK <= (s["box"][0] + s["box"][2]) / 2 <= right + _SLACK
                   and bottom - _SLACK <= (s["box"][1] + s["box"][3]) / 2 <= top + _SLACK]
         value = native_words(text, [spans[i] for i in inside])
+        from .conversion import reads_as
         if not inside or not reads_as(value, _words(item.text)):
             return None  # the opinion's text is not the native text, in native order, at its position
         if len(_columns([spans[i] for i in inside])) != 1:
@@ -118,18 +118,6 @@ def _supported(document, number, native):
     if len(claimed) != len(spans) or not result or not _column_order(placed):
         return None  # unaccounted native text, or an order that is not one column at a time, top-down
     return result
-
-
-def reads_as(native, other):
-    """True when ``other`` is the native words; only at a native line-end hyphen may it join the line parts."""
-    if native == other:
-        return True
-    first, *rest = native.split(LINE_HYPHEN)
-    ends = {len(first)} if other.startswith(first) else set()  # where in ``other`` the parts so far can end
-    for part in rest:
-        starts = {end + len(joint) for end in ends for joint in ("", "-", "- ") if other.startswith(joint, end)}
-        ends = {start + len(part) for start in starts if other.startswith(part, start)}
-    return len(other) in ends
 
 
 def native_words(text, spans):
