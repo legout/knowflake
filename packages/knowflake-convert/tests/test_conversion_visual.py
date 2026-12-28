@@ -448,6 +448,9 @@ class VisualConversionTests(unittest.TestCase):
              [[0, 0, 80, 100], [0, 0, 80, 100], [40, 0, 120, 100], [80, 0, 160, 100], [199.75, 0, 200, 100]]),
             ('forms', nested_image_pdf('q 100 0 0 100 10 20 cm /Fm Do Q', crop=(30, 40, 130, 140), rotation=270,
                                        **form), [[30, 40, 50, 60]]),
+            # x -> .001x in the form, then x -> .001x + 100 on the page: tiny, but still a placement.
+            ('tiny', nested_image_pdf('q 0.001 0 0 100 100 0 cm /Fm Do Q', form_depth=1,
+                                      form_matrix=b'/Matrix [.001 0 0 1 0 0] '), [[100, 0, 100.000001, 100]]),
         )
         for name, data, expected in cases:
             with self.subTest(name):
@@ -462,6 +465,8 @@ class VisualConversionTests(unittest.TestCase):
                 for box, want in zip(boxes, expected, strict=True):
                     for got, value in zip(box, want, strict=True):
                         self.assertAlmostEqual(got, value, delta=0.001)
+                if name == 'tiny':  # the coordinate tolerance above would also accept a collapsed box
+                    self.assertAlmostEqual(boxes[0][2] - boxes[0][0], 1e-6, delta=1e-7)
 
     def test_graphic_without_text_can_be_preserved_on_request(self):
         from rapidocr import RapidOCR

@@ -23,7 +23,8 @@ from knowflake_convert import InspectionError, inspect_pdf
 report = inspect_pdf("manual.pdf")
 ```
 
-Only a local regular file is read. Inspection creates no files, follows no
+Only a local regular file is read, once: the digest and all observations come
+from that one snapshot. Inspection creates no files, follows no
 links and does not use the network. The report contains no path and no page text, but
 bookmark titles may be sensitive: keep reports with the input's audience.
 
@@ -102,6 +103,11 @@ document in traversal order, including targets outside the selection, with
 `title`, `depth` and `pdf_page` (`null` for a nonlocal or unusable target).
 Metadata, outline and every page come from the same bytes: replacing the file
 after the call does not change later pages; a new call sees the replacement.
+
+**Boxes.** `page_box` and every other `box` are
+`[left, bottom, right, top]` in unrotated PDF units (x right, y up), whatever
+the page's `rotation`. `page_box` is the effective crop and media box, and the
+boxes of spans and characters are clipped to it (`null` when unknown).
 
 **Pages.** Each page has `pdf_page`, `page_label` (explicit label or `null`),
 `page_box`, `rotation`, `status` (`extracted`, `partial` or `failed`),

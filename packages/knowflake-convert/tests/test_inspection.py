@@ -174,6 +174,8 @@ class InspectionTests(unittest.TestCase):
         self.assertIsNone(report['pages'][1]['rotation'])
         self.assertEqual(report['pages'][1]['native_chars'], 2)
         self.assertIn('unknown_observation', report['pages'][1]['review'])
+        # An absent label is not a failed one, and no physical number is invented for it.
+        self.assertEqual([(p['status'], p['page_label']) for p in inspect_pdf(path)['pages']], [('inspected', None)] * 3)
         with mock.patch.object(pypdfium2.PdfDocument, 'get_page_label', side_effect=RuntimeError('label failed')):
             report = inspect_pdf(path)
         self.assertEqual(report['status'], 'partial')
