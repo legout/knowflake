@@ -38,7 +38,7 @@ from .inspection import (
     _words,
 )
 from .review import Reviewer, native_words, reads_as
-from .tables import DISPUTE, FRAME_SLACK, RuledTables, _tabular, find_tables
+from .tables import DISPUTE, FRAME_SLACK, RuledTables, find_tables
 from .visual import CONFLICT, Recognizer, no_visuals, read_visuals
 
 _KNOWN_ANNOT, _LAST_ANNOT = pdfium_c.FPDF_ANNOT_TEXT, pdfium_c.FPDF_ANNOT_REDACT  # PDFium's named subtypes
@@ -370,18 +370,15 @@ def _convert_page(document, index, parsed, inventory, headings, writer, reviewer
 
     def grids():
         """[(box, cell boxes)] of the page's drawn tables, only to place a heading; none when they cannot be read."""
-        if inventory is not None and not inventory[3]:
-            return []
         try:
-            found = ruled.candidates(index, native.page_box)
+            found = ruled.candidates(index, native.page_box) if inventory is None or inventory[3] else None
         except Exception:
             return []
         if found is None:
             return []
         if "pdfplumber" not in extra:
             extra.insert(0, "pdfplumber")
-        return [(candidate[-1], [cell for row in candidate[0] for cell in row if cell])
-                for candidate in found if _tabular(candidate, native.spans)]
+        return ruled.grids(index, found, native.spans)
 
     places = _native_places(parsed, native, frame) if parsed is not None else {}
     structure, reason = (_structure(parsed, text, places, () if DISPUTE in reasons else tables)

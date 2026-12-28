@@ -27,7 +27,7 @@ class RuledTables:
     """pdfplumber's ruled-table candidates, opened lazily once per conversion over the same snapshot bytes."""
 
     def __init__(self, data):
-        self.data, self.pdf, self.last = data, None, (None, None)
+        self.data, self.pdf, self.last, self.kept = data, None, (None, None), (None, None)
 
     @property
     def engine(self):
@@ -67,6 +67,12 @@ class RuledTables:
         finally:
             page.page_obj.contents = contents
             page.close()  # release the page's decoded objects
+
+    def grids(self, index, found, spans):
+        """[(box, cell boxes)] of the ``found`` candidates of page ``index`` that hold text, built once per page."""
+        if self.kept[0] != index:
+            self.kept = index, [(c[-1], [x for r in c[0] for x in r if x]) for c in found if _tabular(c, spans)]
+        return self.kept[1]
 
     def close(self):
         if self.pdf is not None:
