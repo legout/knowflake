@@ -9,6 +9,7 @@ solid shape that cannot be one is no text; the shape itself stays a figure or a 
 
 import ctypes
 import io
+import logging
 import math
 import os
 import unicodedata
@@ -75,6 +76,7 @@ class Recognizer:
         try:
             result = ocr(pixels)
         except ONNXRuntimeError:
+            logging.getLogger("knowflake_convert").debug("conversion_failed", exc_info=True)
             raise InspectionError("conversion_failed") from None
         except Exception:  # its models load on first use
             raise InspectionError("ocr_unavailable") from None

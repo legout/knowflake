@@ -42,6 +42,11 @@ elif mode == 'interrupt':
         sys.stdin.buffer.read(1)
         yield from original_parse(self, *args, **kwargs)
     LiteParse.parse_batches = pause
+elif mode == 'backend_failure':
+    from liteparse import LiteParse
+    def fail(self, *args, **kwargs):
+        raise RuntimeError('PRIVATE_BACKEND_MARKER ' + ' '.join(sys.argv))
+    LiteParse.parse_batches = fail
 from knowflake_convert.cli import main
 sys.exit(main())
 '''
@@ -157,6 +162,12 @@ class ConvertCliTests(unittest.TestCase):
                 self.assertEqual(set(self.root.iterdir()), before)
                 self.assertFalse(self.output.exists())
                 self.source.write_bytes(original)
+
+    def test_failed_conversion_prints_its_code_and_nothing_of_the_cause(self):
+        result = self.cli(inject='backend_failure')
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (
+            1, '', 'error: conversion_failed: the conversion could not complete; re-run on the intended original\n'))
+        self.assertFalse(self.output.exists())
 
     def test_excluded_table_publishes_partial_json_without_models(self):
         self.source.write_bytes(make_pdf([line('Easy page', 20, 160), grid(variant='missing_parent')]))

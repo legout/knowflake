@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import warnings
+from functools import partial
 from typing import NoReturn
 
 from .conversion import convert_pdf
@@ -27,7 +28,6 @@ def main(argv=None):
     inspect.add_argument("--json", action="store_true", help="print the report as one JSON object")
     extract = commands.add_parser("extract", help="stream native page text with positions of one local PDF")
     extract.add_argument("file", help="local PDF file")
-    extract.error = lambda message: _usage_error(extract, message)
     extract.add_argument("--pages", type=_page_ranges, action=_Once,
                          help="physical pages to extract, e.g. 3,5-7 (default: all)")
     extract.add_argument("--characters", action="store_true", help="add one position record per code point")
@@ -36,18 +36,17 @@ def main(argv=None):
     modes.add_argument("--jsonl", action="store_true", help="print header, page and summary records, one per line")
     convert = commands.add_parser("convert", help="write a portable reading copy of one local PDF to a new folder")
     convert.add_argument("file", help="local PDF file")
-    convert.error = lambda message: _usage_error(convert, message)
     convert.add_argument("--output", required=True, metavar="DIR", help="new folder in an existing directory")
     convert.add_argument("--images", action="store_true", help="keep PNG renderings of visible image regions")
     convert.add_argument("--json", action="store_true", help="print the report as one JSON object")
+    for command in (inspect, extract, convert):
+        command.error = partial(_usage_error, command)
     args, extra = parser.parse_known_args(argv)
-    if args.command in ("extract", "convert"):
-        command, run = (extract, _extract) if args.command == "extract" else (convert, _convert)
-        if extra:  # e.g. a shell glob matching two files; never echo the strings
-            command.error("unrecognized arguments")
-        return run(args, command)
-    if extra:
-        parser.error("unrecognized arguments: " + " ".join(extra))
+    command = commands.choices[args.command]
+    if extra:  # e.g. a shell glob matching two files; never echo the strings
+        command.error("unrecognized arguments")
+    if args.command != "inspect":
+        return (_extract if args.command == "extract" else _convert)(args, command)
 
     try:
         report = inspect_pdf(args.file)
