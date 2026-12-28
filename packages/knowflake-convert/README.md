@@ -335,6 +335,16 @@ The optional `cpu` extra installs the engines for local CPU conversion:
 LiteParse, pdfplumber, RapidOCR and ONNX Runtime (CPU). The base install above
 does not change. Only [conversion](#conversion) uses these engines.
 
+`knowflake-convert` has no release yet, so no package index can install it. In
+a checkout of this repository, run this from its root to install the package
+with the extra from the lock into the workspace environment:
+
+```sh
+uv sync --locked --package knowflake-convert --python 3.12 --extra cpu
+```
+
+Once a release exists, the same extra installs from a package index:
+
 ```sh
 uv pip install "knowflake-convert[cpu]"
 # or

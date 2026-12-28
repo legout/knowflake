@@ -97,7 +97,7 @@ Drive a multi-page fixture with easy pages and a late conflict, using independen
 
 ## 6f. Remove the second opinion — approved R6 delta
 
-[#97](https://github.com/legout/knowflake/issues/97), [Spec R6](../specs/2026-12-26-0006-r6-no-second-opinion.md). `reads_as` moves to `conversion.py`, `review.py` and its tests go, and the `cpu` extra keeps four engines. A page whose structure cannot be verified is written in native order with its notice, as the fallback already did. Still open: the full M03 run without any model against the numbers in the issue.
+[#97](https://github.com/legout/knowflake/issues/97), [Spec R6](../specs/2026-12-26-0006-r6-no-second-opinion.md). `reads_as` moves to `conversion.py`, `review.py` and its tests go, and the `cpu` extra keeps four engines. A page whose structure cannot be verified is written in native order with its notice, as the fallback already did. Still open: the full M03 run without layout or table models, with real OCR, against the numbers in the issue.
 
 ## 7. Verify the integrated wheels, Core handoff and long manual
 

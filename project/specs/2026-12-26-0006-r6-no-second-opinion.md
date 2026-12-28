@@ -24,4 +24,4 @@ A page that a review used to settle returns to native order with the notice. Its
 
 ## Acceptance
 
-The checkable criteria are in [#97](https://github.com/legout/knowflake/issues/97). The full M03 run without any model is among them.
+The checkable criteria are in [#97](https://github.com/legout/knowflake/issues/97). The full M03 run without layout or table models, with real OCR, is among them.
