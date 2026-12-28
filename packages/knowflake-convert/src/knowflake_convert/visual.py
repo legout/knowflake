@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .analysis import _clip, _enclose, _to_page, _transform, _union
+from .geometry import _clip, _enclose, _to_page, _transform, _union
 from .inspection import _FORM_DEPTH, InspectionError
 from .tables import _centre, _inside, _overlaps
 

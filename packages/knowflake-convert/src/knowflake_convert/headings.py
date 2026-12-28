@@ -3,7 +3,7 @@
 Each bookmark is decided once, before any page is written and independently of any layout parser. Extracted
 pages live one at a time; per bookmark only the byte ranges of its lines persist, and per document the texts
 of the lines in the page margins, with their boxes on pages that have bookmarks. Band and margins follow the
-baselines of the characters, as in ``inspect`` and ``analyze``; boxes only relate printed text to other text.
+baselines of the characters, as in ``inspect``; boxes only relate printed text to other text.
 """
 
 import ctypes
@@ -14,8 +14,8 @@ from typing import NamedTuple
 
 import pypdfium2.raw as pdfium_c
 
-from .analysis import _NUMBERED, _PREFIXED, _union, _zone
 from .extraction import _aligned_slots, extract_page
+from .geometry import _NUMBERED, _PREFIXED, _union, _zone
 from .inspection import _SAME_LINE, _read_outline, _words
 from .review import LINE_HYPHEN
 

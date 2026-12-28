@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .analysis import _clip, _page_box
+from .geometry import _clip, _page_box
 from .inspection import InspectionError, _open_document, _read_outline, _read_snapshot
 
 

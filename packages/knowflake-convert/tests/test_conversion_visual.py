@@ -53,6 +53,42 @@ def scanned_pdf(image, contents=None):
     return bytes(out)
 
 
+def nested_image_pdf(content, *, crop=None, rotation=0, form_depth=0, form_matrix=b''):
+    """One 200-point page drawing the 1x1 image ``/Im1``, optionally inside nested forms ``/Fm``."""
+    def stream(data, extra=b''):
+        data = data.encode('ascii')
+        return b'<< /Length %d ' % len(data) + extra + b' >>\nstream\n' + data + b'\nendstream'
+
+    objects = [b'<< /Type /Catalog /Pages 2 0 R >>', None,
+               (b'<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 '
+                b'/Length 3 >>\nstream\n\xff\x00\x00\nendstream')]
+
+    def add(data):
+        objects.append(data)
+        return len(objects)
+
+    child = None
+    for _ in range(form_depth):
+        resources = b'/Resources << /XObject << /Im1 3 0 R' + (b' /Fm %d 0 R' % child if child else b'') + b' >> >>'
+        child = add(stream('/Fm Do' if child else '/Im1 Do',
+                           b'/Type /XObject /Subtype /Form /BBox [0 0 200 200] ' + form_matrix + resources))
+    resources = b'/XObject << /Im1 3 0 R' + (b' /Fm %d 0 R' % child if child else b'') + b' >>'
+    crop_box = b' /CropBox [%s]' % ' '.join(map(str, crop)).encode() if crop else b''
+    page = add(b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Rotate %d /Resources << ' % rotation
+               + resources + b' >> /Contents %d 0 R' % add(stream(content)) + crop_box + b' >>')
+    objects[1] = b'<< /Type /Pages /Count 1 /Kids [%d 0 R] >>' % page
+    out, offsets = bytearray(b'%PDF-1.7\n'), []
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out.extend(b'%d 0 obj\n' % number + obj + b'\nendobj\n')
+    xref = len(out)
+    out.extend(b'xref\n0 %d\n0000000000 65535 f \n' % (len(objects) + 1))
+    for offset in offsets:
+        out.extend(b'%010d 00000 n \n' % offset)
+    out.extend(b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, xref))
+    return bytes(out)
+
+
 def controlled_lines(values, threshold=100):
     """Return OCR's public result type, locating authored ink in the supplied rendering."""
     def recognize(_engine, image, *args, **kwargs):
@@ -394,6 +430,38 @@ class VisualConversionTests(unittest.TestCase):
             self.assertEqual(len(blocks), 1)
             self.assertEqual(blocks[0]['box'], box)
         self.assertEqual(mapping['original_sha256'], hashlib.sha256(self.source.read_bytes()).hexdigest())
+
+    def test_image_boxes_are_unrotated_page_coordinates_clipped_to_the_page(self):
+        from rapidocr import RapidOCR
+        from rapidocr.utils.output import RapidOCROutput
+
+        # Two adjacent 80 x 100 tiles with the first repeated, a strip that reaches 9.75 past the page's right
+        # edge and an image wholly outside it, on a page displayed rotated.
+        tiles = ' '.join(f'q {w} 0 0 {h} {x} {y} cm /Im1 Do Q' for w, h, x, y in (
+            (80, 100, 0, 0), (80, 100, 80, 0), (80, 100, 0, 0), (80, 100, 40, 0), (10, 100, 199.75, 0),
+            (10, 10, 210, 210)))
+        # Two form matrices x -> .5x + .1, then scale 100 and translation (10, 20), place the image at
+        # [25, 35, 50, 60]; the crop box cuts it to [30, 40, 50, 60].
+        form = {'form_depth': 2, 'form_matrix': b'/Matrix [.5 0 0 .5 .1 .1] '}
+        cases = (
+            ('tiles', nested_image_pdf(tiles, rotation=90),
+             [[0, 0, 80, 100], [0, 0, 80, 100], [40, 0, 120, 100], [80, 0, 160, 100], [199.75, 0, 200, 100]]),
+            ('forms', nested_image_pdf('q 100 0 0 100 10 20 cm /Fm Do Q', crop=(30, 40, 130, 140), rotation=270,
+                                       **form), [[30, 40, 50, 60]]),
+        )
+        for name, data, expected in cases:
+            with self.subTest(name):
+                self.stage = self.root / name
+                self.stage.mkdir()
+                self.source.write_bytes(data)
+                with mock.patch.object(RapidOCR, '__call__', return_value=RapidOCROutput()):
+                    self.convert(images=True)
+                _, _, report = self.outputs()
+                boxes = [block['box'] for block in report['pages'][0]['blocks'] if block['kind'] == 'figure']
+                self.assertEqual(len(boxes), len(expected), boxes)
+                for box, want in zip(boxes, expected, strict=True):
+                    for got, value in zip(box, want, strict=True):
+                        self.assertAlmostEqual(got, value, delta=0.001)
 
     def test_graphic_without_text_can_be_preserved_on_request(self):
         from rapidocr import RapidOCR

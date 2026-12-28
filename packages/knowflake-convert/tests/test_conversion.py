@@ -15,15 +15,22 @@ from unittest import mock
 
 import pypdfium2
 from knowflake_convert import InspectionError, inspect_pdf
-from test_analysis import positioned_pdf as outlined_pdf
 from test_extraction import positioned_pdf as unicode_pdf
 from test_inspection import make_pdf
+from test_outline import outlined_pdf as add_outline
 
 CPU_AVAILABLE = importlib.util.find_spec('liteparse') is not None
 
 
 def line(text, x, y, size=10):
     return f'BT /F1 {size} Tf {x} {y} Td ({text}) Tj ET'
+
+
+def outlined_pdf(entries, pages):
+    # Reuse the outline writer, but supply page streams positioned independently
+    # of bookmark destinations. It requires the three fixed page object IDs.
+    with mock.patch('test_outline.make_pdf', return_value=make_pdf(pages)):
+        return add_outline(entries)
 
 
 def digital_pdf():

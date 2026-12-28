@@ -1,4 +1,4 @@
-"""Command line: ``knowflake-convert {inspect,analyze} FILE [--json]``,
+"""Command line: ``knowflake-convert inspect FILE [--json]``,
 ``knowflake-convert extract FILE [--pages LIST] [--characters] [--json | --jsonl]`` and
 ``knowflake-convert convert FILE --output DIR [--images] [--json]``."""
 
@@ -10,7 +10,6 @@ import sys
 import warnings
 from typing import NoReturn
 
-from .analysis import analyze_pdf
 from .conversion import convert_pdf
 from .extraction import extract_pdf
 from .inspection import REMEDIES, InspectionError, inspect_pdf
@@ -26,9 +25,6 @@ def main(argv=None):
     inspect = commands.add_parser("inspect", help="report physical pages and observations of one local PDF")
     inspect.add_argument("file", help="local PDF file")
     inspect.add_argument("--json", action="store_true", help="print the report as one JSON object")
-    analyze = commands.add_parser("analyze", help="add measured page regions and heading evidence to the inspection")
-    analyze.add_argument("file", help="local PDF file")
-    analyze.add_argument("--json", action="store_true", help="print the report as one JSON object")
     extract = commands.add_parser("extract", help="stream native page text with positions of one local PDF")
     extract.add_argument("file", help="local PDF file")
     extract.error = lambda message: _usage_error(extract, message)
@@ -53,17 +49,15 @@ def main(argv=None):
     if extra:
         parser.error("unrecognized arguments: " + " ".join(extra))
 
-    run, kind, describe = ((inspect_pdf, "pdf_inspection", summary) if args.command == "inspect"
-                           else (analyze_pdf, "pdf_analysis", analysis_summary))
     try:
-        report = run(args.file)
+        report = inspect_pdf(args.file)
     except InspectionError as error:
         if args.json:
-            print(json.dumps({"schema_version": 1, "kind": kind, "status": "error", "code": error.code}))
+            print(json.dumps({"schema_version": 1, "kind": "pdf_inspection", "status": "error", "code": error.code}))
         else:
             print(f"error: {error.code}: {REMEDIES[error.code]}", file=sys.stderr)
         return 1
-    print(json.dumps(report) if args.json else describe(report))
+    print(json.dumps(report) if args.json else summary(report))
     return 0 if report["status"] == "ok" else 1
 
 
@@ -261,26 +255,6 @@ def summary(report):
     outline = report["outline"]
     corroborated = sum(entry["support"] == "corroborated" for entry in outline)
     lines.append(f"outline: {corroborated} corroborated, {len(outline) - corroborated} unresolved")
-    lines.append("issues: " + (", ".join(report["issues"]) or "none"))
-    return "\n".join(lines)
-
-
-def analysis_summary(report):
-    pages = report["pages"]
-    incomplete = sorted({p["pdf_page"] for p in pages if p["status"] != "analyzed"}
-                        | {p["pdf_page"] for p in report["inspection"]["pages"] if p["status"] != "inspected"})
-    lines = [
-        f"status: {report['status']}",
-        f"pages: {len(pages)} physical, incomplete: {_ranges(incomplete) or 'none'}",
-        "pages with regions (counts overlap):",
-    ]
-    for kind in ("text", "image", "widget"):
-        count = sum(any(r["kind"] == kind for r in p["regions"]) for p in pages)
-        lines.append(f"  {kind}: {count}")
-    lines.append(f"pages with rule hints: {sum(bool(p['rule_hints']) for p in pages)}")
-    candidates = report["heading_candidates"]
-    conflicting = sum(bool(c["conflicts"]) for c in candidates)
-    lines.append(f"heading candidates: {len(candidates) - conflicting} without conflicts, {conflicting} with conflicts")
     lines.append("issues: " + (", ".join(report["issues"]) or "none"))
     return "\n".join(lines)
 
