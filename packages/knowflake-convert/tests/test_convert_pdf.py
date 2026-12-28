@@ -10,6 +10,7 @@ import io
 import itertools
 import json
 import logging
+import os
 import signal
 import tempfile
 import unittest
@@ -22,7 +23,7 @@ from knowflake_convert import InspectionError, conversion, inspect_pdf
 from PIL import Image, ImageDraw
 from rapidocr import RapidOCR
 from rapidocr.utils.output import RapidOCROutput
-from test_conversion import line, make_pdf, outlined_pdf, with_annotation
+from test_conversion import line, make_pdf, outlined_pdf, with_annotation, without_models
 from test_conversion_tables import grid
 from test_conversion_visual import scanned_pdf
 
@@ -94,7 +95,8 @@ class ConvertPdfTests(unittest.TestCase):
         convert = getattr(knowflake_convert, 'convert_pdf', None)
         if not callable(convert):
             self.fail('public convert_pdf is missing')
-        result = convert(self.source, output=self.output, **kwargs)
+        with without_models():  # Spec 0006 R6: no page may need the second-opinion packages
+            result = convert(self.source, output=self.output, **kwargs)
         assert isinstance(result, dict)
         return result
 
@@ -213,6 +215,45 @@ class ConvertPdfTests(unittest.TestCase):
         for item in mapping['items']:
             if item['kind'] == 'text':
                 self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
+
+    def test_column_order_conflict_keeps_native_order_with_a_notice(self):
+        # Printed row by row where the columns read top to bottom: the first pass cannot verify an order, and the
+        # column order a valid second opinion once settled is not taken either (Spec 0006 R6).
+        printed = [line('A heading spanning both body columns', 20, 180), line('Left top', 20, 150),
+                   line('Right top', 120, 150), line('Left bottom', 20, 120), line('Right bottom', 120, 120)]
+        self.source.write_bytes(make_pdf([line('Easy page', 20, 160), ' '.join(printed)]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertEqual([words.split() for words in list(extraction)[1].text.splitlines()],
+                             [['A', 'heading', 'spanning', 'both', 'body', 'columns'], ['Left', 'top', 'Right', 'top'],
+                              ['Left', 'bottom', 'Right', 'bottom']])
+        from liteparse import LiteParse
+        parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
+                           keep_headers_footers=True, preserve_very_small_text=True)
+        page = next(p for batch in parser.parse_batches(self.source.read_bytes(), batch_size=16)
+                    for p in batch.result.pages if p.page_num == 2)
+        body, = [block for block in page.blocks if block.text_item_indices[1:]]
+        self.assertLess(page.text_items[body.text_item_indices[0]].x, page.text_items[body.text_item_indices[1]].x)
+        self.assertEqual([page.text_items[k].text for k in body.text_item_indices],
+                         ['Left top', 'Right top', 'Left bottom', 'Right bottom'])  # read by rows, not by columns
+        report = self.convert()
+        self.assertEqual((report['status'], [p['status'] for p in report['pages']]), ('partial', ['text', 'partial']))
+        page = report['pages'][1]
+        self.assertEqual((page['method'], page['issues'], page['engines']),
+                         ('native', ['structure_unresolved'], ['pdfium', 'liteparse']))
+        document = (self.output / 'document.md').read_bytes()
+        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+                      document)
+        order = [value.encode() for value in ('A heading spanning both body columns', 'Left top', 'Right top',
+                                               'Left bottom', 'Right bottom')]
+        positions = [document.index(value) for value in order]
+        self.assertEqual(positions, sorted(positions))  # as printed, row by row: not the left column, then the right
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(mapping['coverage']['pages'][1],
+                         {'pdf_page': 2, 'status': 'partial', 'method': 'native', 'issues': ['structure_unresolved']})
+        for value in order:
+            self.assertEqual(document.count(value), 1)
+            self.assertTrue(any(value in document[slice(*item['byte_range'])] and item['locations'] == [{'pdf_page': 2}]
+                                for item in mapping['items'] if item['kind'] == 'text'))
 
     def test_numeric_first_row_or_repeated_header_number_is_not_a_table(self):
         cases = {
@@ -799,17 +840,27 @@ class ConvertPdfTests(unittest.TestCase):
             self.assertTrue(any(f'Page {number:04d} text'.encode() in document[slice(*b['byte_range'])]
                                 for b in page['blocks']))
 
-    def test_missing_first_pass_page_is_reviewed_without_liteparse_provenance(self):
-        self.source.write_bytes(make_pdf([line('First page', 20, 160), line('Missing page', 20, 160)]))
-        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-              self.observed_reviews() as review):
+    def test_dropped_first_pass_page_keeps_native_text_without_liteparse_provenance(self):
+        self.source.write_bytes(make_pdf([line('First page', 20, 160), ' '.join((line('Late native value 150 kB', 20, 160),
+                                                                                  line('Native lower text', 20, 130)))]))
+        with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(review.call_args.kwargs['page_range'], (2, 2))
+        self.assertEqual((report['status'], report['pages'][0]['status']), ('partial', 'text'))
         page = report['pages'][1]
-        self.assertIn('page_unaccounted', page['second_pass_reasons'])
-        self.assertEqual(page['second_pass'], 'unresolved')
-        self.assertNotIn('liteparse', page['engines'])
+        self.assertEqual((page['status'], page['method'], page['issues'], page['engines']),
+                         ('partial', 'native', ['structure_unresolved'], ['pdfium']))
+        document = (self.output / 'document.md').read_bytes()
+        self.assertEqual([block['kind'] for block in page['blocks']], ['page_marker', 'notice', 'text'])
+        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+                      document)
+        block = page['blocks'][2]
+        self.assertEqual(document[slice(*block['byte_range'])], b'Late native value 150 kB\nNative lower text')
+        self.assertEqual(block['box'], [0, 0, 200, 200])
+        self.assertIsNone(block['native_byte_ranges'])  # the whole native text: no exact byte-for-byte range
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
+        self.assertIn(block['byte_range'], [item['byte_range'] for item in mapping['items']
+                                            if item['locations'] == [{'pdf_page': 2}]])
 
     def test_document_engines_omit_first_pass_when_no_page_returned(self):
         self.source.write_bytes(make_pdf([line('Only page', 20, 160)]))
@@ -818,6 +869,73 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual(review.call_count, 1)
         self.assertIn('page_unaccounted', report['pages'][0]['second_pass_reasons'])
         self.assertNotIn('liteparse', [engine['name'] for engine in report['engines']])
+
+    def test_mixed_document_publishes_every_page_without_models(self):
+        """An accepted, a dropped, an excluded-table and an order-conflict page in one conversion (Spec 0006 R6)."""
+        conflict = ' '.join((line('CPU 200 kB', 20, 160), line('Last lower text', 20, 130),
+                             line('Right upper', 110, 160), line('Right lower', 110, 130)))
+        self.source.write_bytes(make_pdf([
+            line('Easy first page 10 V', 20, 160), line('Easy second page 20 V', 20, 160),
+            ' '.join((line('Late native value 150 kB', 20, 160), line('Native lower text', 20, 130))),
+            grid(variant='missing_parent'), conflict]))
+        pages = [  # status, issues, engines that ran
+            ('text', [], ['pdfium', 'liteparse']),
+            ('text', [], ['pdfium', 'liteparse']),
+            ('partial', ['structure_unresolved'], ['pdfium']),  # LiteParse returned no page: native text only
+            ('partial', ['structure_unresolved', 'table_unresolved'], ['pdfium', 'liteparse', 'pdfplumber']),
+            ('partial', ['structure_unresolved'], ['pdfium', 'liteparse'])]
+        native = {3: ('Late native value 150 kB', 'Native lower text'),
+                  4: ('Min', 'Max', '001', '-5', 'cafØ, tea', '002', '+8', 'say "hi"', 'Limits'),
+                  5: ('CPU 200 kB', 'Last lower text', 'Right upper', 'Right lower')}  # as printed
+        previous = None
+        for number, artifacts in enumerate((None, '', str(self.root / 'missing-models'))):
+            with self.subTest(artifacts=artifacts):
+                self.output = self.root / f'reading-{number}'
+                with mock.patch.dict(os.environ):
+                    os.environ.pop('DOCLING_ARTIFACTS_PATH', None)  # ignored whatever its value (Spec 0006 R6)
+                    if artifacts is not None:
+                        os.environ['DOCLING_ARTIFACTS_PATH'] = artifacts
+                    with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 3]):
+                        report = self.convert()
+                self.assertEqual((report['schema_version'], report['status'], report['page_count']), (1, 'partial', 5))
+                self.assertEqual([engine['name'] for engine in report['engines']],
+                                 ['pdfium', 'liteparse', 'pdfplumber'])
+                for page, (status, issues, engines) in zip(report['pages'], pages, strict=True):
+                    with self.subTest(pdf_page=page['pdf_page']):
+                        self.assertEqual((page['status'], page['method'], page['issues'], page['engines']),
+                                         (status, 'native', issues, engines))
+                document = (self.output / 'document.md').read_bytes()
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertEqual([p['status'] for p in mapping['coverage']['pages']],
+                                 ['text', 'text', 'partial', 'partial', 'partial'])
+                self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
+                self.assertFalse(list(self.output.glob('tables/*.csv')))
+                for number, values in native.items():
+                    order = [value.encode('utf-8') for value in values]
+                    for value in order:
+                        self.assertEqual(document.count(value), 1)
+                    positions = [document.index(value) for value in order]
+                    self.assertEqual(positions, sorted(positions))  # complete, once, in native order
+                    for value in order:
+                        self.assertTrue(any(value in document[slice(*item['byte_range'])]
+                                            and item['locations'] == [{'pdf_page': number}]
+                                            for item in mapping['items'] if item['kind'] == 'text'))
+                for number in (3, 4, 5):
+                    page = report['pages'][number - 1]
+                    self.assertIn(f'*Conversion notice (PDF page {number}): layout structure is unresolved; '
+                                  'text follows native order.*'.encode(),
+                                  [document[slice(*block['byte_range'])] for block in page['blocks']])
+                    for block in page['blocks']:
+                        self.assertIn('box', block)
+                        self.assertIn('native_byte_ranges', block)
+                        if block['box'] is not None:
+                            left, bottom, right, top = block['box']
+                            self.assertTrue(0 <= left < right <= 200 and 0 <= bottom < top <= 200)
+                current = (document, (self.output / 'mapping.json').read_bytes(),
+                           (self.output / 'report.json').read_bytes())
+                if previous is not None:
+                    self.assertEqual(current, previous)
+                previous = current
 
     def test_line_end_hyphen_first_pass_preserves_text_and_native_ranges(self):
         self.source.write_bytes(make_pdf([line('inter-', 20, 160) + ' ' + line('national', 20, 148)]))
@@ -843,15 +961,16 @@ class ConvertPdfTests(unittest.TestCase):
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertEqual(next(extraction).text, native)
 
-    def test_line_end_hyphen_in_unresolved_fallback(self):
+    def test_line_end_hyphen_in_native_order_fallback(self):
         self.source.write_bytes(make_pdf([line('inter-', 20, 160) + ' ' + line('national', 20, 148)]))
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertEqual(next(extraction).text, 'inter\x02national')
-        with (self.transform_first_pass(lambda pages: []), self.observed_reviews() as review):
+        with self.transform_first_pass(lambda pages: []):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(report['pages'][0]['second_pass'], 'unresolved')
+        page = report['pages'][0]
+        self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved']))
         document = (self.output / 'document.md').read_bytes()
+        self.assertIn(b'layout structure is unresolved; text follows native order', document)
         self.assertIn(b'inter-\nnational', document)
         self.assertNotIn(b'\x02', document)
 
@@ -1002,6 +1121,27 @@ class ConvertPdfTests(unittest.TestCase):
         document = (self.output / 'document.md').read_bytes()
         native, = [document[slice(*b['byte_range'])] for b in page['blocks'] if b['method'] == 'native']
         self.assertEqual(b''.join(native.split()), b'inter-national' + b'1' * len(cells))
+
+    def test_run_of_line_end_hyphens_is_checked_promptly(self):
+        # A font may map any glyph to U+0002. Sixty in a row are compared with LiteParse's reading of the line.
+        self.source.write_bytes(make_pdf([line('start' + r'\002' * 60 + 'end', 20, 160, 5)]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertEqual(next(extraction).text, 'start' + '\x02' * 60 + 'end')
+        previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(20)
+        try:
+            report = self.convert()
+        except KeyboardInterrupt:
+            self.fail('the page was not converted within 20 s')
+        page = report['pages'][0]
+        self.assertEqual((page['status'], page['issues']), ('text', []))  # LiteParse reads the run as hyphens
+        document = (self.output / 'document.md').read_bytes()
+        self.assertNotIn(b'\x02', document)
+        block, = [block for block in page['blocks'] if block['method'] == 'native']
+        self.assertEqual(document[slice(*block['byte_range'])], b'start-\n' + b'\\-\n' * 59 + b'end')  # hyphen, line end
+        self.assertEqual(block['native_byte_ranges'], [[0, 68]])
 
     def test_textless_rule_and_figure_do_not_trigger_review(self):
         drawings = {'rule': '20 110 m 180 110 l S',

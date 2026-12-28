@@ -1,5 +1,7 @@
 """Digital conversion against hand-positioned, synthetic source pages."""
 
+import builtins
+import contextlib
 import dataclasses
 import hashlib
 import html
@@ -20,6 +22,21 @@ from test_inspection import make_pdf
 from test_outline import outlined_pdf as add_outline
 
 CPU_AVAILABLE = importlib.util.find_spec('liteparse') is not None
+MODELS = {'docling', 'docling_core', 'docling_ibm_models', 'torch', 'torchvision'}
+
+
+@contextlib.contextmanager
+def without_models():
+    """Refuse every import of the second-opinion packages (Spec 0006 R6): the CPU extra no longer installs them."""
+    original = builtins.__import__
+
+    def importing(name, *args, **kwargs):
+        if name.split('.')[0] in MODELS:
+            raise AssertionError(f'{name} is not part of the CPU extra')
+        return original(name, *args, **kwargs)
+
+    with mock.patch.object(builtins, '__import__', importing):
+        yield
 
 
 def line(text, x, y, size=10):
