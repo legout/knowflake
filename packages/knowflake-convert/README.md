@@ -314,6 +314,14 @@ replaces exactly that stretch.
 not pass; its text is kept as ordinary text without rows. Other tables on the
 page can still be complete, and the page is `partial` either way.
 
+**Font characters.** Some documents print symbols with characters that only
+their own font defines (Unicode private use, U+E000 to U+F8FF): elsewhere they
+show as a blank, a box or an unrelated sign. They stay as they are in the text,
+headings, tables and CSV files; nothing is guessed. `private_use_characters`
+and its notice give the number of them in the page's native text, once per
+occurrence, and make the page `partial`: look those places up in the original.
+Text recognized by OCR is not counted.
+
 **Sensitivity.** The folder holds the document's text and, on request, its
 images. Give it, including the report, the same access restrictions as the
 original; it is created with your normal file permissions. `--images`

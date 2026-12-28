@@ -100,6 +100,25 @@ def unreadable_page(data, number):
     return bytes(out)
 
 
+def with_private_glyphs(data):
+    """``make_pdf``'s Helvetica (object 3) with a ToUnicode map, so five ASCII codes read as characters that no
+    other font defines: ``~`` U+E000, ``^`` U+F8FF, ``{`` U+E123, and outside the range ``|`` U+F900, ````` U+2022."""
+    previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+    cmap = (b'/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def '
+            b'1 begincodespacerange <00> <FF> endcodespacerange 5 beginbfchar <7E> <E000> <5E> <F8FF> <7B> <E123> '
+            b'<7C> <F900> <60> <2022> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end')
+    out, offsets = bytearray(data), []
+    for number, body in ((3, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 200 0 R '
+                          b'/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [94 /g1 96 /g2 123 /g3 /g4 126 /g5] >> >>'),
+                         (200, b'<< /Length %d >>\nstream\n' % len(cmap) + cmap + b'\nendstream')):
+        offsets.append(len(out))
+        out.extend(b'%d 0 obj\n' % number + body + b'\nendobj\n')
+    xref = len(out)
+    out.extend(b'xref\n3 1\n%010d 00000 n \n200 1\n%010d 00000 n \n' % tuple(offsets))
+    out.extend(b'trailer\n<< /Size 201 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n' % (previous, xref))
+    return bytes(out)
+
+
 class ConvertPdfTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -172,6 +191,50 @@ class ConvertPdfTests(unittest.TestCase):
 
         with mock.patch.object(LiteParse, 'parse_batches', wrapped):
             yield
+
+    def test_private_use_characters_are_kept_and_counted_in_one_notice_per_page(self):
+        title = ''.join(f'\\{byte:03o}' for byte in '\ufeffSetup \ue000'.encode('utf-16-be'))
+        accepted = ' '.join((line('Setup ~', 20, 185, 12), grid().replace(r'caf\351, tea', 'tea ^'),
+                             line('After ~^ { | `', 20, 75)))
+        outside = line('Only | and `', 20, 160)
+        fallback = ' '.join((line('A heading spanning both body columns', 20, 180), line('Left ~', 20, 150),
+                             line('Right top', 120, 150), line('Left bottom', 20, 120),
+                             line('Right bottom', 120, 120)))  # printed row by row: no verified order
+        self.source.write_bytes(with_private_glyphs(
+            outlined_pdf([(title, None, 0, 195)], [accepted, outside, fallback])))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            native = [page.text for page in extraction]
+        self.assertEqual(native[0].splitlines()[::4], ['Setup \ue000', 'After \ue000\uf8ff \ue123 \uf900 \u2022'])
+        self.assertEqual(native[1], 'Only \uf900 and \u2022')
+
+        report = self.convert()
+        self.assertEqual((report['status'], [(p['status'], p['issues']) for p in report['pages']]),
+                         ('partial', [('partial', ['private_use_characters']), ('text', []),
+                                      ('partial', ['private_use_characters', 'structure_unresolved'])]))
+        document = (self.output / 'document.md').read_bytes()
+        shown = [[document[slice(*block['byte_range'])].decode('utf-8') for block in page['blocks']]
+                 for page in report['pages']]
+        notice = "*Conversion notice (PDF page {}): {} can only be shown by the document's font.*"
+        # heading 1, table cell 1, body 3; U+F900 and U+2022 are not private use
+        self.assertEqual(shown[0], [
+            '<!-- pdf_page: 1 -->', '# Setup \ue000',
+            '| Code | Value | Remark |\n| --- | --- | --- |\n| 001 | -5 | tea \uf8ff |\n| 002 | +8 | say "hi" |',
+            'After \ue000\uf8ff \ue123 \uf900 \u2022', notice.format(1, '5 characters')])
+        self.assertEqual(shown[1], ['<!-- pdf_page: 2 -->', 'Only \uf900 and \u2022'])
+        self.assertEqual([text for text in shown[2] if text.startswith('*')], [
+            '*Conversion notice (PDF page 3): layout structure is unresolved; text follows native order.*',
+            notice.format(3, '1 character')])
+        self.assertIn('Left \ue000', document.decode('utf-8'))
+        for page in report['pages']:
+            for block in page['blocks']:
+                if block['kind'] == 'notice':
+                    self.assertEqual((block['method'], block['native_byte_ranges']), ('generated', None))
+        raw = native[0].encode('utf-8')
+        heading, body = (report['pages'][0]['blocks'][k]['native_byte_ranges'] for k in (1, 3))
+        self.assertEqual([raw[slice(*span)].decode('utf-8') for span in heading + body],
+                         ['Setup \ue000', 'After \ue000\uf8ff \ue123 \uf900 \u2022'])
+        self.assertEqual((self.output / 'tables/0001.csv').read_bytes().decode('utf-8'),
+                         'Code,Value,Remark\n001,-5,tea \uf8ff\n002,+8,"say ""hi"""\n')
 
     def test_clear_grid_with_surrounding_text_is_accepted(self):
         content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
