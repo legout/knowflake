@@ -203,7 +203,6 @@ on the local CPU and without network access. Install the
 
 ```sh
 export ORT_DISABLE_TELEMETRY=1                       # see Telemetry below
-export DOCLING_ARTIFACTS_PATH=/path/to/docling-models  # only reviewed pages need it
 knowflake-convert convert manual.pdf --output reading            # human summary
 knowflake-convert convert manual.pdf --output reading-2 --json   # the report as JSON
 knowflake-convert convert manual.pdf --output reading-3 --images # keep image regions
@@ -213,29 +212,19 @@ knowflake-convert convert manual.pdf --output reading-3 --images # keep image re
 import os
 
 os.environ["ORT_DISABLE_TELEMETRY"] = "1"  # before anything imports onnxruntime
-os.environ["DOCLING_ARTIFACTS_PATH"] = "/path/to/docling-models"
 
 from knowflake_convert import convert_pdf
 
 report = convert_pdf("manual.pdf", output="reading", images=False)
 ```
 
-**Models.** Most pages need no Docling model. A page whose reading order is in
-dispute, or whose text the first pass could not account for, needs one second
-opinion from the layout and table models you [staged yourself](#cpu-extra-cpu).
-`DOCLING_ARTIFACTS_PATH`, Docling's own setting, names their directory
-(`$MODELS` below) and is read on each conversion. If it is unset, empty or
-names unusable models, such a page stops the whole conversion with
-`docling_unavailable`. The converter never searches a model cache or downloads
-anything. Stage the models, set the variable and run the same command again.
-
-A page with an unverified table structure, or with recognized text that differs
-from the native text at the same place, is never sent to Docling, even if its
-reading order is also in dispute: the converter can check an opinion on text
-order, but not on cells or on which value is right. Such a page needs no
-models. It keeps its text and a visible notice, claims no rows for the unclear
-table and is `partial`. Staging models and retrying does not resolve it; check it against
-the original.
+**Unclear pages.** Where the reading order or the text of a page cannot be
+verified, the page keeps its native text in the order stored in the PDF, under a
+notice that says so. In columns that order can run across them. Such a page is
+`partial` with `structure_unresolved`; `table_unresolved` or
+`ocr_native_conflict` name a table or a differing recognized value as the cause.
+Nothing is guessed and repeating the conversion does not settle the page: check
+it against the original.
 
 **Output.** `output` must not exist yet, not even as an empty folder or a
 dangling link, and its parent must be an existing writable directory. The
@@ -270,8 +259,6 @@ the error codes are:
 | `unsupported_input` | an attachment was reported, or that check could not complete |
 | `cpu_unavailable` | the `[cpu]` extra is missing or incomplete |
 | `ocr_unavailable` | RapidOCR's local models are missing or unusable |
-| `docling_unavailable` | a page needs Docling models that are not available |
-| `docling_failed` | a required second opinion returned no result |
 | `no_usable_content` | no page has usable text or requested image content |
 | `output_unavailable` | the target exists or cannot be created there |
 | `conversion_failed` | anything else, including a failed write |
@@ -321,27 +308,11 @@ strip between them (more than 0.8 points); a double line with a wider blank has
 the same effect. Without such lines this cannot be seen. Where the layout of the rest
 of the page is unresolved, a table is still kept if it also overlaps no other
 proposed table and its text is one unbroken stretch of the native page text; it
-replaces exactly that stretch. A page whose order came from a second opinion
-holds no tables.
+replaces exactly that stretch.
 
 `table_unresolved` and its notice mean that at least one table on the page did
 not pass; its text is kept as ordinary text without rows. Other tables on the
 page can still be complete, and the page is `partial` either way.
-
-**Second opinions in the report.** Each page has `second_pass_reasons`, what
-the first pass could not settle, and `second_pass`, what came of it:
-
-| `second_pass` | Reasons | Meaning |
-| --- | --- | --- |
-| `not_needed` | empty | nothing needed a review; the page can still have other gaps |
-| `not_needed` | present | not requested, because an opinion cannot settle this page; always a gap |
-| `resolved` | present | Docling ran and its opinion checked out against the native text |
-| `unresolved` | present | Docling ran, but its opinion did not settle the page; a gap |
-
-To count reviews, count `resolved` and `unresolved`, not pages with reasons.
-`docling` appears in a page's `engines` only if that page was reviewed, and in
-the document's list only if at least one page was. In reports from earlier
-versions, `unresolved` always means that Docling ran.
 
 **Sensitivity.** The folder holds the document's text and, on request, its
 images. Give it, including the report, the same access restrictions as the
@@ -356,15 +327,19 @@ for that level; such a log can contain paths and document text.
 **Intake into Knowflake.** Conversion never writes to a knowledge base.
 Install Core separately and pass it the original PDF, `document.md`,
 `mapping.json` and an explicit list of the assets you authorize. Core needs
-neither this package, the models nor `report.json`.
+neither this package nor `report.json`.
 
 ## CPU extra (`[cpu]`)
 
 The optional `cpu` extra installs the engines for local CPU conversion:
-LiteParse, pdfplumber, RapidOCR, ONNX Runtime (CPU) and Docling, plus, on
-Linux only, the CPU builds `torch==2.16.0+cpu` and `torchvision==0.29.2+cpu`
-so that no NVIDIA/CUDA wheels are pulled in. The base install above does not
-change. Only [conversion](#conversion) uses these engines.
+LiteParse, pdfplumber, RapidOCR and ONNX Runtime (CPU). The base install above
+does not change. Only [conversion](#conversion) uses these engines.
+
+```sh
+uv pip install "knowflake-convert[cpu]"
+# or
+pip install "knowflake-convert[cpu]"
+```
 
 **Attachments.** Before any other parser sees the
 snapshot, the conversion asks PDFium for the document's
@@ -386,9 +361,8 @@ uses only the models in its wheel; a missing or unusable model stops the
 conversion with `ocr_unavailable` instead of downloading. Recognized text is
 marked as OCR and never becomes a CSV or table row. Text that repeats the
 native text at the same place is dropped; a differing value is kept beside it
-and the page stays `partial`. Docling does not review such a page, so compare
-both readings with the original. A letter or digit read into a plain solid shape
-that cannot be one (a filled box or ellipse) is not given as text; a slim bar,
+and the page stays `partial`; compare both readings with the original. A letter
+or digit read into a plain solid shape that cannot be one (a filled box or ellipse) is not given as text; a slim bar,
 which may be an `I` or a dash, is kept and reported as uncertain, and so is a
 reading where the pixels differ only faintly. Known limitation: a shape stored
 with JPEG compression (seen at quality 75 and 95) is not recognized as plain, so
@@ -399,23 +373,8 @@ them, each visible region is written as a PNG of what the page shows. Vector
 drawings on a page with native text are not detected as visual content.
 
 Tested on CPython 3.12, Linux aarch64: liteparse 2.26.0, pdfplumber
-0.11.11, rapidocr 3.10.1, onnxruntime 1.32.0 (`CPUExecutionProvider`),
-docling 2.159.1, docling-ibm-models 4.0.6, torch 2.16.0+cpu and
-torchvision 0.29.2+cpu. Linux x86_64 resolves to the same CPU builds;
-other platforms are not tested.
-
-The `+cpu` builds come from the PyTorch CPU index. A published wheel cannot
-carry that index, so add it when installing on Linux:
-
-```sh
-uv pip install "knowflake-convert[cpu]" --torch-backend cpu
-# or
-pip install "knowflake-convert[cpu]" --extra-index-url https://download.pytorch.org/whl/cpu
-```
-
-In this workspace, `uv sync --package knowflake-convert --extra cpu` uses
-the lock, which takes torch and torchvision from the CPU index on Linux and
-from PyPI elsewhere.
+0.11.11, rapidocr 3.10.1 and onnxruntime 1.32.0 (`CPUExecutionProvider`).
+Other platforms are not tested.
 
 **Telemetry.** The official ONNX Runtime wheels turn Microsoft telemetry on
 by default. Once `onnxruntime` is imported (RapidOCR imports it), the
@@ -434,59 +393,7 @@ continued after it was called.
 
 **Models.** RapidOCR ships its PP-OCRv6 small detection/recognition and
 angle-classifier ONNX models inside its wheel (Apache-2.0, see
-`MODEL_LICENSES.md` in its dist-info). Docling's layout and table models are
-not installed with the package and are never bundled here: stage them
-explicitly, at pinned revisions, before working offline:
-
-```sh
-MODELS=/path/to/docling-models
-hf download docling-project/docling-layout-heron \
-  --revision 8f39ad3c0b4c58e9c2d2c84a38465abf757272d8 \
-  --local-dir "$MODELS/docling-project--docling-layout-heron"
-hf download docling-project/docling-models \
-  --revision fc0f2d45e2218ea24bce5045f58a389aed16dc23 \
-  --include 'model_artifacts/tableformer/accurate/*' \
-  --local-dir "$MODELS/docling-project--docling-models"
-```
-
-`hf` is installed by the extra (huggingface-hub). For conversion, set
-`DOCLING_ARTIFACTS_PATH` to that directory:
-
-```sh
-export DOCLING_ARTIFACTS_PATH="$MODELS"
-```
-
-To check the staged models with Docling directly, use this tested
-configuration (Docling 2.159.1):
-
-```python
-from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
-from docling.datamodel.base_models import InputFormat
-from docling.datamodel.pipeline_options import PdfPipelineOptions
-from docling.document_converter import DocumentConverter, PdfFormatOption
-
-options = PdfPipelineOptions(
-    artifacts_path="/path/to/docling-models",  # $MODELS above
-    do_ocr=False,
-    do_table_structure=True,  # TableFormer, default accurate mode
-    accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CPU),
-    enable_remote_services=False,
-)
-converter = DocumentConverter(
-    format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)}
-)
-```
-
-`do_ocr=False` is required: Docling enables OCR by default, and its default
-OCR engine looks for OCR models under `artifacts_path`, which the staging
-above does not provide, so pipeline setup fails. RapidOCR is used separately,
-with the models in its wheel, not through Docling. In the tested
-configuration Docling only read the staged models; with an empty
-`artifacts_path` it stopped with a "Download the model" error instead of
-downloading. Other Docling options are not covered by this test. Model licences:
-docling-layout-heron Apache-2.0, docling-models (TableFormer)
-CDLA-Permissive-2.0, as stated on their model cards. Keep the model files
-out of Git and do not redistribute them without their licence terms.
+`MODEL_LICENSES.md` in its dist-info). No other model is used or downloaded.
 
 The installed software carries its own licence files in each package's
 dist-info. Note that `opencv-python-headless`, a transitive dependency,
