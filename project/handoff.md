@@ -1,6 +1,6 @@
 # Knowflake: one knowledge base, many readers
 
-**2026-12-26 · Plans 0001–0005 and 0007 complete on `main` · `knowflake` 0.3.0 released 2026-12-23 · Plan 0006 integrated, final acceptance accepted 2026-12-25 · converter cleanup authorized, Docling role under research.** See [Resume here](#resume-here), the [vocabulary](../CONTEXT.md) and the [current package](../README.md). The owner confirmed E1–E61, including E22a–f, and the converter and workspace decisions E62–E69 below. The owner accepted [Spec 0001 R4](specs/2026-12-16-0001-document-ingest.md) as the planning baseline and approved [Plan 0001 R1](plans/2026-12-16-0001-document-ingest.md) on 2026-12-17.
+**2026-12-26 · Plans 0001–0005 and 0007 complete on `main` · `knowflake` 0.3.0 released 2026-12-23 · Plan 0006 integrated, final acceptance accepted 2026-12-25 · converter cleanup authorized, Docling review to be removed (#97).** See [Resume here](#resume-here), the [vocabulary](../CONTEXT.md) and the [current package](../README.md). The owner confirmed E1–E61, including E22a–f, and the converter and workspace decisions E62–E69 below. The owner accepted [Spec 0001 R4](specs/2026-12-16-0001-document-ingest.md) as the planning baseline and approved [Plan 0001 R1](plans/2026-12-16-0001-document-ingest.md) on 2026-12-17.
 
 ## Two ways to use the same evidence
 
@@ -120,7 +120,7 @@ State on 2026-12-26, `main` at `09edb705d0d92e51306f5c573436cd3e0fbd32b9`.
 | 0001 source ingest and citations | Complete, [Epic #1](https://github.com/legout/knowflake/issues/1) closed |
 | 0002 PDF inspection, 0003 search speed, 0004 structure and layout | Complete, [#18](https://github.com/legout/knowflake/issues/18), [#22](https://github.com/legout/knowflake/issues/22) and [#30](https://github.com/legout/knowflake/issues/30) closed |
 | 0005 native PDF text | Complete, [Epic #36](https://github.com/legout/knowflake/issues/36) closed |
-| 0006 CPU PDF conversion | Complete through step 6e ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69), [#85](https://github.com/legout/knowflake/pull/85), [#87](https://github.com/legout/knowflake/pull/87), [#89](https://github.com/legout/knowflake/pull/89), [#91](https://github.com/legout/knowflake/pull/91)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) accepted and closed 2026-12-25. Open: [#44](https://github.com/legout/knowflake/issues/44) (Docling role, owner decision after the [research round](research/2026-12-26-long-pdf-pipelines-on-cpu.md)), [#58](https://github.com/legout/knowflake/issues/58) (cost), [#92](https://github.com/legout/knowflake/issues/92) (unreadable font characters). Cleanup [#93](https://github.com/legout/knowflake/issues/93)–[#95](https://github.com/legout/knowflake/issues/95) authorized 2026-12-26 |
+| 0006 CPU PDF conversion | Complete through step 6e ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69), [#85](https://github.com/legout/knowflake/pull/85), [#87](https://github.com/legout/knowflake/pull/87), [#89](https://github.com/legout/knowflake/pull/89), [#91](https://github.com/legout/knowflake/pull/91)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) accepted and closed 2026-12-25. Open: [#44](https://github.com/legout/knowflake/issues/44) (epic; [R6](https://github.com/legout/knowflake/issues/97) removes the Docling review, [#98](https://github.com/legout/knowflake/issues/98) probes proposers), [#58](https://github.com/legout/knowflake/issues/58) (cost; Phase 2 after #97), [#92](https://github.com/legout/knowflake/issues/92) (notice authorized). Cleanup [#93](https://github.com/legout/knowflake/issues/93)–[#95](https://github.com/legout/knowflake/issues/95) authorized 2026-12-26 |
 | 0007 passage retrieval and S3 publication | Complete, [Epic #60](https://github.com/legout/knowflake/issues/60) closed |
 
 **Released.** `knowflake` 0.3.0 on 2026-12-23. `knowflake-convert` has no release.
@@ -136,9 +136,10 @@ State on 2026-12-26, `main` at `09edb705d0d92e51306f5c573436cd3e0fbd32b9`.
 **Next:**
 
 1. Cleanup, authorized by the owner on 2026-12-26: [#93](https://github.com/legout/knowflake/issues/93) retire `analyze`, [#94](https://github.com/legout/knowflake/issues/94) simplify conversion, [#95](https://github.com/legout/knowflake/issues/95) preflight publication and keep fatal causes. Lanes and dispatch: the foreman. Stop before each merge.
-2. Decide the Docling role on [#44](https://github.com/legout/knowflake/issues/44) (drop, opt-in or keep) after the [research round](research/2026-12-26-long-pdf-pipelines-on-cpu.md) on how other pipelines handle long mixed PDFs on CPU; then a Spec 0006 R6 and the cost work in [#58](https://github.com/legout/knowflake/issues/58).
-3. Owner decision on [#92](https://github.com/legout/knowflake/issues/92).
-4. A converter release is a separate owner gate.
+2. [#97](https://github.com/legout/knowflake/issues/97) removes the Docling second opinion (Spec 0006 R6; depends on #94). Acceptance is a full M03 run without any model: 782 headings, 288 tables, 1,376 `partial` pages, wall time and peak RSS against #51. Merge is the owner's.
+3. [#98](https://github.com/legout/knowflake/issues/98) probes table and order proposers for a native-text-proven tier (spike). Spec 0006 R7 only after the owner reads its note.
+4. [#92](https://github.com/legout/knowflake/issues/92): visible notice for private-use characters, authorized 2026-12-26.
+5. Phase 2 of [#58](https://github.com/legout/knowflake/issues/58) after #97; a converter release is a separate owner gate.
 
 Anything further, including steps 4–6 of the [order of work](#order-of-work), needs its own approval.
 

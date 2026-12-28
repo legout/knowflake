@@ -82,6 +82,8 @@ Extrapolated, unmeasured cost on our CPU for proposer inference: table pages (81
 
 Independent of A–D and without a spec change: the RapidOCR detection resize in #58 (`limit_type=max`, side 960–1216), checked against the 11 anchors and an unchanged OCR block count on M03.
 
+**Decided 2026-12-26 (owner, on #44):** A → [#97](https://github.com/legout/knowflake/issues/97) (Spec R6, after #94); D → spike [#98](https://github.com/legout/knowflake/issues/98) before any R7; #92 → visible notice for private-use characters.
+
 ## Not found
 
 - CPU seconds per page for RapidDoc, MinerU's pipeline, Unstructured and PP-StructureV3 as a whole (only per-model milliseconds or x86 FAQ figures); peak RAM for Marker, LiteParse and Unstructured.
