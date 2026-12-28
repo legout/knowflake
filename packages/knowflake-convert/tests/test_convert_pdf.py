@@ -152,6 +152,15 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual((page['status'], page['issues']), ('text', []))
 
     @contextlib.contextmanager
+    def offline(self):
+        """Refuse DNS and connections, and fail afterwards if either was attempted, even when the attempt was
+        swallowed."""
+        with (mock.patch('socket.getaddrinfo', side_effect=AssertionError('DNS forbidden')) as resolve,
+              mock.patch('socket.socket.connect', side_effect=AssertionError('network forbidden')) as connect):
+            yield
+            self.assertFalse(resolve.called or connect.called, 'network was attempted')
+
+    @contextlib.contextmanager
     def transform_first_pass(self, transform):
         from liteparse import LiteParse
         original = LiteParse.parse_batches
@@ -661,7 +670,6 @@ class ConvertPdfTests(unittest.TestCase):
 
     def test_overlapping_proposed_tables_are_not_kept(self):
         from knowflake_convert import tables
-        verdicts, verify = [], tables._verify
         content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8), bold_table(BAD, 252)))
         self.source.write_bytes(bold_pdf(content))
 
@@ -670,23 +678,36 @@ class ConvertPdfTests(unittest.TestCase):
             first = next(block for block in page.blocks if block.kind == 'table')
             return [dataclasses.replace(page, blocks=[*page.blocks, dataclasses.replace(first)])]
 
-        def record(rects, box, native, corroboration, header=None):
-            result = verify(rects, box, native, corroboration, header)
-            verdicts.append((box[3], result is not None))
-            return result
+        for name, transform in (('alone', None), ('duplicated', duplicate_proposal)):
+            with self.subTest(proposal=name):
+                self.output = self.root / name
+                verdicts, verify = [], tables._verify
 
-        with (self.transform_first_pass(duplicate_proposal),
-              mock.patch.object(tables, '_verify', side_effect=record)):
-            report = self.convert()
-        document = (self.output / 'document.md').read_bytes()
-        self.assert_disputed(report['pages'][0], ['structure_unresolved', 'table_unresolved'], document)
-        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
-        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
-        self.assertFalse(list(self.output.glob('tables/*.csv')))
-        for row in GOOD + BAD:
-            for value in row:
-                if value:
-                    self.assertIn(value.encode(), document)
+                def record(rects, box, native, corroboration, header=None, verify=verify, verdicts=verdicts):
+                    result = verify(rects, box, native, corroboration, header)
+                    verdicts.append((box[3], result is not None))
+                    return result
+
+                with (self.transform_first_pass(transform) if transform else contextlib.nullcontext(),
+                      mock.patch.object(tables, '_verify', side_effect=record)):
+                    report = self.convert()
+                # the upper grid passes on its own and the lower one fails, whatever the proposals are
+                self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+                document = (self.output / 'document.md').read_bytes()
+                self.assert_disputed(report['pages'][0], ['structure_unresolved', 'table_unresolved'], document)
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                kept = [item for item in mapping['items'] if item['kind'] == 'table']
+                if transform is None:  # the premise: alone, the good table is kept and exactly its CSV is written
+                    self.assertEqual(len(kept), 1)
+                    with (self.output / kept[0]['path']).open(encoding='utf-8', newline='') as f:
+                        self.assertEqual(list(csv.reader(f)), GOOD)
+                else:  # a second proposal of the same table leaves neither table kept
+                    self.assertFalse(kept)
+                    self.assertFalse(list(self.output.glob('tables/*.csv')))
+                    for row in GOOD + BAD:
+                        for value in row:
+                            if value:
+                                self.assertIn(value.encode(), document)
 
     def test_markup_and_hyphen_survive_beside_kept_table(self):
         from knowflake_convert import tables
@@ -844,7 +865,8 @@ class ConvertPdfTests(unittest.TestCase):
                     os.environ.pop('DOCLING_ARTIFACTS_PATH', None)  # ignored whatever its value (Spec 0006 R6)
                     if artifacts is not None:
                         os.environ['DOCLING_ARTIFACTS_PATH'] = artifacts
-                    with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 3]):
+                    with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 3]),
+                          self.offline()):  # a dropped and an order-conflict page: neither may touch the network
                         report = self.convert()
                 self.assertEqual((report['schema_version'], report['status'], report['page_count']), (1, 'partial', 5))
                 self.assertEqual([engine['name'] for engine in report['engines']],
@@ -865,15 +887,20 @@ class ConvertPdfTests(unittest.TestCase):
                         self.assertEqual(document.count(value), 1)
                     positions = [document.index(value) for value in order]
                     self.assertEqual(positions, sorted(positions))  # complete, once, in native order
+                    page = report['pages'][number - 1]
+                    native_blocks = [block for block in page['blocks'] if block['method'] == 'native']
                     for value in order:
+                        self.assertTrue(any(value in document[slice(*block['byte_range'])] for block in native_blocks),
+                                        f'{value!r} is not given by a native block of page {number}')
                         self.assertTrue(any(value in document[slice(*item['byte_range'])]
                                             and item['locations'] == [{'pdf_page': number}]
                                             for item in mapping['items'] if item['kind'] == 'text'))
                 for number in (3, 4, 5):
                     page = report['pages'][number - 1]
+                    notices = [document[slice(*block['byte_range'])] for block in page['blocks']
+                               if block['method'] == 'generated' and block['kind'] == 'notice']
                     self.assertIn(f'*Conversion notice (PDF page {number}): layout structure is unresolved; '
-                                  'text follows native order.*'.encode(),
-                                  [document[slice(*block['byte_range'])] for block in page['blocks']])
+                                  'text follows native order.*'.encode(), notices)
                     for block in page['blocks']:
                         self.assertIn('box', block)
                         self.assertIn('native_byte_ranges', block)
@@ -1738,6 +1765,8 @@ class ConvertPdfTests(unittest.TestCase):
         if native:  # LiteParse returned no page: the heading rule sees native order only
             self.assertIn('structure_unresolved', page['issues'])
             self.assertEqual(page['status'], 'partial')
+        elif 'table_unresolved' not in page['issues']:  # an unclear table takes the same fallback; nothing else may
+            self.assertNotIn('structure_unresolved', page['issues'])
         blocks = self.native_blocks(report)
         self.assertEqual(sorted(' '.join(text.removeprefix('# ').removeprefix('## ') for _, text in blocks).split()),
                          sorted(' '.join(printed[0] for printed in lines).split()))
@@ -1859,6 +1888,7 @@ class ConvertPdfTests(unittest.TestCase):
                       as find):
                     report = self.convert()
                 self.assertEqual(find.call_count, int(usable))
+                self.assert_accepted(report['pages'][0])  # a drawing alone disputes nothing, whatever the frame
                 self.assertNotIn('docling', [engine['name'] for engine in report['engines']])
                 self.assertEqual(('pdfplumber' in report['pages'][0]['engines'],
                                   'pdfplumber' in [engine['name'] for engine in report['engines']]),
@@ -1917,6 +1947,7 @@ class ConvertPdfTests(unittest.TestCase):
         with mock.patch.object(Page, 'find_tables', autospec=True, side_effect=find) as found:
             report = self.convert()
         self.assertEqual(found.call_count, 0)
+        self.assert_accepted(report['pages'][0])
         self.assertNotIn('pdfplumber', report['pages'][0]['engines'])
         self.assertNotIn('pdfplumber', [engine['name'] for engine in report['engines']])
         self.assertIn('Circuit diagram', (self.output / 'document.md').read_text(encoding='utf-8'))

@@ -288,7 +288,7 @@ class TableConversionTests(unittest.TestCase):
                 page = self.assert_page('partial', ['structure_unresolved', 'table_unresolved'])
                 document, mapping, _ = self.outputs()
                 notices = b' '.join(document[slice(*block['byte_range'])] for block in page['blocks']
-                                    if block['kind'] == 'notice')
+                                    if block['method'] == 'generated' and block['kind'] == 'notice')
                 self.assertIn(b'a table\'s cell structure is unresolved; its text is not given as a table or rows',
                               notices)
                 self.assertIn(b'layout structure is unresolved; text follows native order', notices)
@@ -331,7 +331,7 @@ class TableConversionTests(unittest.TestCase):
                 self.assertEqual(report['status'], 'partial')
                 page = self.assert_page('partial', ['structure_unresolved', 'table_unresolved'])
                 notices = b' '.join(document[slice(*block['byte_range'])] for block in page['blocks']
-                                    if block['kind'] == 'notice')
+                                    if block['method'] == 'generated' and block['kind'] == 'notice')
                 self.assertIn(b"a table\'s cell structure is unresolved; its text is not given as a table or rows",
                               notices)
                 for value in ('000', first_value, 'first record', '001', '-5', 'cafØ, tea', '002', '+8', 'say "hi"'):
