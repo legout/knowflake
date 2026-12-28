@@ -1,5 +1,7 @@
 # 0006 · Local CPU PDF conversion
 
+> **Amended 2026-12-28:** Owner decision of 2026-12-26 on [#92](https://github.com/legout/knowflake/issues/92): Unicode private-use characters (U+E000 to U+F8FF) in a page's native text stay unchanged in the reading copy and the CSV files. Such a page gets the issue `private_use_characters` and one notice, "N characters can only be shown by the document's font" ("1 character" for one), and is `partial`. N counts each occurrence in the native text; OCR text is not counted. No replacement is guessed; `extract` and `inspect` are unchanged.
+
 > **Amended 2026-12-26:** [R6](./2026-12-26-0006-r6-no-second-opinion.md) removes the Docling second opinion. Its rules in C2, C3, C5, C6 and the acceptance examples below are history.
 
 **R1 · Owner-approved for implementation planning · 2026-12-21.** The owner selected “R1 freigeben” for the written C1–C6 and acceptance examples. The owner requested implementation of PDFium + LiteParse + pdfplumber + RapidOCR with Docling as a selective second opinion. The owner selected one converter-only `cpu` extra subject to licence and compatibility checks, a portable folder with opt-in images, and aborting when required Docling models are absent. This revision defines the interface, routing and acceptance below. No release, model redistribution or change to Core.

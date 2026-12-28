@@ -445,8 +445,12 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
                                                None if None in spans else spans))
     if headings.unwritten(index, text, recognized):
         issues.add("heading_unresolved")
+    # Basic Multilingual Plane private use: only the document's own font says what these show.
+    private = sum("\ue000" <= char <= "\uf8ff" for char in text)
+    if private:
+        issues.add("private_use_characters")
     _visual_blocks(visuals, number, writer, blocks)
-    _gap_notices(issues, number, writer, blocks)
+    _gap_notices(issues, number, writer, blocks, private)
     method = "mixed" if visuals.texts else "native"
     return _page(number, "partial" if issues else "text", method, issues, blocks, extra)
 
@@ -464,9 +468,11 @@ def _visual_blocks(visuals, number, writer, blocks):
         blocks.append(writer.block("\n".join(_escape(line) for line in lines), number, "text", "ocr", box))
 
 
-def _gap_notices(issues, number, writer, blocks):
+def _gap_notices(issues, number, writer, blocks, private=0):
+    characters = f"{private} character{'' if private == 1 else 's'}"
     for issue in sorted(issues & set(_GAPS)):
-        blocks.append(writer.block(_notice(number, _GAPS[issue]), number, "notice", "generated"))
+        what = _GAPS[issue].format(characters=characters)
+        blocks.append(writer.block(_notice(number, what), number, "notice", "generated"))
 
 
 _GAPS = {
@@ -476,6 +482,7 @@ _GAPS = {
     "ocr_uncertain": "some text in image content could not be recognized reliably; it is missing or may be wrong",
     "ocr_layout_unresolved": "text recognized side by side may be a table or columns; no cell or row is claimed",
     "form_fields_unconverted": "form fields on this page are not converted",
+    "private_use_characters": "{characters} can only be shown by the document's font",
     "unknown_observation": "the page content could not be fully inventoried",
     "position_incomplete": "some native text positions are unknown",
     "metadata_incomplete": "some page metadata could not be read",
