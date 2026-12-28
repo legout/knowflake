@@ -24,7 +24,6 @@ from .geometry import _clip, _enclose, _to_page, _transform, _union
 from .inspection import _FORM_DEPTH, InspectionError
 from .tables import _centre, _inside, _overlaps
 
-CONFLICT = "ocr_value_conflict"
 _SCALE = 4  # pixels per PDF unit (288 dpi)
 _MAX_SIDE = 5000  # pixels; larger pages render at a lower scale so one page raster stays bounded
 _MIN_TEXT = 3  # PDF units; a thinner region cannot hold readable text

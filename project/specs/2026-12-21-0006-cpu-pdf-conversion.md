@@ -1,5 +1,7 @@
 # 0006 · Local CPU PDF conversion
 
+> **Amended 2026-12-26:** [R6](./2026-12-26-0006-r6-no-second-opinion.md) removes the Docling second opinion. Its rules in C2, C3, C5, C6 and the acceptance examples below are history.
+
 **R1 · Owner-approved for implementation planning · 2026-12-21.** The owner selected “R1 freigeben” for the written C1–C6 and acceptance examples. The owner requested implementation of PDFium + LiteParse + pdfplumber + RapidOCR with Docling as a selective second opinion. The owner selected one converter-only `cpu` extra subject to licence and compatibility checks, a portable folder with opt-in images, and aborting when required Docling models are absent. This revision defines the interface, routing and acceptance below. No release, model redistribution or change to Core.
 
 ## Outcome

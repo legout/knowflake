@@ -21,7 +21,14 @@ INJECT = r'''
 import builtins
 import sys
 mode = sys.argv.pop(1)
-if mode == 'missing_extra':
+if mode == 'no_models':
+    original = builtins.__import__
+    def importing(name, *args, **kwargs):
+        if name.split('.')[0] in {'docling', 'docling_core', 'docling_ibm_models', 'torch', 'torchvision'}:
+            raise ImportError('model imports forbidden')
+        return original(name, *args, **kwargs)
+    builtins.__import__ = importing
+elif mode == 'missing_extra':
     original = builtins.__import__
     def importing(name, *args, **kwargs):
         if name == 'liteparse' or name.startswith('liteparse.'):
@@ -65,9 +72,9 @@ class ConvertCliTests(unittest.TestCase):
         prefix = ['knowflake-convert'] if inject is None else [sys.executable, '-c', INJECT, inject]
         return [*prefix, 'convert', str(self.source), '--output', str(self.output), *args]
 
-    def cli(self, *args, inject=None, stdout=subprocess.PIPE, preexec_fn=None):
+    def cli(self, *args, inject=None, stdout=subprocess.PIPE, preexec_fn=None, env=None):
         return subprocess.run(self.command(*args, inject=inject), cwd=self.root, stdout=stdout,
-                              stderr=subprocess.PIPE, text=True, timeout=60, preexec_fn=preexec_fn)
+                              stderr=subprocess.PIPE, text=True, timeout=60, preexec_fn=preexec_fn, env=env)
 
     @staticmethod
     def close_process(proc):
@@ -177,34 +184,56 @@ class ConvertCliTests(unittest.TestCase):
         self.assertEqual((report['schema_version'], report['status']), (1, 'partial'))
         self.assertEqual(report, json.loads((self.output / 'report.json').read_text(encoding='utf-8')))
         page = report['pages'][1]
-        self.assertEqual(page['second_pass'], 'not_needed')
-        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
+        self.assertIn('table_unresolved', page['issues'])
         self.assertNotIn('docling', page['engines'])
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
         self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
         self.assert_private(result.stderr)
 
-    def test_required_late_model_missing_then_easy_retry(self):
+    def test_disputed_page_needs_no_models_or_artifacts(self):
         self.source.write_bytes(make_pdf([line('First easy page', 20, 160),
                                           grid(variant='missing_parent'),
                                           ' '.join((line('CPU 200 kB', 20, 160),
                                                     line('Last lower text', 20, 130),
                                                     line('Right upper', 110, 160),
                                                     line('Right lower', 110, 130)))]))
-        before = set(self.root.iterdir())
-        result = self.cli('--json')
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(json.loads(result.stdout), {'schema_version': 1, 'kind': 'pdf_conversion',
-                                                     'status': 'error', 'code': 'docling_unavailable'})
-        self.assert_private(result.stderr)
-        self.assertEqual(set(self.root.iterdir()), before)
-        self.assertFalse(self.output.exists())
-        self.source.write_bytes(make_pdf([line('Easy retry page', 20, 160)]))
-        retry = self.cli('--json')
-        self.assertEqual(retry.returncode, 0, retry.stderr)
-        document, _ = self.assert_report(json.loads(retry.stdout), 'ok')
-        self.assertIn('Easy retry page', document)
+        previous = None
+        for index, value in enumerate((None, '', str(self.root / 'missing-models'))):
+            with self.subTest(artifacts=value):
+                env = os.environ.copy()
+                if value is None:
+                    env.pop('DOCLING_ARTIFACTS_PATH', None)
+                else:
+                    env['DOCLING_ARTIFACTS_PATH'] = value
+                result = self.cli('--json', inject='no_models', env=env)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual((report['schema_version'], report['status']), (1, 'partial'))
+                page = report['pages'][2]
+                self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved']))
+                document = (self.output / 'document.md').read_bytes()
+                self.assertIn(b'layout structure is unresolved; text follows native order', document)
+                values = [b'CPU 200 kB', b'Last lower text', b'Right upper', b'Right lower']
+                for text in values:
+                    self.assertEqual(document.count(text), 1)
+                self.assertEqual([document.index(text) for text in values], sorted(document.index(text) for text in values))
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                mapped = b'\n'.join(document[slice(*item['byte_range'])] for item in mapping['items']
+                                    if item['kind'] == 'text' and item['locations'] == [{'pdf_page': 3}])
+                for text in values:
+                    self.assertIn(text, mapped)
+                for reported in report['pages']:
+                    self.assertEqual(set(reported), {'pdf_page', 'status', 'method', 'engines', 'issues', 'blocks'})
+                    self.assertNotIn('docling', reported['engines'])
+                self.assertNotIn('docling', [engine['name'] for engine in report['engines']])
+                self.assert_private(result.stderr)
+                current = (document, (self.output / 'mapping.json').read_bytes(),
+                           (self.output / 'report.json').read_bytes())
+                if previous is not None:
+                    self.assertEqual(current, previous)
+                previous = current
+                self.output.rename(self.root / f'converted-{index}')
 
     def test_invalid_usage_is_not_an_unknown_command(self):
         for args in (('--unknown-option',), ('--images=bad',), ('extra-argument',)):

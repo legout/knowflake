@@ -10,6 +10,8 @@ import io
 import itertools
 import json
 import logging
+import os
+import re
 import signal
 import tempfile
 import unittest
@@ -22,9 +24,9 @@ from knowflake_convert import InspectionError, conversion, inspect_pdf
 from PIL import Image, ImageDraw
 from rapidocr import RapidOCR
 from rapidocr.utils.output import RapidOCROutput
-from test_conversion import line, make_pdf, outlined_pdf, with_annotation
+from test_conversion import line, make_pdf, outlined_pdf, with_annotation, without_models
 from test_conversion_tables import grid
-from test_conversion_visual import scanned_pdf
+from test_conversion_visual import controlled_lines, raster, scanned_pdf
 
 
 GOOD = [['Code', 'Value', 'Remark'], ['001', '-5', 'tea'], ['002', '+8', 'milk']]
@@ -81,6 +83,23 @@ def lined_table(rows, top, across=True, down=False, xs=(15, 60, 100, 190)):
     return ' '.join(['0.5 w', *rules, *cells])
 
 
+def unreadable_page(data, number):
+    """Redefine one ``make_pdf`` page (1-based) with a zero-width CropBox in an incremental update: PDFium cannot read
+    its text (Spec 0004 R2), so the converter meets a failed native page."""
+    previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+    size = re.search(rb'/Size (\d+)', data).group(1)
+    number = 6 + 2 * (number - 1)  # make_pdf numbers page i's content 5 + 2i and its page object 6 + 2i
+    match = re.search(rb'\n%d 0 obj\n(.*?)\nendobj' % number, data, re.DOTALL)
+    assert match is not None
+    out = bytearray(data)
+    offset = len(out)
+    out.extend(b'%d 0 obj\n' % number + match.group(1)[:-2] + b' /CropBox [20 0 20 200] >>\nendobj\n')
+    xref = len(out)
+    out.extend(b'xref\n%d 1\n%010d 00000 n \n' % (number, offset))
+    out.extend(b'trailer\n<< /Size %s /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n' % (size, previous, xref))
+    return bytes(out)
+
+
 class ConvertPdfTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -94,7 +113,8 @@ class ConvertPdfTests(unittest.TestCase):
         convert = getattr(knowflake_convert, 'convert_pdf', None)
         if not callable(convert):
             self.fail('public convert_pdf is missing')
-        result = convert(self.source, output=self.output, **kwargs)
+        with without_models():  # Spec 0006 R6: no page may need the second-opinion packages
+            result = convert(self.source, output=self.output, **kwargs)
         assert isinstance(result, dict)
         return result
 
@@ -120,28 +140,25 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertTrue(document[start:end].decode('utf-8'))
                 self.assertEqual(item['locations'], [{'pdf_page': 1}])
 
+    def assert_disputed(self, page, issues, document):
+        """A disputed page: ``partial`` with exactly ``issues``, its notice in the reading copy, no model engine."""
+        self.assertEqual((page['status'], page['issues']), ('partial', issues))
+        notices = b' '.join(document[slice(*block['byte_range'])] for block in page['blocks']
+                            if block['kind'] == 'notice')
+        self.assertIn(b'layout structure is unresolved; text follows native order', notices)
+        self.assertNotIn('docling', page['engines'])
+
+    def assert_accepted(self, page):
+        self.assertEqual((page['status'], page['issues']), ('text', []))
+
     @contextlib.contextmanager
-    def observed_reviews(self):
-        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
-        from docling.datamodel.base_models import ConversionStatus, InputFormat
-        from docling.datamodel.document import ConversionResult, InputDocument
-        from docling.document_converter import DocumentConverter
-        from docling_core.types.doc.base import Size
-        from docling_core.types.doc.document import DoclingDocument
-
-        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
-
-        def inconclusive(_converter, *args, **kwargs):
-            first, last = kwargs['page_range']
-            opinion = DoclingDocument(name='inconclusive')
-            for page in range(first, last + 1):
-                opinion.add_page(page_no=page, size=Size(width=200, height=200))
-            return ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
-
-        with (mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
-              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
-              mock.patch.object(DocumentConverter, 'convert', autospec=True, side_effect=inconclusive) as review):
-            yield review
+    def offline(self):
+        """Refuse DNS and connections, and fail afterwards if either was attempted, even when the attempt was
+        swallowed."""
+        with (mock.patch('socket.getaddrinfo', side_effect=AssertionError('DNS forbidden')) as resolve,
+              mock.patch('socket.socket.connect', side_effect=AssertionError('network forbidden')) as connect):
+            yield
+            self.assertFalse(resolve.called or connect.called, 'network was attempted')
 
     @contextlib.contextmanager
     def transform_first_pass(self, transform):
@@ -156,13 +173,13 @@ class ConvertPdfTests(unittest.TestCase):
         with mock.patch.object(LiteParse, 'parse_batches', wrapped):
             yield
 
-    def test_clear_grid_with_surrounding_text_needs_no_review(self):
+    def test_clear_grid_with_surrounding_text_is_accepted(self):
         content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
         self.source.write_bytes(make_pdf([content]))
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][0]['second_pass'], 'not_needed')
+        report = self.convert()
+        self.assertEqual(report['status'], 'ok')
+        self.assert_accepted(report['pages'][0])
+        self.assertNotIn('docling', [engine['name'] for engine in report['engines']])
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
 
@@ -175,16 +192,15 @@ class ConvertPdfTests(unittest.TestCase):
                       if page.text_items[i].text != 'After table']) for block in page.blocks]
             return [dataclasses.replace(page, blocks=blocks)]
 
-        with self.transform_first_pass(omit_after), self.observed_reviews() as review:
+        with self.transform_first_pass(omit_after):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertIn('page_unaccounted', report['pages'][0]['second_pass_reasons'])
-        self.assertEqual(report['pages'][0]['second_pass'], 'unresolved')
+        document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(report['pages'][0], ['structure_unresolved'], document)
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
-        self.assertIn(b'After table', (self.output / 'document.md').read_bytes())
+        self.assertLess(document.index(b'| Code'), document.index(b'After table'))
 
-    def test_table_survives_an_inconclusive_reading_order_review(self):
+    def test_table_survives_a_reading_order_conflict(self):
         content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
         self.source.write_bytes(make_pdf([content]))
 
@@ -196,14 +212,11 @@ class ConvertPdfTests(unittest.TestCase):
             items[after] = dataclasses.replace(items[after], y=before.y)
             return [dataclasses.replace(page, text_items=items)]
 
-        with self.transform_first_pass(conflict), self.observed_reviews() as review:
+        with self.transform_first_pass(conflict):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(review.call_args.kwargs['page_range'], (1, 1))
         page = report['pages'][0]
-        self.assertEqual(page['second_pass'], 'unresolved')
-        self.assertIn('reading_order_conflict', page['second_pass_reasons'])
         document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(page, ['structure_unresolved'], document)
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
         self.assertLess(document.index(b'Before table'), document.index(b'| Code'))
@@ -213,6 +226,45 @@ class ConvertPdfTests(unittest.TestCase):
         for item in mapping['items']:
             if item['kind'] == 'text':
                 self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
+
+    def test_column_order_conflict_keeps_native_order_with_a_notice(self):
+        # Printed row by row where the columns read top to bottom: the first pass cannot verify an order, and the
+        # column order a valid second opinion once settled is not taken either (Spec 0006 R6).
+        printed = [line('A heading spanning both body columns', 20, 180), line('Left top', 20, 150),
+                   line('Right top', 120, 150), line('Left bottom', 20, 120), line('Right bottom', 120, 120)]
+        self.source.write_bytes(make_pdf([line('Easy page', 20, 160), ' '.join(printed)]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertEqual([words.split() for words in list(extraction)[1].text.splitlines()],
+                             [['A', 'heading', 'spanning', 'both', 'body', 'columns'], ['Left', 'top', 'Right', 'top'],
+                              ['Left', 'bottom', 'Right', 'bottom']])
+        from liteparse import LiteParse
+        parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
+                           keep_headers_footers=True, preserve_very_small_text=True)
+        page = next(p for batch in parser.parse_batches(self.source.read_bytes(), batch_size=16)
+                    for p in batch.result.pages if p.page_num == 2)
+        body, = [block for block in page.blocks if block.text_item_indices[1:]]
+        self.assertLess(page.text_items[body.text_item_indices[0]].x, page.text_items[body.text_item_indices[1]].x)
+        self.assertEqual([page.text_items[k].text for k in body.text_item_indices],
+                         ['Left top', 'Right top', 'Left bottom', 'Right bottom'])  # read by rows, not by columns
+        report = self.convert()
+        self.assertEqual((report['status'], [p['status'] for p in report['pages']]), ('partial', ['text', 'partial']))
+        page = report['pages'][1]
+        self.assertEqual((page['method'], page['issues'], page['engines']),
+                         ('native', ['structure_unresolved'], ['pdfium', 'liteparse']))
+        document = (self.output / 'document.md').read_bytes()
+        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+                      document)
+        order = [value.encode() for value in ('A heading spanning both body columns', 'Left top', 'Right top',
+                                               'Left bottom', 'Right bottom')]
+        positions = [document.index(value) for value in order]
+        self.assertEqual(positions, sorted(positions))  # as printed, row by row: not the left column, then the right
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(mapping['coverage']['pages'][1],
+                         {'pdf_page': 2, 'status': 'partial', 'method': 'native', 'issues': ['structure_unresolved']})
+        for value in order:
+            self.assertEqual(document.count(value), 1)
+            self.assertTrue(any(value in document[slice(*item['byte_range'])] and item['locations'] == [{'pdf_page': 2}]
+                                for item in mapping['items'] if item['kind'] == 'text'))
 
     def test_numeric_first_row_or_repeated_header_number_is_not_a_table(self):
         cases = {
@@ -230,18 +282,14 @@ class ConvertPdfTests(unittest.TestCase):
                 cells = [line(value, columns[i] + 2, y, 7) for row, y in zip(rows, (155, 130, 105), strict=True)
                          for i, value in enumerate(row)]
                 self.source.write_bytes(make_pdf([' '.join(rules + cells)]))
-                with self.observed_reviews() as review:
-                    report = self.convert()
+                report = self.convert()
                 document = (self.output / 'document.md').read_bytes()
                 mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
-                self.assertEqual(review.call_count, 0)
-                self.assertEqual(report['pages'][0]['status'], 'partial')
-                self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+                self.assert_disputed(report['pages'][0], ['structure_unresolved', 'table_unresolved'], document)
                 self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
                 self.assertFalse(list(self.output.glob('tables/*.csv')))
                 for value in {value for row in rows for value in row}:
                     self.assertIn(value.encode(), document)
-                self.assertTrue(any(block['kind'] == 'notice' for block in report['pages'][0]['blocks']))
 
     def test_good_table_is_kept_on_a_disputed_page_in_either_order(self):
         from knowflake_convert import tables
@@ -263,16 +311,13 @@ class ConvertPdfTests(unittest.TestCase):
                         verdicts.append((box[3], result is not None))
                         return result
 
-                    with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+                    with mock.patch.object(tables, '_verify', side_effect=record):
                         report = self.convert()
                     self.assertEqual([v for _, v in sorted(verdicts, reverse=True)],
                                      [good_first, not good_first])
                     page = report['pages'][0]
-                    self.assertEqual(review.call_count, 0)
-                    self.assertEqual(page['status'], 'partial')
-                    self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
-                    self.assertIn('table_unresolved', page['issues'])
                     document = (self.output / 'document.md').read_bytes()
+                    self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'], document)
                     notices = b' '.join(document[slice(*block['byte_range'])].lower()
                                         for block in page['blocks'] if block['kind'] == 'notice')
                     self.assertIn(b'a table', notices)
@@ -322,7 +367,7 @@ class ConvertPdfTests(unittest.TestCase):
                         if item['kind'] == 'text':
                             self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
 
-    def test_invalid_bold_headers_are_rejected_on_otherwise_accepted_pages(self):
+    def test_invalid_bold_headers_leave_their_tables_as_text(self):
         cases = [([['9', '7', '5'], ['IOx', 'IOy', 'IOz'], ['GND', 'VCC', 'NC']], (15, 70, 120, 190)),
                  ([['Speed 1:', '0', 'PWM 1:', '0'], ['Speed 2:', '10', 'PWM 2:', '1'],
                    ['Speed 3:', '20', 'PWM 3:', '2']], (15, 60, 105, 150, 190))]
@@ -330,31 +375,25 @@ class ConvertPdfTests(unittest.TestCase):
             with self.subTest(case=number):
                 self.output = self.root / f'header-{number}'
                 self.source.write_bytes(bold_pdf(bold_table(rows, 370, xs) + ' ' + line('Closing words', 15, 300, 8)))
-                with self.observed_reviews() as review:
-                    report = self.convert()
+                report = self.convert()
                 page = report['pages'][0]
-                self.assertEqual(review.call_count, 0)
-                self.assertEqual(page['status'], 'partial')
-                self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
                 mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
                 self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
                 self.assertFalse(list(self.output.glob('tables/*.csv')))
                 document = (self.output / 'document.md').read_bytes()
+                self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'], document)
                 for row in rows:
                     for value in row:
                         self.assertIn(value.encode(), document)
-                self.assertTrue(any(block['kind'] == 'notice' for block in page['blocks']))
 
     def test_good_table_is_kept_beside_numeric_header_table(self):
         numeric = [['9', '7', '5'], ['IOx', 'IOy', 'IOz'], ['GND', 'VCC', 'NC']]
         content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8),
                             bold_table(numeric, 252)))
         self.source.write_bytes(bold_pdf(content))
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][0]['status'], 'partial')
-        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        report = self.convert()
+        self.assert_disputed(report['pages'][0], ['structure_unresolved', 'table_unresolved'],
+                             (self.output / 'document.md').read_bytes())
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         tables = [item for item in mapping['items'] if item['kind'] == 'table']
         self.assertEqual([item['path'] for item in tables], ['tables/0001.csv'])
@@ -388,17 +427,13 @@ class ConvertPdfTests(unittest.TestCase):
                     # without drawn candidates LiteParse alone proposes the table, as where the page boxes differ
                     ruled = contextlib.nullcontext() if drawn else mock.patch.object(
                         tables.RuledTables, 'candidates', return_value=None)
-                    with (ruled, mock.patch.object(tables, '_verify', side_effect=record),
-                          self.observed_reviews() as review):
+                    with ruled, mock.patch.object(tables, '_verify', side_effect=record):
                         report = self.convert()
                     self.assertIn(upper + lower, verified)  # every other check passes
                     page = report['pages'][0]
-                    self.assertEqual(review.call_count, 0)
-                    self.assertEqual(page['status'], 'partial')
-                    self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
-                    self.assertIn('table_unresolved', page['issues'])
                     self.assertFalse(list(self.output.glob('tables/*.csv')))
                     document = (self.output / 'document.md').read_bytes()
+                    self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'], document)
                     for row in upper + lower:
                         for value in row:
                             self.assertIn(value.encode(), document)
@@ -418,10 +453,8 @@ class ConvertPdfTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.output = self.root / name.replace(' ', '-')
                 self.source.write_bytes(bold_pdf(content))
-                with self.observed_reviews() as review:
-                    report = self.convert()
-                self.assertEqual(review.call_count, 0)
-                self.assertEqual(report['pages'][0]['status'], 'text')
+                report = self.convert()
+                self.assert_accepted(report['pages'][0])
                 with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
                     self.assertEqual(list(csv.reader(f)), GOOD)
 
@@ -474,7 +507,7 @@ class ConvertPdfTests(unittest.TestCase):
                     return result
 
                 with (self.transform_first_pass(cut) if down else contextlib.nullcontext(),
-                      mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review):
+                      mock.patch.object(tables, '_verify', side_effect=record)):
                     report = self.convert()
                 part = [[value.replace(outside, '').replace('\n', ' ') for value in row] for row in rows]
                 self.assertIn(part, verified)  # every other check passes
@@ -484,11 +517,9 @@ class ConvertPdfTests(unittest.TestCase):
                         written.append(list(csv.reader(f)))
                 self.assertEqual(written, [GOOD])
                 page = report['pages'][0]
-                self.assertEqual(review.call_count, 0)
-                self.assertEqual(page['status'], 'partial')
-                self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
-                self.assertIn('table_unresolved', page['issues'])
-                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                raw = (self.output / 'document.md').read_bytes()
+                self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'], raw)
+                document = raw.decode('utf-8')
                 for text in (text for row in rows for value in row for text in value.split('\n')):
                     self.assertIn(text, document)
 
@@ -520,7 +551,7 @@ class ConvertPdfTests(unittest.TestCase):
                         verified.append(result and result['rows'])
                         return result
 
-                    with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews():
+                    with mock.patch.object(tables, '_verify', side_effect=record):
                         report = self.convert()
                     self.assertIn(rows, verified)  # every other check passes
                     written = []
@@ -530,12 +561,12 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertEqual(written, [rows] if kept else [])
                     page = report['pages'][0]
                     if not kept:
-                        self.assertEqual(page['status'], 'partial')
-                        self.assertEqual(page['second_pass_reasons'], ['table_structure_unresolved'])
-                        self.assertIn('table_unresolved', page['issues'])
-                        document = (self.output / 'document.md').read_text(encoding='utf-8')
+                        document = (self.output / 'document.md').read_bytes()
+                        self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'], document)
                         for value in (value for row in rows for value in row):
-                            self.assertIn(value, document)
+                            self.assertIn(value.encode(), document)
+                    elif not native_order:  # the kept table leaves nothing to dispute
+                        self.assert_accepted(page)
 
     def test_table_complete_at_both_edges_is_kept(self):
         rows = [['Index', 'Object', 'Meaning of the value'], ['6080h', 'VAR', 'Highest motor speed\nUnit: rpm'],
@@ -553,55 +584,34 @@ class ConvertPdfTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.output = self.root / name.replace(' ', '-')
                 self.source.write_bytes(bold_pdf(content, media=200.22))
-                with self.observed_reviews():
-                    report = self.convert()
-                self.assertNotIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+                report = self.convert()
+                self.assert_accepted(report['pages'][0])
                 with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
                     self.assertEqual(list(csv.reader(f)), [[value.replace('\n', ' ') for value in row] for row in rows])
 
-    def test_resolved_review_still_writes_text_without_a_table(self):
-        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
-        from docling.datamodel.base_models import ConversionStatus, InputFormat
-        from docling.datamodel.document import ConversionResult, InputDocument
-        from docling.document_converter import DocumentConverter
-        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
-        from docling_core.types.doc.common.reference import ProvenanceItem
-        from docling_core.types.doc.document import DoclingDocument
-        from docling_core.types.doc.labels import DocItemLabel
-        from test_conversion_tables import ROWS
-
-        self.source.write_bytes(make_pdf([grid()]))
-        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
-        opinion = DoclingDocument(name='text opinion')
-        opinion.add_page(page_no=1, size=Size(width=200, height=200))
-        for col, (left, right) in enumerate(((15, 70), (70, 120), (120, 190))):
-            for row, (bottom, top) in enumerate(((145, 170), (120, 145), (95, 120))):
-                value = ROWS[row][col]
-                opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
-                    page_no=1, charspan=(0, len(value)), bbox=BoundingBox(
-                        l=left, b=bottom, r=right, t=top, coord_origin=CoordOrigin.BOTTOMLEFT)))
-        result = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
-
+    def test_table_is_kept_when_the_first_pass_block_lost_an_item(self):
+        """A verified table replaces its own text even where LiteParse's table block does not account for the page (R5)."""
         def omit_item(pages):
             page, = pages
             blocks = [dataclasses.replace(block, text_item_indices=block.text_item_indices[:-1])
                       if block.kind == 'table' else block for block in page.blocks]
             return [dataclasses.replace(page, blocks=blocks)]
 
-        with (self.transform_first_pass(omit_item),
-              mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
-              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
-              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=result) as review):
+        self.source.write_bytes(make_pdf([grid()]))
+        with self.transform_first_pass(omit_item):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(report['pages'][0]['second_pass'], 'resolved')
-        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
-        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
-        self.assertFalse(list(self.output.glob('tables/*.csv')))
+        page = report['pages'][0]
         document = (self.output / 'document.md').read_bytes()
-        for row in ROWS:
-            for value in row:
-                self.assertIn(value.encode('utf-8'), document)
+        self.assert_disputed(page, ['structure_unresolved'], document)
+        self.assertEqual([block['kind'] for block in page['blocks']], ['page_marker', 'notice', 'table'])
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        table, = [item for item in mapping['items'] if item['kind'] == 'table']
+        self.assertEqual((table['path'], table['locations']), ('tables/0001.csv', [{'pdf_page': 1}]))
+        with (self.output / table['path']).open(encoding='utf-8', newline='') as f:
+            self.assertEqual(list(csv.reader(f)), [['Code', 'Value', 'Remark'], ['001', '-5', 'cafØ, tea'],
+                                                   ['002', '+8', 'say "hi"']])
+        self.assertIn('| Code | Value | Remark |\n| --- | --- | --- |\n| 001 | -5 | cafØ, tea |\n'
+                      '| 002 | +8 | say "hi" |'.encode('utf-8'), document)
 
     def test_confirmed_headings_around_good_table_on_disputed_page(self):
         from knowflake_convert import tables
@@ -619,13 +629,11 @@ class ConvertPdfTests(unittest.TestCase):
             verdicts.append((box[3], result is not None))
             return result
 
-        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+        with mock.patch.object(tables, '_verify', side_effect=record):
             report = self.convert()
         self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][1]['status'], 'partial')
-        self.assertIn('table_structure_unresolved', report['pages'][1]['second_pass_reasons'])
         document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(report['pages'][1], ['structure_unresolved', 'table_unresolved'], document)
         self.assertIn(b'## Above table', document)
         self.assertIn(b'## Between tables', document)
         self.assertIn(b'| Code', document)
@@ -647,24 +655,21 @@ class ConvertPdfTests(unittest.TestCase):
             verdicts.append((box[3], result is not None))
             return result
 
-        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+        with mock.patch.object(tables, '_verify', side_effect=record):
             report = self.convert()
         self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][0]['status'], 'partial')
-        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(report['pages'][0], ['structure_unresolved', 'table_unresolved'], document)
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         kept = [item for item in mapping['items'] if item['kind'] == 'table']
         self.assertEqual(len(kept), 1)
         with (self.output / kept[0]['path']).open(encoding='utf-8', newline='') as f:
             self.assertEqual(list(csv.reader(f)), GOOD)
-        document = (self.output / 'document.md').read_bytes()
         for value in ('Unit', 'Limit', 'Name', '003', 'low', 'high'):
             self.assertIn(value.encode(), document)
 
-    def test_overlapping_proposed_tables_are_not_kept_in_native_order(self):
+    def test_overlapping_proposed_tables_are_not_kept(self):
         from knowflake_convert import tables
-        verdicts, verify = [], tables._verify
         content = ' '.join((bold_table(GOOD, 370), line('Words between them', 15, 285, 8), bold_table(BAD, 252)))
         self.source.write_bytes(bold_pdf(content))
 
@@ -673,26 +678,36 @@ class ConvertPdfTests(unittest.TestCase):
             first = next(block for block in page.blocks if block.kind == 'table')
             return [dataclasses.replace(page, blocks=[*page.blocks, dataclasses.replace(first)])]
 
-        def record(rects, box, native, corroboration, header=None):
-            result = verify(rects, box, native, corroboration, header)
-            verdicts.append((box[3], result is not None))
-            return result
+        for name, transform in (('alone', None), ('duplicated', duplicate_proposal)):
+            with self.subTest(proposal=name):
+                self.output = self.root / name
+                verdicts, verify = [], tables._verify
 
-        with (self.transform_first_pass(duplicate_proposal), mock.patch.object(tables, '_verify', side_effect=record),
-              self.observed_reviews() as review):
-            report = self.convert()
-        self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][0]['status'], 'partial')
-        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
-        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
-        self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
-        self.assertFalse(list(self.output.glob('tables/*.csv')))
-        document = (self.output / 'document.md').read_bytes()
-        for row in GOOD + BAD:
-            for value in row:
-                if value:
-                    self.assertIn(value.encode(), document)
+                def record(rects, box, native, corroboration, header=None, verify=verify, verdicts=verdicts):
+                    result = verify(rects, box, native, corroboration, header)
+                    verdicts.append((box[3], result is not None))
+                    return result
+
+                with (self.transform_first_pass(transform) if transform else contextlib.nullcontext(),
+                      mock.patch.object(tables, '_verify', side_effect=record)):
+                    report = self.convert()
+                # the upper grid passes on its own and the lower one fails, whatever the proposals are
+                self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
+                document = (self.output / 'document.md').read_bytes()
+                self.assert_disputed(report['pages'][0], ['structure_unresolved', 'table_unresolved'], document)
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                kept = [item for item in mapping['items'] if item['kind'] == 'table']
+                if transform is None:  # the premise: alone, the good table is kept and exactly its CSV is written
+                    self.assertEqual(len(kept), 1)
+                    with (self.output / kept[0]['path']).open(encoding='utf-8', newline='') as f:
+                        self.assertEqual(list(csv.reader(f)), GOOD)
+                else:  # a second proposal of the same table leaves neither table kept
+                    self.assertFalse(kept)
+                    self.assertFalse(list(self.output.glob('tables/*.csv')))
+                    for row in GOOD + BAD:
+                        for value in row:
+                            if value:
+                                self.assertIn(value.encode(), document)
 
     def test_markup_and_hyphen_survive_beside_kept_table(self):
         from knowflake_convert import tables
@@ -709,12 +724,11 @@ class ConvertPdfTests(unittest.TestCase):
             verdicts.append((box[3], result is not None))
             return result
 
-        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+        with mock.patch.object(tables, '_verify', side_effect=record):
             report = self.convert()
         self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][0]['status'], 'partial')
         document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(report['pages'][0], ['structure_unresolved', 'table_unresolved'], document)
         self.assertNotIn(b'\x02', document)
         self.assertIn(b'\\*star\\* \\[note\\] inter-\nnational words', document)
         self.assertIn(b'| Code', document)
@@ -732,16 +746,14 @@ class ConvertPdfTests(unittest.TestCase):
             verdicts.append((box[3], result is not None))
             return result
 
-        with mock.patch.object(tables, '_verify', side_effect=record), self.observed_reviews() as review:
+        with mock.patch.object(tables, '_verify', side_effect=record):
             report = self.convert()
         self.assertEqual([v for _, v in sorted(verdicts, reverse=True)], [True, False])
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][0]['status'], 'partial')
-        self.assertIn('table_structure_unresolved', report['pages'][0]['second_pass_reasons'])
+        document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(report['pages'][0], ['structure_unresolved', 'table_unresolved'], document)
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         self.assertFalse([item for item in mapping['items'] if item['kind'] == 'table'])
         self.assertFalse(list(self.output.glob('tables/*.csv')))
-        document = (self.output / 'document.md').read_bytes()
         for row in GOOD + BAD:
             for value in row:
                 if value:
@@ -770,11 +782,12 @@ class ConvertPdfTests(unittest.TestCase):
                     verdicts.append(result is not None)
                     return result
 
-                with mock.patch.object(table_engine, '_verify', side_effect=record), self.observed_reviews() as review:
+                with mock.patch.object(table_engine, '_verify', side_effect=record):
                     report = self.convert()
                 self.assertEqual(verdicts, [True, False, True, True] if unclear else [True, True, True])
-                self.assertEqual(review.call_count, 0)
-                self.assertEqual(report['pages'][0]['status'], 'partial' if unclear else 'text')
+                self.assertEqual((report['pages'][0]['status'], report['pages'][0]['issues']),
+                                 ('partial', ['structure_unresolved', 'table_unresolved']) if unclear else ('text', []))
+                self.assert_accepted(report['pages'][1])
                 mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
                 tables = [item for item in mapping['items'] if item['kind'] == 'table']
                 self.assertEqual([item['path'] for item in tables],
@@ -787,47 +800,126 @@ class ConvertPdfTests(unittest.TestCase):
 
     def test_long_document_first_pass_covers_last_pages(self):
         self.source.write_bytes(make_pdf([line(f'Page {n:04d} text', 20, 160) for n in range(1, 1002)]))
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0, 'all physical pages should be first-pass accepted')
+        report = self.convert()
+        self.assertEqual(report['status'], 'ok')  # every physical page is first-pass accepted
         self.assertEqual(report['page_count'], 1001)
         document = (self.output / 'document.md').read_bytes()
         for number in (1000, 1001):
             page = report['pages'][number - 1]
-            self.assertEqual((page['status'], page['second_pass']), ('text', 'not_needed'))
+            self.assertEqual((page['status'], page['issues']), ('text', []))
             self.assertIn('liteparse', page['engines'])
             self.assertTrue(any(f'Page {number:04d} text'.encode() in document[slice(*b['byte_range'])]
                                 for b in page['blocks']))
 
-    def test_missing_first_pass_page_is_reviewed_without_liteparse_provenance(self):
-        self.source.write_bytes(make_pdf([line('First page', 20, 160), line('Missing page', 20, 160)]))
-        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-              self.observed_reviews() as review):
+    def test_dropped_first_pass_page_keeps_native_text_without_liteparse_provenance(self):
+        self.source.write_bytes(make_pdf([line('First page', 20, 160), ' '.join((line('Late native value 150 kB', 20, 160),
+                                                                                  line('Native lower text', 20, 130)))]))
+        with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(review.call_args.kwargs['page_range'], (2, 2))
+        self.assertEqual((report['status'], report['pages'][0]['status']), ('partial', 'text'))
         page = report['pages'][1]
-        self.assertIn('page_unaccounted', page['second_pass_reasons'])
-        self.assertEqual(page['second_pass'], 'unresolved')
-        self.assertNotIn('liteparse', page['engines'])
+        self.assertEqual((page['status'], page['method'], page['issues'], page['engines']),
+                         ('partial', 'native', ['structure_unresolved'], ['pdfium']))
+        document = (self.output / 'document.md').read_bytes()
+        self.assertEqual([block['kind'] for block in page['blocks']], ['page_marker', 'notice', 'text'])
+        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+                      document)
+        block = page['blocks'][2]
+        self.assertEqual(document[slice(*block['byte_range'])], b'Late native value 150 kB\nNative lower text')
+        self.assertEqual(block['box'], [0, 0, 200, 200])
+        self.assertIsNone(block['native_byte_ranges'])  # the whole native text: no exact byte-for-byte range
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
+        self.assertIn(block['byte_range'], [item['byte_range'] for item in mapping['items']
+                                            if item['locations'] == [{'pdf_page': 2}]])
 
     def test_document_engines_omit_first_pass_when_no_page_returned(self):
         self.source.write_bytes(make_pdf([line('Only page', 20, 160)]))
-        with (self.transform_first_pass(lambda pages: []), self.observed_reviews() as review):
+        with self.transform_first_pass(lambda pages: []):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertIn('page_unaccounted', report['pages'][0]['second_pass_reasons'])
+        self.assert_disputed(report['pages'][0], ['structure_unresolved'], (self.output / 'document.md').read_bytes())
         self.assertNotIn('liteparse', [engine['name'] for engine in report['engines']])
+
+    def test_mixed_document_publishes_every_page_without_models(self):
+        """An accepted, a dropped, an excluded-table and an order-conflict page in one conversion (Spec 0006 R6)."""
+        conflict = ' '.join((line('CPU 200 kB', 20, 160), line('Last lower text', 20, 130),
+                             line('Right upper', 110, 160), line('Right lower', 110, 130)))
+        self.source.write_bytes(make_pdf([
+            line('Easy first page 10 V', 20, 160), line('Easy second page 20 V', 20, 160),
+            ' '.join((line('Late native value 150 kB', 20, 160), line('Native lower text', 20, 130))),
+            grid(variant='missing_parent'), conflict]))
+        pages = [  # status, issues, engines that ran
+            ('text', [], ['pdfium', 'liteparse']),
+            ('text', [], ['pdfium', 'liteparse']),
+            ('partial', ['structure_unresolved'], ['pdfium']),  # LiteParse returned no page: native text only
+            ('partial', ['structure_unresolved', 'table_unresolved'], ['pdfium', 'liteparse', 'pdfplumber']),
+            ('partial', ['structure_unresolved'], ['pdfium', 'liteparse'])]
+        native = {3: ('Late native value 150 kB', 'Native lower text'),
+                  4: ('Min', 'Max', '001', '-5', 'cafØ, tea', '002', '+8', 'say "hi"', 'Limits'),
+                  5: ('CPU 200 kB', 'Last lower text', 'Right upper', 'Right lower')}  # as printed
+        previous = None
+        for number, artifacts in enumerate((None, '', str(self.root / 'missing-models'))):
+            with self.subTest(artifacts=artifacts):
+                self.output = self.root / f'reading-{number}'
+                with mock.patch.dict(os.environ):
+                    os.environ.pop('DOCLING_ARTIFACTS_PATH', None)  # ignored whatever its value (Spec 0006 R6)
+                    if artifacts is not None:
+                        os.environ['DOCLING_ARTIFACTS_PATH'] = artifacts
+                    with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 3]),
+                          self.offline()):  # a dropped and an order-conflict page: neither may touch the network
+                        report = self.convert()
+                self.assertEqual((report['schema_version'], report['status'], report['page_count']), (1, 'partial', 5))
+                self.assertEqual([engine['name'] for engine in report['engines']],
+                                 ['pdfium', 'liteparse', 'pdfplumber'])
+                for page, (status, issues, engines) in zip(report['pages'], pages, strict=True):
+                    with self.subTest(pdf_page=page['pdf_page']):
+                        self.assertEqual((page['status'], page['method'], page['issues'], page['engines']),
+                                         (status, 'native', issues, engines))
+                document = (self.output / 'document.md').read_bytes()
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertEqual([p['status'] for p in mapping['coverage']['pages']],
+                                 ['text', 'text', 'partial', 'partial', 'partial'])
+                self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
+                self.assertFalse(list(self.output.glob('tables/*.csv')))
+                for number, values in native.items():
+                    order = [value.encode('utf-8') for value in values]
+                    for value in order:
+                        self.assertEqual(document.count(value), 1)
+                    positions = [document.index(value) for value in order]
+                    self.assertEqual(positions, sorted(positions))  # complete, once, in native order
+                    page = report['pages'][number - 1]
+                    native_blocks = [block for block in page['blocks'] if block['method'] == 'native']
+                    for value in order:
+                        self.assertTrue(any(value in document[slice(*block['byte_range'])] for block in native_blocks),
+                                        f'{value!r} is not given by a native block of page {number}')
+                        self.assertTrue(any(value in document[slice(*item['byte_range'])]
+                                            and item['locations'] == [{'pdf_page': number}]
+                                            for item in mapping['items'] if item['kind'] == 'text'))
+                for number in (3, 4, 5):
+                    page = report['pages'][number - 1]
+                    notices = [document[slice(*block['byte_range'])] for block in page['blocks']
+                               if block['method'] == 'generated' and block['kind'] == 'notice']
+                    self.assertIn(f'*Conversion notice (PDF page {number}): layout structure is unresolved; '
+                                  'text follows native order.*'.encode(), notices)
+                    for block in page['blocks']:
+                        self.assertIn('box', block)
+                        self.assertIn('native_byte_ranges', block)
+                        if block['box'] is not None:
+                            left, bottom, right, top = block['box']
+                            self.assertTrue(0 <= left < right <= 200 and 0 <= bottom < top <= 200)
+                current = (document, (self.output / 'mapping.json').read_bytes(),
+                           (self.output / 'report.json').read_bytes())
+                if previous is not None:
+                    self.assertEqual(current, previous)
+                previous = current
 
     def test_line_end_hyphen_first_pass_preserves_text_and_native_ranges(self):
         self.source.write_bytes(make_pdf([line('inter-', 20, 160) + ' ' + line('national', 20, 148)]))
         with knowflake_convert.extract_pdf(self.source) as extraction:
             native = next(extraction).text
         self.assertEqual(native, 'inter\x02national')
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0, 'a line-end hyphen does not require review')
-        self.assertEqual(report['pages'][0]['second_pass'], 'not_needed')
+        report = self.convert()  # a line-end hyphen alone leaves the page accepted
+        self.assert_accepted(report['pages'][0])
         document = (self.output / 'document.md').read_bytes()
         self.assertIn(b'inter-\nnational', document)
         self.assertNotIn(b'\x02', document)
@@ -843,15 +935,16 @@ class ConvertPdfTests(unittest.TestCase):
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertEqual(next(extraction).text, native)
 
-    def test_line_end_hyphen_in_unresolved_fallback(self):
+    def test_line_end_hyphen_in_native_order_fallback(self):
         self.source.write_bytes(make_pdf([line('inter-', 20, 160) + ' ' + line('national', 20, 148)]))
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertEqual(next(extraction).text, 'inter\x02national')
-        with (self.transform_first_pass(lambda pages: []), self.observed_reviews() as review):
+        with self.transform_first_pass(lambda pages: []):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(report['pages'][0]['second_pass'], 'unresolved')
+        page = report['pages'][0]
+        self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved']))
         document = (self.output / 'document.md').read_bytes()
+        self.assertIn(b'layout structure is unresolved; text follows native order', document)
         self.assertIn(b'inter-\nnational', document)
         self.assertNotIn(b'\x02', document)
 
@@ -861,16 +954,13 @@ class ConvertPdfTests(unittest.TestCase):
         self.source.write_bytes(make_pdf([content]))
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertIn('inter\x02national', next(extraction).text)
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0)
+        report = self.convert()
         page = report['pages'][0]
-        self.assertEqual((page['status'], page['second_pass']), ('partial', 'not_needed'))
-        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])  # wrapped cells are unsupported
+        document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'], document)  # wrapped cells
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
         self.assertFalse((self.output / 'tables').exists())
-        document = (self.output / 'document.md').read_bytes()
         self.assertIn(b'inter-\nnational', document)
         self.assertNotIn(b'\x02', document)
 
@@ -881,10 +971,8 @@ class ConvertPdfTests(unittest.TestCase):
                                                          line('tea-', 125, 130, 8))]))
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertIn('tea\x02002', next(extraction).text)
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][0]['status'], 'text')
+        report = self.convert()
+        self.assert_accepted(report['pages'][0])
         with (self.output / 'tables' / '0001.csv').open(encoding='utf-8', newline='') as table:
             self.assertEqual(list(csv.reader(table))[1:], [['001', '-5', 'tea-'], ['002', '+8', 'say "hi"']])
         self.assertNotIn(b'\x02', (self.output / 'document.md').read_bytes())
@@ -893,9 +981,8 @@ class ConvertPdfTests(unittest.TestCase):
         # Two line-end hyphens in a row; "aligned" also stands alone further down.
         self.source.write_bytes(make_pdf([' '.join((line('A well-', 20, 175), line('known self-', 20, 163),
                                                     line('aligned', 20, 151), line('aligned', 20, 100)))]))
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0)
+        report = self.convert()
+        self.assert_accepted(report['pages'][0])
         document = (self.output / 'document.md').read_bytes()
         blocks = [b for b in report['pages'][0]['blocks'] if b['method'] == 'native']
         self.assertEqual([document[slice(*b['byte_range'])] for b in blocks],
@@ -941,11 +1028,11 @@ class ConvertPdfTests(unittest.TestCase):
                         blocks[first] = dataclasses.replace(blocks[first], text=text)
                     return [dataclasses.replace(pages[0], blocks=blocks)]
 
-                with self.transform_first_pass(damage), self.observed_reviews() as review:
+                with self.transform_first_pass(damage):
                     page = self.convert()['pages'][0]
-                self.assertEqual((review.call_count, page['second_pass_reasons']),
-                                 (0, []) if accepted else (1, ['reading_order_conflict']))
                 document = (self.output / 'document.md').read_bytes()
+                self.assertEqual((page['status'], page['issues']),
+                                 ('text', []) if accepted else ('partial', ['structure_unresolved']))
                 self.assertIn(b'inter-\nnational', document)
                 self.assertNotIn(b'\x02', document)
 
@@ -962,15 +1049,14 @@ class ConvertPdfTests(unittest.TestCase):
                 self.source.write_bytes(make_pdf([content]))
                 with knowflake_convert.extract_pdf(self.source) as extraction:
                     self.assertEqual(next(extraction).text, native)
-                with self.observed_reviews() as review:
-                    report = self.convert()
-                self.assertEqual(review.call_count, 0)
+                report = self.convert()
+                self.assert_accepted(report['pages'][0])
                 document = (self.output / 'document.md').read_bytes()
                 blocks = [b for b in report['pages'][0]['blocks'] if b['method'] == 'native']
                 self.assertEqual([document[slice(*b['byte_range'])] for b in blocks], expected)
                 self.assertEqual([b['native_byte_ranges'] for b in blocks], ranges)
 
-    def test_item_without_one_native_place_is_reviewed_not_flattened(self):
+    def test_item_without_one_native_place_keeps_the_native_lines(self):
         # The parser gives both items the same box, so neither can be told from the other.
         self.source.write_bytes(make_pdf([line(r'VAL\002UE', 20, 180) + ' ' + line('VAL-UE', 20, 140)]))
 
@@ -978,11 +1064,11 @@ class ConvertPdfTests(unittest.TestCase):
             first, second = pages[0].text_items
             return [dataclasses.replace(pages[0], text_items=[first, dataclasses.replace(second, y=first.y)])]
 
-        with self.transform_first_pass(displace), self.observed_reviews() as review:
+        with self.transform_first_pass(displace):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(report['pages'][0]['second_pass_reasons'], ['reading_order_conflict'])
-        self.assertIn(b'VAL-\nUE\nVAL-UE', (self.output / 'document.md').read_bytes())
+        document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(report['pages'][0], ['structure_unresolved'], document)
+        self.assertIn(b'VAL-\nUE\nVAL-UE', document)
 
     def test_line_end_hyphen_on_a_page_of_equal_cells_is_checked_promptly(self):
         # The timer interrupts a lookup whose cost grows with items times occurrences times spans.
@@ -997,13 +1083,33 @@ class ConvertPdfTests(unittest.TestCase):
         except KeyboardInterrupt:
             self.fail('the page was not converted within 20 s')
         page = report['pages'][0]
-        self.assertEqual((page['second_pass'], page['second_pass_reasons']),
-                         ('not_needed', ['table_structure_unresolved']))
+        self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved', 'table_unresolved']))
         document = (self.output / 'document.md').read_bytes()
         native, = [document[slice(*b['byte_range'])] for b in page['blocks'] if b['method'] == 'native']
         self.assertEqual(b''.join(native.split()), b'inter-national' + b'1' * len(cells))
 
-    def test_textless_rule_and_figure_do_not_trigger_review(self):
+    def test_run_of_line_end_hyphens_is_checked_promptly(self):
+        # A font may map any glyph to U+0002. Sixty in a row are compared with LiteParse's reading of the line.
+        self.source.write_bytes(make_pdf([line('start' + r'\002' * 60 + 'end', 20, 160, 5)]))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertEqual(next(extraction).text, 'start' + '\x02' * 60 + 'end')
+        previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(20)
+        try:
+            report = self.convert()
+        except KeyboardInterrupt:
+            self.fail('the page was not converted within 20 s')
+        page = report['pages'][0]
+        self.assertEqual((page['status'], page['issues']), ('text', []))  # LiteParse reads the run as hyphens
+        document = (self.output / 'document.md').read_bytes()
+        self.assertNotIn(b'\x02', document)
+        block, = [block for block in page['blocks'] if block['method'] == 'native']
+        self.assertEqual(document[slice(*block['byte_range'])], b'start-\n' + b'\\-\n' * 59 + b'end')  # hyphen, line end
+        self.assertEqual(block['native_byte_ranges'], [[0, 68]])
+
+    def test_textless_rule_and_figure_leave_the_page_accepted(self):
         drawings = {'rule': '20 110 m 180 110 l S',
                     'figure': '20 30 100 60 re S 20 30 m 120 90 l S'}
         for kind, drawing in drawings.items():
@@ -1019,10 +1125,9 @@ class ConvertPdfTests(unittest.TestCase):
                         result.append(dataclasses.replace(page, blocks=[*page.blocks, block]))
                     return result
 
-                with (self.transform_first_pass(add_drawing), self.observed_reviews() as review):
+                with self.transform_first_pass(add_drawing):
                     report = self.convert(images=True)
-                self.assertEqual(review.call_count, 0, 'textless drawing must not force a review')
-                self.assertEqual(report['pages'][0]['second_pass'], 'not_needed')
+                self.assert_accepted(report['pages'][0])
                 document = (self.output / 'document.md').read_text(encoding='utf-8')
                 self.assertIn('First paragraph', document)
                 self.assertIn('Second paragraph', document)
@@ -1030,7 +1135,7 @@ class ConvertPdfTests(unittest.TestCase):
                     mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
                     self.assertFalse(any(item['kind'] == 'figure' for item in mapping['items']))
 
-    def test_lost_text_item_still_requires_review(self):
+    def test_lost_text_item_keeps_the_native_text_with_a_notice(self):
         self.source.write_bytes(make_pdf([line('First paragraph', 20, 175) + ' ' +
                                           line('Second paragraph', 20, 145)]))
 
@@ -1041,11 +1146,12 @@ class ConvertPdfTests(unittest.TestCase):
                 result.append(dataclasses.replace(page, blocks=[block, *page.blocks[1:]]))
             return result
 
-        with (self.transform_first_pass(damage), self.observed_reviews() as review):
+        with self.transform_first_pass(damage):
             report = self.convert()
-        self.assertEqual(review.call_count, 1)
-        self.assertIn('page_unaccounted', report['pages'][0]['second_pass_reasons'])
-        self.assertEqual(report['pages'][0]['second_pass'], 'unresolved')
+        document = (self.output / 'document.md').read_bytes()
+        self.assert_disputed(report['pages'][0], ['structure_unresolved'], document)
+        self.assertIn(b'First paragraph', document)
+        self.assertIn(b'Second paragraph', document)
 
     def test_baseline_fixture_is_a_readable_single_page(self):
         report = inspect_pdf(self.source)
@@ -1056,6 +1162,67 @@ class ConvertPdfTests(unittest.TestCase):
     def test_public_success_persists_report_and_utf8_mapping(self):
         self.assertFalse(self.output.exists())
         self.assert_published(self.convert())
+
+    def test_report_pages_carry_coverage_engines_issues_and_blocks_only(self):
+        """Spec 0006 R6 C5: no review field; each page's engines list only the engines that ran."""
+        conflict = ' '.join((line('CPU 200 kB', 20, 160), line('Last lower text', 20, 130),
+                             line('Right upper', 110, 160), line('Right lower', 110, 130)))
+        digital = self.source
+        digital.write_bytes(unreadable_page(make_pdf([line('Easy page', 20, 160), conflict, '',
+                                                      line('Unreadable page', 20, 160)]), 4))
+        scanned = self.root / 'scanned.pdf'
+        scanned.write_bytes(scanned_pdf(raster()))
+        kinds = [  # document, pdf_page, status, method, issues, engines
+            (digital, 1, 'text', 'native', [], ['pdfium', 'liteparse']),
+            (digital, 2, 'partial', 'native', ['structure_unresolved'], ['pdfium', 'liteparse']),
+            (digital, 3, 'blank', 'native', [], ['pdfium']),
+            (digital, 4, 'failed', 'unknown', ['native_text_unavailable'], ['pdfium']),
+            (scanned, 1, 'partial', 'mixed', ['visual_content_omitted'], ['pdfium', 'liteparse', 'rapidocr'])]
+        folders, reports = {}, {}
+        for source in (digital, scanned):  # the digital pages need no OCR; the scan reads its two lines
+            self.source = source
+            self.output = folders[source] = self.root / source.stem
+            with mock.patch.object(RapidOCR, '__call__', controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])):
+                reports[source] = self.convert()
+        for source, number, status, method, issues, engines in kinds:
+            with self.subTest(pdf_page=f'{source.stem}:{number}'):
+                page = reports[source]['pages'][number - 1]
+                self.assertEqual((page['pdf_page'], page['status'], page['method'], page['issues'], page['engines']),
+                                 (number, status, method, issues, engines))
+                mapping = json.loads((folders[source] / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertEqual(mapping['coverage']['pages'][number - 1],
+                                 {'pdf_page': number, 'status': status, 'method': method, 'issues': issues})
+                self.assertEqual(set(page), {'pdf_page', 'status', 'method', 'engines', 'issues', 'blocks'})
+                for block in page['blocks']:
+                    self.assertEqual(set(block), {'kind', 'method', 'byte_range', 'box', 'native_byte_ranges'})
+        for report in reports.values():
+            self.assertEqual(report['schema_version'], 1)
+            self.assertEqual(set(report), {'schema_version', 'kind', 'status', 'source_sha256', 'page_count',
+                                           'engines', 'pages', 'assets'})
+            self.assertNotIn('docling', [engine['name'] for engine in report['engines']])
+            self.assertTrue(all('docling' not in page['engines'] for page in report['pages']))
+            self.assertEqual(report['status'], 'partial')
+        self.assertEqual([engine['name'] for engine in reports[scanned]['engines']],
+                         ['pdfium', 'liteparse', 'rapidocr'])
+        document = (folders[digital] / 'document.md').read_bytes()
+        self.assertEqual(document.count(b'<!-- pdf_page:'), 4)
+        self.assertNotIn(b'Unreadable page', document)  # nothing is invented for a failed page
+        self.assertIn(b'*Conversion notice (PDF page 4): native text could not be read; no text is given.*', document)
+        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+                      document)
+
+    def test_second_opinion_leaves_no_error_code_nor_staging_parameter(self):
+        """Spec 0006 R6 C3 and C6, and the interface note on #97: ``stage_pdf`` loses ``artifacts_path``."""
+        import inspect
+
+        from knowflake_convert import conversion, inspection
+        for code in ('docling_unavailable', 'docling_failed'):
+            with self.subTest(code=code):
+                self.assertNotIn(code, inspection.REMEDIES)
+                with self.assertRaises(KeyError):
+                    inspection.InspectionError(code)
+        self.assertNotIn('docling', ' '.join(inspection.REMEDIES.values()).lower())
+        self.assertNotIn('artifacts_path', inspect.signature(conversion.stage_pdf).parameters)
 
     def test_partial_graphic_is_published_as_a_gap(self):
         image = Image.new('RGB', (1200, 360), 'white')
@@ -1207,21 +1374,17 @@ class ConvertPdfTests(unittest.TestCase):
     def test_excluded_table_publishes_partial_report_without_models(self):
         import csv
 
-        from docling.document_converter import DocumentConverter
-
         self.source.write_bytes(make_pdf([grid(), grid(variant='missing_parent')]))
-        with mock.patch.object(DocumentConverter, 'convert', side_effect=AssertionError('unexpected review')) as review:
-            result = self.convert()
-        self.assertEqual(review.call_count, 0)
+        result = self.convert()
         persisted = json.loads((self.output / 'report.json').read_text(encoding='utf-8'))
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         self.assertEqual(result, persisted)
         self.assertEqual((persisted['schema_version'], persisted['status']), (1, 'partial'))
         page = persisted['pages'][1]
-        self.assertEqual(page['second_pass'], 'not_needed')
-        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
-        self.assertNotIn('docling', page['engines'])
+        self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'],
+                             (self.output / 'document.md').read_bytes())
         self.assertEqual(mapping['coverage']['pages'][1]['status'], 'partial')
+        self.assert_accepted(persisted['pages'][0])
         table, = [item for item in mapping['items'] if item['kind'] == 'table']
         self.assertEqual(table['locations'], [{'pdf_page': 1}])
         self.assertEqual(table['rows'], [{'row': 1, 'locations': [{'pdf_page': 1}]},
@@ -1231,27 +1394,18 @@ class ConvertPdfTests(unittest.TestCase):
                                                           ['001', '-5', 'cafØ, tea'],
                                                           ['002', '+8', 'say "hi"']])
 
-    def test_bookmarked_heading_above_excluded_table_keeps_gap_without_review(self):
-        from docling.document_converter import DocumentConverter
-
+    def test_bookmarked_heading_above_excluded_table_keeps_the_gap(self):
         content = ' '.join((line('Inventory', 20, 190, 8), grid(variant='missing_parent')))
         self.source.write_bytes(outlined_pdf([('Easy page', None, 0, 160),
                                               ('Inventory', 0, 1, 190)],
                                              [line('Easy page', 20, 160), content]))
-        with (mock.patch.object(DocumentConverter, 'initialize_pipeline', side_effect=AssertionError('model accessed')),
-              mock.patch.object(DocumentConverter, 'convert', side_effect=AssertionError('model accessed')) as review):
-            report = self.convert()
+        report = self.convert()
         document = (self.output / 'document.md').read_bytes()
         mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
         page = report['pages'][1]
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(page['second_pass'], 'not_needed')
-        self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
-        self.assertIn('table_unresolved', page['issues'])
+        self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'], document)
         self.assertFalse(any(item['kind'] == 'table' and {'pdf_page': 2} in item['locations']
                              for item in mapping['items']))
-        self.assertTrue(any(block['kind'] == 'notice' and document[slice(*block['byte_range'])].strip()
-                            for block in page['blocks']))
         self.assertIn(b'## Inventory', document)
 
     def test_numbered_native_heading_keeps_printed_number(self):
@@ -1259,25 +1413,21 @@ class ConvertPdfTests(unittest.TestCase):
         self.source.write_bytes(outlined_pdf([('9.10 Controller', None, 0, 160),
                                               ('Interface', 0, 1, 190)],
                                              [line('9.10 Controller', 20, 160), content]))
-        with self.observed_reviews() as review:
-            report = self.convert()
+        report = self.convert()
         document = (self.output / 'document.md').read_bytes()
-        self.assertEqual(review.call_count, 0)
-        self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
         self.assertIn(b'## 9.10.1 Interface', document)
+        self.assert_disputed(report['pages'][1], ['structure_unresolved', 'table_unresolved'], document)
 
-    def test_unresolved_page_preserves_section_order(self):
+    def test_native_order_page_preserves_section_order(self):
         content = ' '.join((line('Before new section', 20, 170), line('New section', 20, 140, 12),
                             line('After new section', 20, 110)))
         self.source.write_bytes(outlined_pdf([('Previous section', None, 0, 160),
                                               ('New section', None, 1, 140)],
                                              [line('Previous section', 20, 160, 12), content]))
-        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-              self.observed_reviews() as review):
+        with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
             report = self.convert()
         document = (self.output / 'document.md').read_text(encoding='utf-8')
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        self.assert_disputed(report['pages'][1], ['structure_unresolved'], document.encode('utf-8'))
         expected = ('# Previous section', 'Before new section', '# New section', 'After new section')
         for value in expected:
             self.assertIn(value, document)
@@ -1310,65 +1460,42 @@ class ConvertPdfTests(unittest.TestCase):
                 self.output = self.root / name
                 self.source.write_bytes(outlined_pdf(entries, [line(entries[0][0], 20, 160),
                                                                line(title, 20, 140, 12)]))
-                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-                      self.observed_reviews() as review):
+                with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
                     report = self.convert()
                 document = (self.output / 'document.md').read_text(encoding='utf-8')
                 page = report['pages'][1]
-                self.assertEqual(review.call_count, 1)
                 self.assertFalse(any(block['kind'] == 'heading' for block in page['blocks']))
                 self.assertIn(title.rpartition('(')[2], document)
-                self.assertIn('heading_unresolved', page['issues'])
+                self.assert_disputed(page, ['heading_unresolved', 'structure_unresolved'], document.encode('utf-8'))
                 self.assertTrue(any(block['kind'] == 'notice' and 'bookmarked heading' in
                                     document.encode()[slice(*block['byte_range'])].decode()
                                     for block in page['blocks']))
 
-    def test_bookmark_does_not_change_page_outcome_or_reviews(self):
-        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
-        from docling.datamodel.base_models import ConversionStatus, InputFormat
-        from docling.datamodel.document import ConversionResult, InputDocument
-        from docling.document_converter import DocumentConverter
-        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
-        from docling_core.types.doc.common.reference import ProvenanceItem
-        from docling_core.types.doc.document import DoclingDocument
-        from docling_core.types.doc.labels import DocItemLabel
-
+    def test_bookmark_does_not_change_the_page_outcome(self):
         pages = [line('Parent', 20, 160, 12),
                  ' '.join((line('Section title', 20, 160, 12), line('Section body', 20, 130)))]
-        for outcome in ('accepted', 'resolved', 'unresolved'):
+        for outcome, status, issues in (('accepted', 'text', []),
+                                        ('unresolved', 'partial', ['structure_unresolved'])):
             observations = []
             for bookmarked in (False, True):
                 self.output = self.root / f'{outcome}-{bookmarked}'
                 data = (outlined_pdf([('Parent', None, 0, 160), ('Section title', 0, 1, 160)], pages)
                         if bookmarked else make_pdf(pages))
                 self.source.write_bytes(data)
-                source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
-                opinion = DoclingDocument(name='review')
-                opinion.add_page(page_no=2, size=Size(width=200, height=200))
-                if outcome == 'resolved':
-                    for value, (bottom, top) in (('Section title', (157, 176)), ('Section body', (127, 142))):
-                        opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
-                            page_no=2, charspan=(0, len(value)), bbox=BoundingBox(
-                                l=18, b=bottom, r=120, t=top, coord_origin=CoordOrigin.BOTTOMLEFT)))
-                result = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
                 first_pass = (self.transform_first_pass(lambda items: [p for p in items if p.page_num != 2])
-                              if outcome != 'accepted' else contextlib.nullcontext())
-                with (first_pass, mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
-                      mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
-                      mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=result) as review):
+                              if outcome == 'unresolved' else contextlib.nullcontext())
+                with first_pass:
                     report = self.convert()
                 document = (self.output / 'document.md').read_bytes()
                 page = report['pages'][1]
                 notices = [document[slice(*b['byte_range'])] for b in page['blocks'] if b['kind'] == 'notice']
-                observations.append((page['status'], page['second_pass'], page['second_pass_reasons'],
-                                     page['issues'], notices, review.call_count))
+                observations.append((page['status'], page['issues'], notices))
+                self.assertEqual((page['status'], page['issues']), (status, issues))
                 if bookmarked:
                     with self.subTest(outcome=outcome, check='heading'):
                         self.assertIn(b'## Section title', document)
             with self.subTest(outcome=outcome, check='outcome unchanged'):
                 self.assertEqual(observations[0], observations[1])
-                self.assertEqual(observations[1][1], {'accepted': 'not_needed', 'resolved': 'resolved',
-                                                       'unresolved': 'unresolved'}[outcome])
 
     def test_out_of_order_native_text_makes_boundary_unsafe(self):
         for name, lines in (
@@ -1380,13 +1507,12 @@ class ConvertPdfTests(unittest.TestCase):
                 content = ' '.join(line(text, 20, y) for text, y in lines)
                 self.source.write_bytes(outlined_pdf([('Title', None, 1, 140)],
                                                      [line('First page', 20, 160), content]))
-                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-                      self.observed_reviews() as review):
+                with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
                     report = self.convert()
                 document = (self.output / 'document.md').read_text(encoding='utf-8')
-                self.assertEqual(review.call_count, 1)
                 self.assertFalse(any(block['kind'] == 'heading' for block in report['pages'][1]['blocks']))
-                self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+                self.assert_disputed(report['pages'][1], ['heading_unresolved', 'structure_unresolved'],
+                                     document.encode('utf-8'))
                 self.assertIn('bookmarked heading', document)
                 positions = [document.index(text) for text, _ in lines]
                 self.assertEqual(positions, sorted(positions))
@@ -1396,12 +1522,10 @@ class ConvertPdfTests(unittest.TestCase):
                             line('Body text', 20, 110), line('Running header', 20, 190)))
         self.source.write_bytes(outlined_pdf([('New topic', None, 1, 150)],
                                              [line('Running header', 20, 190), content]))
-        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-              self.observed_reviews() as review):
+        with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
             report = self.convert()
         document = (self.output / 'document.md').read_text(encoding='utf-8')
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        self.assert_disputed(report['pages'][1], ['structure_unresolved'], document.encode('utf-8'))
         self.assertIn('# New topic', document)
         self.assertIn('Body text', document)
         self.assertEqual(document.count('Running header'), 2)
@@ -1456,7 +1580,7 @@ class ConvertPdfTests(unittest.TestCase):
                  'positions failed': (read, unread), 'positions not aligned': (read, unaligned)}
         for name, (extract, slots) in cases.items():
             self.output = self.root / name
-            with (self.subTest(name), self.observed_reviews(),
+            with (self.subTest(name),
                   self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
                   mock.patch.object(headings, 'extract_page', extract),
                   mock.patch.object(headings, '_aligned_slots', slots)):
@@ -1483,11 +1607,10 @@ class ConvertPdfTests(unittest.TestCase):
                     ' '.join((footer(second, x, label), line('Topic', 20, 145), line('After', 20, 120)))]))
                 with knowflake_convert.extract_pdf(self.source) as extraction:
                     self.assertEqual(list(extraction)[1].text.splitlines(), [native, 'Topic', 'After'])
-                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-                      self.observed_reviews()):
+                with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
                     report = self.convert()
                 self.assertEqual(self.native_blocks(report), [('text', f'{native}\nTopic\nAfter')])
-                self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+                self.assertEqual(report['pages'][1]['issues'], ['heading_unresolved', 'structure_unresolved'])
 
     def test_two_line_heading_caps_depth_and_escapes_markdown(self):
         entries: list[tuple[str, int | None, int | None, int | None]] = [
@@ -1496,12 +1619,10 @@ class ConvertPdfTests(unittest.TestCase):
         content = ' '.join((line('Before heading', 20, 185), line('Alpha [beta] &', 20, 160, 12),
                             line('gamma #', 20, 148, 12), line('After heading', 20, 110)))
         self.source.write_bytes(outlined_pdf(entries, [line('First page', 20, 160), content]))
-        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-              self.observed_reviews() as review):
+        with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
             report = self.convert()
         document = (self.output / 'document.md').read_text(encoding='utf-8')
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(report['pages'][1]['second_pass'], 'unresolved')
+        self.assert_disputed(report['pages'][1], ['structure_unresolved'], document.encode('utf-8'))
         self.assertIn(r'###### Alpha \[beta\] \& gamma \#', document)
         self.assertEqual(document.count('Alpha'), 1)
         self.assertLess(document.index('Before heading'), document.index('Alpha'))
@@ -1514,11 +1635,10 @@ class ConvertPdfTests(unittest.TestCase):
                                              [line('First page', 20, 160), content]))
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertIn('inter\x02national', list(extraction)[1].text)
-        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-              self.observed_reviews() as review):
+        with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
             report = self.convert()
         document = (self.output / 'document.md').read_bytes()
-        self.assertEqual(review.call_count, 1)
+        self.assert_disputed(report['pages'][1], ['structure_unresolved'], document)
         headings = [b for b in report['pages'][1]['blocks'] if b['kind'] == 'heading']
         self.assertEqual(len(headings), 1)
         title = document[slice(*headings[0]['byte_range'])]
@@ -1531,21 +1651,19 @@ class ConvertPdfTests(unittest.TestCase):
                                              [line('Running title', 20, 190),
                                               ' '.join((line('Running title', 20, 190),
                                                         line('Body text', 20, 140)))]))
-        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-              self.observed_reviews() as review):
+        with self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]):
             report = self.convert()
         document = (self.output / 'document.md').read_text(encoding='utf-8')
-        self.assertEqual(review.call_count, 1)
         self.assertNotIn('\n# Running title', document)
-        self.assertIn('heading_unresolved', report['pages'][1]['issues'])
+        self.assert_disputed(report['pages'][1], ['heading_unresolved', 'structure_unresolved'],
+                             document.encode('utf-8'))
         self.assertIn('bookmarked heading', document)
         self.assertEqual(document.count('Running title'), 2)
 
     def test_no_bookmark_does_not_invent_heading(self):
         self.source.write_bytes(make_pdf([line('An unbookmarked title', 20, 160, 16)]))
-        with self.observed_reviews() as review:
-            self.convert()
-        self.assertEqual(review.call_count, 0)
+        report = self.convert()
+        self.assert_accepted(report['pages'][0])
         document = (self.output / 'document.md').read_text(encoding='utf-8')
         self.assertIn('An unbookmarked title', document)
         self.assertNotIn('\n# An unbookmarked title', document)
@@ -1561,8 +1679,7 @@ class ConvertPdfTests(unittest.TestCase):
             self.assertNotIn('Limit: -5 to +8 mm', next(extraction).text)
         with (mock.patch.object(RapidOCR, '__init__', return_value=None),
               mock.patch.object(RapidOCR, '__call__', autospec=True,
-                                side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])),
-              self.observed_reviews()):
+                                side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm']))):
             report = self.convert()
         document = (self.output / 'document.md').read_text(encoding='utf-8')
         self.assertIn('Limit:', document)
@@ -1574,9 +1691,8 @@ class ConvertPdfTests(unittest.TestCase):
         before_inspection = inspect_pdf(self.source)
         with knowflake_convert.extract_pdf(self.source) as extraction:
             before_text = [page.text for page in extraction]
-        with self.observed_reviews() as review:
-            self.convert()
-        self.assertEqual(review.call_count, 0)
+        report = self.convert()
+        self.assertEqual(report['pages'][0]['issues'], ['heading_unresolved'])  # no position: never confirmed
         document = (self.output / 'document.md').read_text(encoding='utf-8')
         self.assertIn('Title without position', document)
         self.assertNotIn('\n# Title without position', document)
@@ -1594,9 +1710,7 @@ class ConvertPdfTests(unittest.TestCase):
         content = ' '.join(line(text, 20, y) for text, y in
                            (('Before title', 160), ('Title', 148), ('After title', 136), ('Title', 60)))
         self.source.write_bytes(outlined_pdf([('Title', None, 1, 148)], [line('First page', 20, 160), content]))
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0)
+        report = self.convert()
         self.assertEqual(self.native_blocks(report), [('text', 'Before title'), ('heading', '# Title'),
                                                       ('text', 'After title'), ('text', 'Title')])
         self.assertEqual(report['pages'][1]['status'], 'text')
@@ -1607,48 +1721,13 @@ class ConvertPdfTests(unittest.TestCase):
         self.source.write_bytes(outlined_pdf([('Interface', None, 1, 140)], [line('First page', 20, 160), content]))
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertIn('Interface', list(extraction)[1].text.splitlines())
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0)
+        report = self.convert()
         self.assertFalse(any(kind == 'heading' for kind, _ in self.native_blocks(report)))
         self.assertEqual(report['pages'][1]['issues'], ['heading_unresolved'])
 
-    def test_heading_is_split_from_its_reviewed_block(self):
-        from docling.datamodel.base_models import ConversionStatus
-        from docling.document_converter import DocumentConverter
-        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
-        from docling_core.types.doc.common.reference import ProvenanceItem
-        from docling_core.types.doc.document import DoclingDocument
-        from docling_core.types.doc.labels import DocItemLabel
-
-        content = ' '.join(line(text, 20, y) for text, y in
-                           (('Before title', 160), ('Title', 148), ('After title', 136)))
-        self.source.write_bytes(outlined_pdf([('Title', None, 1, 148)], [line('First page', 20, 160), content]))
-        opinion = DoclingDocument(name='review')
-        opinion.add_page(page_no=2, size=Size(width=200, height=200))
-        value = 'Before title Title After title'
-        opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
-            page_no=2, charspan=(0, len(value)),
-            bbox=BoundingBox(l=18, b=132, r=120, t=172, coord_origin=CoordOrigin.BOTTOMLEFT)))
-        result = mock.Mock(status=ConversionStatus.SUCCESS, document=opinion)
-        with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-              self.observed_reviews(),
-              mock.patch.object(DocumentConverter, 'convert', return_value=result)):
-            report = self.convert()
-        self.assertEqual(report['pages'][1]['second_pass'], 'resolved')
-        self.assertEqual(self.native_blocks(report),
-                         [('text', 'Before title'), ('heading', '# Title'), ('text', 'After title')])
-        with knowflake_convert.extract_pdf(self.source) as extraction:
-            native = list(extraction)[1].text.encode('utf-8')
-        ranges = [b['native_byte_ranges'] for b in report['pages'][1]['blocks'] if b['method'] == 'native']
-        self.assertEqual([b' '.join(native[slice(*r)] for r in block) for block in ranges],
-                         [b'Before title', b'Title', b'After title'])
-
     def test_bookmark_title_in_a_verified_table_is_not_a_heading(self):
         self.source.write_bytes(outlined_pdf([('Remark', None, 1, 155)], [line('Easy page', 20, 160), grid()]))
-        with self.observed_reviews() as review:
-            report = self.convert()
-        self.assertEqual(review.call_count, 0)
+        report = self.convert()
         self.assertEqual([kind for kind, _ in self.native_blocks(report)], ['table'])
         self.assertEqual(report['pages'][1]['issues'], ['heading_unresolved'])
 
@@ -1680,10 +1759,14 @@ class ConvertPdfTests(unittest.TestCase):
             self.source.write_bytes(edit(self.source.read_bytes()))
         first_pass = (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2])
                       if native else contextlib.nullcontext())
-        with first_pass, self.observed_reviews() as review:
+        with first_pass:
             report = self.convert()
         page = report['pages'][1]
-        self.assertEqual((review.call_count, page['second_pass']), (1, 'unresolved') if native else (0, 'not_needed'))
+        if native:  # LiteParse returned no page: the heading rule sees native order only
+            self.assertIn('structure_unresolved', page['issues'])
+            self.assertEqual(page['status'], 'partial')
+        elif 'table_unresolved' not in page['issues']:  # an unclear table takes the same fallback; nothing else may
+            self.assertNotIn('structure_unresolved', page['issues'])
         blocks = self.native_blocks(report)
         self.assertEqual(sorted(' '.join(text.removeprefix('# ').removeprefix('## ') for _, text in blocks).split()),
                          sorted(' '.join(printed[0] for printed in lines).split()))
@@ -1735,13 +1818,11 @@ class ConvertPdfTests(unittest.TestCase):
         table = f"q 1 0 0 0.3 0 0 cm {grid(variant='missing_parent')} Q"
         self.source.write_bytes(outlined_pdf([('Model A:', None, 1, 170), ('Model B', None, 1, 155)], [
             line('First page', 20, 160), ' '.join([*(line(*printed) for printed in cards), table])]))
-        with self.observed_reviews() as review:
-            report = self.convert()
+        report = self.convert()
         page = report['pages'][1]
-        self.assertEqual((review.call_count, page['second_pass']), (0, 'not_needed'))
-        self.assertIn('table_unresolved', page['issues'])
+        self.assert_disputed(page, ['heading_unresolved', 'structure_unresolved', 'table_unresolved'],
+                             (self.output / 'document.md').read_bytes())
         self.assertEqual([text for kind, text in self.native_blocks(report) if kind == 'heading'], ['# Model A:'])
-        self.assertIn('heading_unresolved', page['issues'])
 
     MODELS = [('CPU A', None, 1, 188), ('CPU B', None, 1, 118)]
     BETWEEN = [('CPU A', 15, 188), ('Memory', 20, 166), ('100 KB', 120, 166), ('Inputs', 20, 146), ('14 pcs', 120, 146),
@@ -1775,10 +1856,8 @@ class ConvertPdfTests(unittest.TestCase):
                 if fractional:
                     with pypdfium2.PdfDocument(self.source) as pdf, pdfplumber.open(self.source) as plumber:
                         self.assertNotEqual(pdf[1].get_width(), plumber.pages[1].width)
-                with self.observed_reviews() as review:
-                    report = self.convert()
-                self.assertEqual(review.call_count, 0)
-                self.assertEqual(report['pages'][1]['second_pass'], 'not_needed')
+                report = self.convert()
+                self.assert_accepted(report['pages'][1])
                 with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
                     self.assertEqual(list(csv.reader(f)), ROWS)
                 mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
@@ -1805,11 +1884,12 @@ class ConvertPdfTests(unittest.TestCase):
             with self.subTest(usable=usable):
                 self.output = self.root / str(usable)
                 patch = contextlib.nullcontext() if usable else mock.patch.object(Page, '__init__', shifted)
-                with (patch, mock.patch.object(Page, 'find_tables', autospec=True, side_effect=original_find) as find,
-                      self.observed_reviews() as review):
+                with (patch, mock.patch.object(Page, 'find_tables', autospec=True, side_effect=original_find)
+                      as find):
                     report = self.convert()
                 self.assertEqual(find.call_count, int(usable))
-                self.assertEqual(review.call_count, 0)
+                self.assert_accepted(report['pages'][0])  # a drawing alone disputes nothing, whatever the frame
+                self.assertNotIn('docling', [engine['name'] for engine in report['engines']])
                 self.assertEqual(('pdfplumber' in report['pages'][0]['engines'],
                                   'pdfplumber' in [engine['name'] for engine in report['engines']]),
                                  (usable, usable))
@@ -1838,15 +1918,14 @@ class ConvertPdfTests(unittest.TestCase):
                         kinds.extend(block.kind for page in pages for block in page.blocks)
                         return pages
 
-                    with self.transform_first_pass(observe), self.observed_reviews() as review:
+                    with self.transform_first_pass(observe):
                         report = self.convert()
                     self.assertTrue(kinds)
                     self.assertNotIn('table', kinds)
                     page = report['pages'][0]
-                    self.assertIn('table_structure_unresolved', page['second_pass_reasons'])
-                    self.assertEqual((report['status'], page['status'], page['second_pass'], review.call_count),
-                                     ('partial', 'partial', 'not_needed', 0))
                     document = (self.output / 'document.md').read_bytes()
+                    self.assertEqual(report['status'], 'partial')
+                    self.assert_disputed(page, ['structure_unresolved', 'table_unresolved'], document)
                     self.assertTrue(any(b['kind'] == 'notice' and b'table' in document[slice(*b['byte_range'])].lower()
                                         for b in page['blocks']))
                     for text, *_ in words:
@@ -1865,11 +1944,10 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertIn(b' [0 0 200 200] /', data)
         self.source.write_bytes(data.replace(b' [0 0 200 200] /', b' [10 10 210 210] /'))
         find = Page.find_tables
-        with (mock.patch.object(Page, 'find_tables', autospec=True, side_effect=find) as found,
-              self.observed_reviews() as review):
+        with mock.patch.object(Page, 'find_tables', autospec=True, side_effect=find) as found:
             report = self.convert()
         self.assertEqual(found.call_count, 0)
-        self.assertEqual(review.call_count, 0)
+        self.assert_accepted(report['pages'][0])
         self.assertNotIn('pdfplumber', report['pages'][0]['engines'])
         self.assertNotIn('pdfplumber', [engine['name'] for engine in report['engines']])
         self.assertIn('Circuit diagram', (self.output / 'document.md').read_text(encoding='utf-8'))
@@ -1945,7 +2023,7 @@ class ConvertPdfTests(unittest.TestCase):
         for name, (lines, drawn) in cases.items():
             for native, edit in itertools.product((False, True), (None, self.fractional)):
                 if not drawn and not native:
-                    continue  # the page without lines needs a review anyway
+                    continue  # the first pass cannot verify this page either: native order, as in the native case
                 with self.subTest(name, native=native, fractional=bool(edit)):
                     entries = [('CPU B', None, 1, next(printed[2] for printed in lines if printed[0] == 'CPU B'))]
                     headings, issues, blocks = self.headings_of(entries, lines, drawn=drawn, native=native, edit=edit)
@@ -1978,12 +2056,11 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertEqual(self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=native)[0],
                                  ['# CPU A', '# CPU B'])
                 self.assertEqual(found.call_count, 1)
-            self.assertEqual(engines(), (['pdfium', 'pdfplumber', 'docling'],
-                                         ['pdfium', 'liteparse', 'pdfplumber', 'docling']))
+            self.assertEqual(engines(), (['pdfium', 'pdfplumber'], ['pdfium', 'liteparse', 'pdfplumber']))
             found.reset_mock()
             safe = [self.BETWEEN[0], *self.BETWEEN[6:]]  # nothing above it: no table needs to be read
             self.assertEqual(self.headings_of(self.MODELS[:1], safe, drawn=drawn, native=True)[0], ['# CPU A'])
-            self.assertEqual((found.call_count, engines()), (0, (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling'])))
+            self.assertEqual((found.call_count, engines()), (0, (['pdfium'], ['pdfium', 'liteparse'])))
         self.assertEqual(self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True, edit=cropped)[0], ['# CPU A'])
         def malformed(data):  # the other page's box; pdfplumber fails on it again when it is closed
             self.assertIn(b'/Rotate 0 ', data)
@@ -1998,7 +2075,7 @@ class ConvertPdfTests(unittest.TestCase):
                 headings, issues, _ = self.headings_of(self.MODELS, self.BETWEEN, drawn=drawn, native=True, edit=edit)
                 self.assertEqual(headings, ['# CPU A'])
                 self.assertIn('heading_unresolved', issues)
-                self.assertEqual(engines(), (['pdfium', 'docling'], ['pdfium', 'liteparse', 'docling']))
+                self.assertEqual(engines(), (['pdfium'], ['pdfium', 'liteparse']))
 
     def test_heading_that_interrupts_the_right_column_stays_text_on_accepted_pages(self):
         # Read by columns, "Right start" belongs below the heading; read by rows, above it.
@@ -2036,38 +2113,6 @@ class ConvertPdfTests(unittest.TestCase):
                     [(footer, 20, 10), ('Before', 20, 175), *extra, ('Title', 20, 150), ('After', 20, 110)],
                     first=footer, first_y=10, native=True)
                 self.assertEqual(headings, expected)
-
-    def test_heading_stays_text_inside_a_reviewed_block_in_another_order(self):
-        from docling.datamodel.base_models import ConversionStatus
-        from docling.document_converter import DocumentConverter
-        from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
-        from docling_core.types.doc.common.reference import ProvenanceItem
-        from docling_core.types.doc.document import DoclingDocument
-        from docling_core.types.doc.labels import DocItemLabel
-
-        reversed_lines = [('Model B', 20, 135), ('Model A: 500 watts', 20, 149), ('700 watts', 20, 121)]
-        beside = [('Model A:', 15, 170), ('Model B', 110, 155, 12), ('500 W', 62, 132), ('700 W', 151, 110),
-                  ('All models require protection', 15, 70)]
-        for lines, box in ((reversed_lines, (18, 118, 125, 162)), (beside, (10, 60, 195, 185))):
-            with self.subTest(lines[0][0]):
-                self.output = self.root / lines[0][0]
-                self.source.write_bytes(outlined_pdf([('Model B', None, 1, lines[lines is beside][2])], [
-                    line('First page', 20, 160), ' '.join(line(*printed) for printed in lines)]))
-                opinion = DoclingDocument(name='review')
-                opinion.add_page(page_no=2, size=Size(width=200, height=200))
-                value = ' '.join(printed[0] for printed in lines)
-                left, bottom, right, top = box
-                opinion.add_text(label=DocItemLabel.TEXT, text=value, prov=ProvenanceItem(
-                    page_no=2, charspan=(0, len(value)),
-                    bbox=BoundingBox(l=left, b=bottom, r=right, t=top, coord_origin=CoordOrigin.BOTTOMLEFT)))
-                result = mock.Mock(status=ConversionStatus.SUCCESS, document=opinion)
-                with (self.transform_first_pass(lambda pages: [p for p in pages if p.page_num != 2]),
-                      self.observed_reviews(),
-                      mock.patch.object(DocumentConverter, 'convert', return_value=result)):
-                    report = self.convert()
-                self.assertEqual(self.native_blocks(report), [('text', value)])
-                page = report['pages'][1]
-                self.assertEqual((page['second_pass'], page['issues']), ('resolved', ['heading_unresolved']))
 
     def test_heading_band_uses_baselines_inside_the_page(self):
         cases = {  # title baseline and size, bookmark height, confirmed; the band is 33 below to 8 above
@@ -2137,67 +2182,11 @@ class ConvertPdfTests(unittest.TestCase):
                 with mock.patch('test_outline.make_pdf', return_value=scanned_pdf(drawn, contents)):
                     self.source.write_bytes(add_outline([(title, None, 0, 130)]))
                 with (mock.patch.object(RapidOCR, '__init__', return_value=None),
-                      mock.patch.object(RapidOCR, '__call__', autospec=True, side_effect=controlled_lines(read)),
-                      self.observed_reviews()):
+                      mock.patch.object(RapidOCR, '__call__', autospec=True, side_effect=controlled_lines(read))):
                     page = self.convert(images=True)['pages'][0]
                 self.assertFalse(any(b['kind'] == 'heading' for b in page['blocks']))
                 self.assertEqual(page['issues'], ['heading_unresolved'] if notice else [])
 
-    def test_failed_required_late_call_does_not_publish(self):
-        from docling.document_converter import DocumentConverter
-
-        self.source.write_bytes(make_pdf([
-            grid(variant='missing_parent'),
-            ' '.join((line('CPU 200 kB', 20, 160), line('Last lower text', 20, 130),
-                      line('Right upper', 110, 160), line('Right lower', 110, 130))),
-        ]))
-        with (mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
-              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
-              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=None) as review,
-              self.assertRaises(InspectionError) as caught):
-            self.convert()
-        self.assertEqual(caught.exception.code, 'docling_failed')
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(review.call_args.kwargs['page_range'], (2, 2))
-        self.assertFalse(self.output.exists())
-
-    def test_missing_required_model_late_leaves_no_destination(self):
-        self.source.write_bytes(make_pdf([line('First easy page', 20, 160),
-                                          grid(variant='missing_parent'),
-                                          ' '.join((line('CPU 200 kB', 20, 160),
-                                                    line('Last lower text', 20, 130),
-                                                    line('Right upper', 110, 160),
-                                                    line('Right lower', 110, 130)))]))
-        before = set(self.root.iterdir())
-        with self.assertRaises(InspectionError) as caught:
-            self.convert()
-        self.assertEqual(caught.exception.code, 'docling_unavailable')
-        self.assertEqual(set(self.root.iterdir()), before)
-        self.assertFalse(self.output.exists())
-        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
-        from docling.datamodel.base_models import ConversionStatus, InputFormat
-        from docling.datamodel.document import ConversionResult, InputDocument
-        from docling.document_converter import DocumentConverter
-        from docling_core.types.doc.base import Size
-        from docling_core.types.doc.document import DoclingDocument
-
-        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
-        opinion = DoclingDocument(name='inconclusive')
-        opinion.add_page(page_no=3, size=Size(width=200, height=200))
-        response = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
-        with (mock.patch.dict('os.environ', {'DOCLING_ARTIFACTS_PATH': str(self.root)}),
-              mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
-              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=response) as review):
-            result = self.convert()
-        self.assertIsInstance(result, dict)
-        assert isinstance(result, dict)
-        self.assertEqual(review.call_count, 1)
-        self.assertEqual(review.call_args.kwargs['page_range'], (3, 3))
-        persisted = json.loads((self.output / 'report.json').read_text(encoding='utf-8'))
-        self.assertEqual(result, persisted)
-        self.assertEqual(persisted['status'], 'partial')
-        self.assertEqual(persisted['pages'][1]['second_pass'], 'not_needed')
-        self.assertEqual(persisted['pages'][2]['second_pass'], 'unresolved')
 
 
 if __name__ == '__main__':

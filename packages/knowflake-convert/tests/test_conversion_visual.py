@@ -13,7 +13,7 @@ import pypdfium2
 from knowflake_convert import InspectionError
 from knowflake_convert.conversion import stage_pdf
 from PIL import Image, ImageDraw, ImageFont
-from test_conversion import line
+from test_conversion import line, without_models
 from test_conversion_tables import grid
 
 
@@ -133,28 +133,9 @@ class VisualConversionTests(unittest.TestCase):
         self.source = self.root / 'source.pdf'
         self.source.write_bytes(scanned_pdf(raster()))
 
-    def convert(self, *, check_review=None, **kwargs):
-        from docling.backend.docling_parse_backend import DoclingParseDocumentBackend
-        from docling.datamodel.base_models import ConversionStatus, InputFormat
-        from docling.datamodel.document import ConversionResult, InputDocument
-        from docling.document_converter import DocumentConverter
-        from docling_core.types.doc.base import Size
-        from docling_core.types.doc.document import DoclingDocument
-
-        source = InputDocument(self.source, format=InputFormat.PDF, backend=DoclingParseDocumentBackend)
-        opinion = DoclingDocument(name='inconclusive')
-        opinion.add_page(page_no=1, size=Size(width=200, height=200))
-        response = ConversionResult(input=source, status=ConversionStatus.SUCCESS, document=opinion)
-        models = self.root / 'models'
-        models.mkdir(exist_ok=True)
-        with (mock.patch.object(DocumentConverter, 'initialize_pipeline', return_value=None),
-              mock.patch.object(DocumentConverter, 'convert', autospec=True, return_value=response) as review):
-            stage_pdf(self.source, self.stage, artifacts_path=models, **kwargs)
-            if check_review is not None:
-                self.assertEqual(review.call_count, check_review)
-                if check_review:
-                    self.assertEqual(review.call_args.kwargs['page_range'], (1, 1))
-            return review
+    def convert(self, **kwargs):
+        with without_models():  # Spec 0006 R6: no page may need the second-opinion packages
+            stage_pdf(self.source, self.stage, **kwargs)
 
     def outputs(self):
         document = (self.stage / 'document.md').read_bytes()
@@ -238,27 +219,28 @@ class VisualConversionTests(unittest.TestCase):
         with pypdfium2.PdfDocument(self.source) as pdf:
             self.assertIn('inter\x02national', pdf[0].get_textpage().get_text_bounded())
         with mock.patch.object(RapidOCR, '__call__', controlled_lines(['Limit: -5 to inter-', 'national 3 mm'])):
-            self.convert(check_review=0)
+            self.convert()
         document, _, report = self.outputs()
-        self.assertEqual(report['pages'][0]['second_pass_reasons'], [])
+        page = report['pages'][0]
+        self.assertEqual((page['status'], page['issues']), ('partial', ['visual_content_omitted']))  # no conflict
         self.assertEqual(document.count(b'inter-\nnational'), 1)
         self.assertNotIn(b'\x02', document)
 
-    def test_coincident_conflict_is_excluded_from_review(self):
+    def test_coincident_conflict_keeps_both_readings(self):
         from rapidocr import RapidOCR
 
         self.coincident_source('-6')
         with (mock.patch.object(RapidOCR, '__init__', return_value=None),
               mock.patch.object(RapidOCR, '__call__', autospec=True,
                                 side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm'])) as recognize):
-            self.convert(check_review=0)
+            self.convert()
         self.assertTrue(recognize.called)
         document, mapping, report = self.outputs()
         self.assertIn('Limit: -6 to +8 mm', document.decode('utf-8'))
+        self.assertIn('Limit: -5 to +8 mm', document.decode('utf-8'))
         page = report['pages'][0]
-        self.assertEqual(page['second_pass'], 'not_needed')
-        self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
-        self.assertIn('ocr_value_conflict', page['second_pass_reasons'])
+        self.assertEqual((page['status'], mapping['coverage']['pages'][0]['status']), ('partial', 'partial'))
+        self.assertEqual(page['issues'], ['ocr_native_conflict', 'structure_unresolved', 'visual_content_omitted'])
         self.assertNotIn('docling', page['engines'])
 
         image = Image.new('RGB', (1200, 360), 'white')
@@ -287,26 +269,25 @@ class VisualConversionTests(unittest.TestCase):
         with (mock.patch.object(RapidOCR, '__init__', return_value=None),
               mock.patch.object(RapidOCR, '__call__', autospec=True,
                                 side_effect=controlled_lines(['State: OFF']))):
-            self.convert(check_review=0)
+            self.convert()
         document, mapping, report = self.outputs()
         self.assertIn('State: ON', document.decode('utf-8'))
         self.assertIn('State: OFF', document.decode('utf-8'))
-        self.assertEqual(report['pages'][0]['second_pass'], 'not_needed')
-        self.assertIn('ocr_value_conflict', report['pages'][0]['second_pass_reasons'])
+        self.assertEqual(report['pages'][0]['issues'],
+                         ['ocr_native_conflict', 'structure_unresolved', 'visual_content_omitted'])
         self.assertNotIn('docling', report['pages'][0]['engines'])
         self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
         self.assertEqual(report['status'], 'partial')
         self.assertIn('differs from the native text', document.decode('utf-8'))
 
-    def test_ocr_conflict_with_order_or_table_dispute_preserves_all_reasons(self):
+    def test_ocr_conflict_with_order_or_table_dispute_keeps_both_readings_and_every_issue(self):
         from rapidocr import RapidOCR
 
         conflict = (b'q 180 0 0 90 10 60 cm /Im1 Do Q '
                     b'BT /F1 11.1 Tf 3 Tr 16 124 Td (Limit: -6 to +8 mm) Tj ET ')
         order = ' '.join((line('Left top', 20, 190), line('Left bottom', 20, 170),
                           line('Right top', 110, 190), line('Right bottom', 110, 170)))
-        for name, extra, reason in (('order', order, 'reading_order_conflict'),
-                                    ('table', grid(variant='missing_parent'), 'table_structure_unresolved')):
+        for name, extra in (('order', order), ('table', grid(variant='missing_parent'))):
             with self.subTest(name=name):
                 positioned = b'q 1 0 0 1 0 -60 cm ' + conflict + b'Q ' if name == 'table' else conflict
                 self.source.write_bytes(scanned_pdf(raster(), positioned + b'q ' + extra.encode() + b' Q'))
@@ -315,19 +296,17 @@ class VisualConversionTests(unittest.TestCase):
                 with (mock.patch.object(RapidOCR, '__init__', return_value=None),
                       mock.patch.object(RapidOCR, '__call__', autospec=True,
                                         side_effect=controlled_lines(['Limit: -5 to +8 mm', 'Tolerance: ± 3 mm']))):
-                    review = self.convert()
+                    self.convert()
                 document, mapping, report = self.outputs()
                 page = report['pages'][0]
-                self.assertIn('ocr_value_conflict', page['second_pass_reasons'])
-                self.assertIn(reason, page['second_pass_reasons'])
-                self.assertEqual(page['second_pass_reasons'], sorted(set(page['second_pass_reasons'])))
-                self.assertEqual(mapping['coverage']['pages'][0]['status'], 'partial')
+                issues = ['ocr_native_conflict', 'structure_unresolved', 'visual_content_omitted']
+                self.assertEqual(page['issues'], sorted(issues + ['table_unresolved'] if name == 'table' else issues))
+                self.assertEqual((page['status'], mapping['coverage']['pages'][0]['status']), ('partial', 'partial'))
                 self.assertIn(b'Limit: -6 to +8 mm', document)
                 self.assertIn(b'Limit: -5 to +8 mm', document)
                 self.assertFalse(any(item['kind'] == 'table' for item in mapping['items']))
-                self.assertEqual(review.call_count, 0)
-                self.assertEqual(page['second_pass'], 'not_needed')
                 self.assertNotIn('docling', page['engines'])
+                self.assertNotIn('docling', [engine['name'] for engine in report['engines']])
 
     def test_ocr_only_table_has_no_csv_or_row_claims(self):
         from rapidocr import RapidOCR

@@ -3,7 +3,7 @@
 LiteParse table blocks (including borderless ones) and pdfplumber's ruled tables only propose a grid. A
 table is kept only when every native PDFium span inside it lies within exactly one cell of a rectangular
 grid with one header row, every cell holds one contiguous native run, and the proposing parsers' cell
-texts agree with those runs. Anything less is a dispute for the second opinion, never a guessed row.
+texts agree with those runs. Anything less stays text with a notice, never a guessed row.
 """
 
 import copy
@@ -14,7 +14,6 @@ import re
 from .geometry import _union
 from .inspection import InspectionError, _words
 
-DISPUTE = "table_structure_unresolved"
 FRAME_SLACK = 0.01  # points two engines' page boxes may differ per edge, e.g. by rounding
 _SLACK = 1.0  # points a native glyph box may extend past a cell edge
 _ALIGN = 0.5  # points two grid edges may differ and still be one line
@@ -92,7 +91,7 @@ def _decode_copies(doc):
 
 
 def find_tables(parsed, frame, native, ruled, drawn):
-    """(verified tables, reason if any proposed table is not verified else None). A verified table holds ``rows``
+    """(verified tables, whether any proposed table is not verified). A verified table holds ``rows``
     (header first), its PDF ``box``, the native ``spans`` byte ranges, the LiteParse ``items`` it covers and its
     ``stretch`` of the native text, None unless it can replace that text whatever the rest of the page (C4d 2-3).
     ``drawn()`` gives the page's ``drawn_lines``; it is called at most once, and only for a verified table."""
@@ -101,9 +100,9 @@ def find_tables(parsed, frame, native, ruled, drawn):
     proposed = [b for b in blocks if b.kind == "table"]
     ruled = [c for c in ruled if _tabular(c, spans)]  # a drawing or a boxed note alone is not a table
     if not proposed and not ruled:
-        return [], None
+        return [], False
     if frame is None or any(s["box"] is None for s in spans):
-        return [], DISPUTE  # proposed cells cannot be checked against native positions
+        return [], True  # proposed cells cannot be checked against native positions
     items = parsed.text_items
     tables = []
     for rects, texts, box in ruled:
@@ -156,7 +155,7 @@ def find_tables(parsed, frame, native, ruled, drawn):
             tables[n] = None  # text of its first or last printed row stands outside it
         elif not _alone(table, boxes[:n] + boxes[n + 1:], proposed, proposals, items):
             table["stretch"] = None
-    return [t for t in tables if t], DISPUTE if None in tables else None
+    return [t for t in tables if t], None in tables
 
 
 def _alone(table, others, blocks, boxes, items):

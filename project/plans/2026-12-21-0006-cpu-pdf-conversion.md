@@ -1,5 +1,7 @@
 # 0006 · Local CPU PDF conversion — implementation plan
 
+> **Status 2026-12-28:** [#97](https://github.com/legout/knowflake/issues/97) implements [Spec R6](../specs/2026-12-26-0006-r6-no-second-opinion.md): the Docling second opinion is removed. Step 3, step 6a and every mention of Docling, its weights or a review below are history. The full M03 run on the merged candidate is still open; merge is the owner's.
+>
 > **Status 2026-12-26:** Step 6e ([#90](https://github.com/legout/knowflake/issues/90), [#91](https://github.com/legout/knowflake/pull/91)) merged; final acceptance [#51](https://github.com/legout/knowflake/issues/51) accepted on `09edb70`. Open: [#44](https://github.com/legout/knowflake/issues/44) (epic; decisions of 2026-12-26 below), [#58](https://github.com/legout/knowflake/issues/58), [#92](https://github.com/legout/knowflake/issues/92). The owner authorized the converter cleanup on 2026-12-26: [#93](https://github.com/legout/knowflake/issues/93) retire `analyze`, [#94](https://github.com/legout/knowflake/issues/94) simplify conversion, [#95](https://github.com/legout/knowflake/issues/95) harden publication and diagnostics. They are separate issues, not plan steps. The owner decided on 2026-12-26: Spec R6 removes the Docling second opinion ([#97](https://github.com/legout/knowflake/issues/97), after #94), a spike probes table and order proposers for a native-text-proven tier ([#98](https://github.com/legout/knowflake/issues/98); R7 only after the owner reads its note), and #92 gets a visible notice. Phase 2 of #58 waits for #97. No release authorized.
 >
 > **Status 2026-12-25:** Steps 6c ([#86](https://github.com/legout/knowflake/issues/86), [#87](https://github.com/legout/knowflake/pull/87)) and 6d ([#88](https://github.com/legout/knowflake/issues/88), [#89](https://github.com/legout/knowflake/pull/89)) are merged. Step 6e ([#90](https://github.com/legout/knowflake/issues/90)) implements the approved [Spec R5](../specs/2026-12-25-0006-r5-tables-on-their-own.md). Step 7 must be repeated after 6e; [#51](https://github.com/legout/knowflake/issues/51) and [#44](https://github.com/legout/knowflake/issues/44) stay open.
@@ -33,6 +35,7 @@ Planning contract v1, installed revision unknown. Existing [vocabulary](../../CO
 | 6c | Keep confirmed headings when the page layout is unresolved | Deep | 6b | R4-A–F, C4 |
 | 6d | Use drawn tables on real page sizes and release decoded pages | Deep | 6c | C3–C4 |
 | 6e | Keep each table that is clear on its own | Deep | 6d | R5-A–F, C4 |
+| 6f | Remove the second opinion ([#97](https://github.com/legout/knowflake/issues/97)) | Deep | 6e | R6 |
 | 7 | Verify the integrated wheels, Core handoff and long manual | Deep, verifier only | 1–6, 6a–6e | C1–C6, 1–6 as amended by R2/R3/R4/R5 |
 
 One writer at a time. Steps 1–6: independent tester red → builder green → fresh review → installed-wheel verification, one branch and PR each. Start from the accepted integration of the previous step; no public incomplete `convert` mode. Module-level operations in steps 2–5 are real inputs to step 6, not test-only switches or additional public formats. Use existing tests and synthetic fixture builders where they cover the scenario. Recheck only affected behavior; record reviewed and verified SHAs. Paths relative to `packages/knowflake-convert/` unless stated otherwise.
@@ -91,6 +94,10 @@ Drive a multi-page fixture with easy pages and a late conflict, using independen
 ## 6e. Keep each table that is clear on its own — approved R5 delta
 
 [#90](https://github.com/legout/knowflake/issues/90), [Spec R5](../specs/2026-12-25-0006-r5-tables-on-their-own.md). `src/knowflake_convert/tables.py` verifies every proposed table separately, with the new header rule, and marks those that can stand alone. It also withholds a table that drawn lines show to end between two rows (C4d 5, added after the cell check found one on M10 page 237, owner-confirmed 2026-12-25). `conversion.py` puts them in place of their own text on pages in native order. Independent red tests are in `tests/test_convert_pdf.py`. A cell comparison of at least 100 newly kept tables with the printed pages is a merge condition (R5-F). Installed Core intake (R5-E) belongs to step 7.
+
+## 6f. Remove the second opinion — approved R6 delta
+
+[#97](https://github.com/legout/knowflake/issues/97), [Spec R6](../specs/2026-12-26-0006-r6-no-second-opinion.md). `reads_as` moves to `conversion.py`, `review.py` and its tests go, and the `cpu` extra keeps four engines. A page whose structure cannot be verified is written in native order with its notice, as the fallback already did. Still open: the full M03 run without layout or table models, with real OCR, against the numbers in the issue.
 
 ## 7. Verify the integrated wheels, Core handoff and long manual
 
