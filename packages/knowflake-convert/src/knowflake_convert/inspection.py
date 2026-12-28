@@ -99,14 +99,12 @@ def _open_document(data):
     return document
 
 
-def _inspect_bytes(data, evidence=None):
-    """Inspect snapshot bytes; ``evidence`` (a dict), if given, receives the raw bookmark destinations."""
+def _inspect_bytes(data):
+    """Inspect snapshot bytes."""
     document = _open_document(data)
     try:
         page_count = len(document)
         bookmarks, outline_complete = _read_outline(document, page_count)
-        if evidence is not None:
-            evidence["bookmarks"] = bookmarks
         by_page = {}
         for i, b in enumerate(bookmarks):
             if b["page"] is not None:

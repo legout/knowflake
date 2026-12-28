@@ -9,8 +9,11 @@ import pypdfium2
 from test_inspection import IMAGE, make_pdf
 
 
-def positioned_pdf(content, *, crop='0 0 200 200', rotation=0, form=None):
-    """Two real standard fonts with WinAnsi Unicode and optional transformed form."""
+def positioned_pdf(content, *, crop='0 0 200 200', rotation=0, form=None, media='0 0 200 200', inherit=False):
+    """Two real standard fonts with WinAnsi Unicode and optional transformed form.
+
+    ``crop=None`` omits the crop box; ``inherit`` declares both boxes on the page tree node instead of the page."""
+    boxes = b' /MediaBox [' + media.encode() + b']' + (b'' if crop is None else b' /CropBox [' + crop.encode() + b']')
     objects = [None, None,
                b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
                b'<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>']
@@ -35,9 +38,9 @@ def positioned_pdf(content, *, crop='0 0 200 200', rotation=0, form=None):
         form_id = add(stream(form, b'/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >>'))
         form_resource = b' /XObject << /Fm %d 0 R >>' % form_id
     content_id = add(stream(content))
-    page_id = add(b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /CropBox [' + crop.encode() + b'] /Rotate %d /Resources << /Font << /F1 3 0 R /F2 4 0 R >>' % rotation + form_resource + b' >> /Contents %d 0 R >>' % content_id)
+    page_id = add(b'<< /Type /Page /Parent 2 0 R' + (b'' if inherit else boxes) + b' /Rotate %d /Resources << /Font << /F1 3 0 R /F2 4 0 R >>' % rotation + form_resource + b' >> /Contents %d 0 R >>' % content_id)
     objects[0] = b'<< /Type /Catalog /Pages 2 0 R >>'
-    objects[1] = b'<< /Type /Pages /Count 1 /Kids [%d 0 R] >>' % page_id
+    objects[1] = b'<< /Type /Pages' + (boxes if inherit else b'') + b' /Count 1 /Kids [%d 0 R] >>' % page_id
     out = bytearray(b'%PDF-1.7\n')
     offsets = []
     for number, obj in enumerate(objects, 1):
@@ -251,6 +254,27 @@ class ExtractionPageTests(unittest.TestCase):
         page = self.extract(positioned_pdf('BT /F1 12 Tf 20 150 Td (text) Tj ET', crop='20 0 20 200'), characters=True)
         self.assertEqual((page.status, page.text, page.spans, page.characters, page.issues),
                          ('failed', None, [], [], ['geometry_unavailable']))
+
+    def test_effective_page_box_of_local_inherited_and_unmeasurable_boxes(self):
+        # Spec 0004 R2: a degenerate local box is unsafe, which PDFium would hide behind Letter; an inherited
+        # one reports PDFium's effective geometry (Letter for the media box, the media box for the crop).
+        content = 'BT /F1 12 Tf 30 100 Td (text) Tj ET'
+        unsafe = (None, None, ['geometry_unavailable'])
+        cases = (
+            ('local_empty_media', {'media': '0 0 200 0', 'crop': None}, unsafe),
+            ('inherited', {'crop': None}, ('text', [0, 0, 200, 200], [])),
+            ('inherited_letter', {'media': '0 0 612 792', 'crop': None}, ('text', [0, 0, 612, 792], [])),
+            ('inherited_empty_media', {'media': '0 0 200 0', 'crop': None}, ('text', [0, 0, 612, 792], [])),
+            ('inherited_empty_crop', {'crop': '20 0 20 200'}, ('text', [0, 0, 200, 200], [])),
+            ('inherited_crop', {'crop': '20 20 180 180'}, ('text', [20, 20, 180, 180], [])),
+        )
+        for name, boxes, expected in cases:
+            with self.subTest(name):
+                page = self.extract(positioned_pdf(content, inherit=name.startswith('inherited'), **boxes))
+                self.assertEqual((page.text, page.page_box, page.issues), expected)
+        with mock.patch.object(pypdfium2.PdfPage, 'get_bbox', side_effect=RuntimeError('geometry unavailable')):
+            page = self.extract(positioned_pdf(content))
+        self.assertEqual((page.text, page.page_box, page.issues), unsafe)
 
 
 if __name__ == '__main__':

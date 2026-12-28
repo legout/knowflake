@@ -17,13 +17,13 @@ def line(text, y):
     return f'BT /F1 10 Tf 20 {y} Td ({text}) Tj ET'
 
 
-def outlined_pdf(entries, *, conflict=False, rotated=False):
+def outlined_pdf(entries, *, pages=None, conflict=False, rotated=False):
     """Append a PDF outline to the existing synthetic page fixture.
 
     Page object IDs 6, 8 and 10 follow make_pdf's fixed object layout.  Each
     entry is (title, parent index or None, page index or None, destination y).
     """
-    pages = [
+    pages = pages or [
         ' '.join([line('2 Controller B', 185), line('1 Controller A', 145),
                   line('1.1 Inputs', 110), line('table row A', 50)]),
         ' '.join([line('2 Controller B', 185), line('2 Controller B', 145),
@@ -137,6 +137,18 @@ class OutlineTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual([p.name for p in self.root.iterdir()], ['input.pdf'])
 
+        # Spec 0002 I4: the whole title must match, so a printed number prefix or a changed number does not.
+        # The unnumbered grouping level puts the printed 9.10.01 heading at depth four.
+        entries = [('Part', None, None, None), ('9', 0, 0, 185), ('9.10', 1, 0, 150),
+                   ('Interface', 2, 0, 115), ('8.2 Explicit', None, 1, 100)]
+        pages = [' '.join([line('9', 180), line('9.10', 145), line('9.10.01 Interface', 110)]),
+                 line('8.3 Explicit', 95), '']
+        report = inspect_pdf(self.pdf(outlined_pdf(entries, pages=pages)))
+        self.assertEqual(report['outline'], [
+            expected('Part', 1, None, 'no_local_page'), expected('9', 2, 1), expected('9.10', 3, 1),
+            expected('Interface', 4, 1, 'text_mismatch'), expected('8.2 Explicit', 1, 2, 'text_mismatch'),
+        ])
+
     def test_ambiguity_rotation_and_reason_precedence(self):
         entries = [BASE[0], BASE[1], BASE[2], BASE[3],
                    ('2 Controller B', None, 1, 150),
@@ -145,6 +157,9 @@ class OutlineTests(unittest.TestCase):
         report = inspect_pdf(path)
         self.assertEqual([e['reason'] for e in report['outline']],
                          [None, None, 'ambiguous', None, 'ambiguous', 'no_local_page'])
+        # A shared destination is ambiguous on its own, even over a single matching line.
+        report = inspect_pdf(self.pdf(outlined_pdf([BASE[0], BASE[0]])))
+        self.assertEqual(report['outline'], [expected('1 Controller A', 1, 1, 'ambiguous')] * 2)
         conflict_only = self.pdf(outlined_pdf(BASE, conflict=True))
         report = inspect_pdf(conflict_only)
         self.assertEqual([e['reason'] for e in report['outline']],

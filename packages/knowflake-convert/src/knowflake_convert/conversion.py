@@ -28,8 +28,8 @@ from pathlib import Path
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
-from .analysis import _clip, drawn_lines
 from .extraction import extract_page
+from .geometry import _clip, drawn_lines
 from .headings import Headings
 from .inspection import (
     _FORM_DEPTH,

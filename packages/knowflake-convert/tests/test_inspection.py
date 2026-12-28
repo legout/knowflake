@@ -174,6 +174,12 @@ class InspectionTests(unittest.TestCase):
         self.assertIsNone(report['pages'][1]['rotation'])
         self.assertEqual(report['pages'][1]['native_chars'], 2)
         self.assertIn('unknown_observation', report['pages'][1]['review'])
+        # An absent label is not a failed one, and no physical number is invented for it.
+        self.assertEqual([(p['status'], p['page_label']) for p in inspect_pdf(path)['pages']], [('inspected', None)] * 3)
+        with mock.patch.object(pypdfium2.PdfDocument, 'get_page_label', side_effect=RuntimeError('label failed')):
+            report = inspect_pdf(path)
+        self.assertEqual(report['status'], 'partial')
+        self.assertEqual([(p['status'], p['page_label']) for p in report['pages']], [('partial', None)] * 3)
 
     def test_local_input_failures_and_invalid_cli(self):
         self.check_error(self.root / 'missing.pdf', 'input_unavailable')
@@ -182,6 +188,8 @@ class InspectionTests(unittest.TestCase):
         self.check_error(Path(__file__).parent / 'fixtures' / 'password.pdf', 'password_required')
         run = self.cli('inspect', '--not-an-option')
         self.assertEqual(run.returncode, 2)
+        retired = self.cli('analyze', self.pdf(make_pdf([TEXT])))
+        self.assertEqual((retired.returncode, retired.stdout), (2, ''))
 
     def test_unexpected_backend_failure(self):
         path = self.pdf(make_pdf([TEXT]))

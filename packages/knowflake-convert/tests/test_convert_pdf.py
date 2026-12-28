@@ -606,7 +606,7 @@ class ConvertPdfTests(unittest.TestCase):
                             line('Between tables', 15, 275, 12), bold_table(BAD, 245),
                             line('Closing words', 15, 160, 8)))
         pages = [line('Parent', 20, 160), content]
-        with mock.patch('test_analysis.make_pdf', return_value=bold_pdf(pages)):
+        with mock.patch('test_conversion.make_pdf', return_value=bold_pdf(pages)):
             self.source.write_bytes(outlined_pdf(entries, pages))
         verdicts, verify = [], tables._verify
 
@@ -1505,7 +1505,6 @@ class ConvertPdfTests(unittest.TestCase):
         self.source.write_bytes(outlined_pdf([('Title without position', None, 0, None)],
                                              [line('Title without position', 20, 160, 12)]))
         before_inspection = inspect_pdf(self.source)
-        before_analysis = knowflake_convert.analyze_pdf(self.source)
         with knowflake_convert.extract_pdf(self.source) as extraction:
             before_text = [page.text for page in extraction]
         with self.observed_reviews() as review:
@@ -1515,7 +1514,6 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertIn('Title without position', document)
         self.assertNotIn('\n# Title without position', document)
         self.assertEqual(inspect_pdf(self.source), before_inspection)
-        self.assertEqual(knowflake_convert.analyze_pdf(self.source), before_analysis)
         with knowflake_convert.extract_pdf(self.source) as extraction:
             self.assertEqual([page.text for page in extraction], before_text)
 
