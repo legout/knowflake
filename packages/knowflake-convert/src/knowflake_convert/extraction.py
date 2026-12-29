@@ -104,7 +104,6 @@ class PdfExtraction:
     def __next__(self):
         if self._document is None:
             raise StopIteration
-        _checkpoint()
         if self._next == len(self.selected_pages):
             self._finish()
             raise StopIteration
@@ -143,6 +142,7 @@ class PdfExtraction:
 
 def extract_page(document, index, *, characters=False):
     """Native text of physical page ``index`` (zero-based) of an open ``pypdfium2.PdfDocument``."""
+    _checkpoint()  # every page loop of extraction and conversion comes through here
     page = SimpleNamespace(pdf_page=index + 1, page_label=None, page_box=None, rotation=None, status="failed",
                            text=None, spans=[], issues=[])
     if characters:

@@ -200,7 +200,6 @@ def _stage(data, staging, created, ruled, recognizer, images):
             try:
                 for start, results in _batches(parser, data, page_count):
                     for offset, parsed in enumerate(results):
-                        _checkpoint()
                         index = start - 1 + offset
                         pages.append(_convert_page(document, index, parsed, inventory[index],
                                                    headings, writer, ruled, recognizer, images))
