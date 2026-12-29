@@ -1,0 +1,71 @@
+name: Publish knowflake-convert to PyPI
+
+# A pushed convert-v<version> tag builds, tests and uploads. A manual run only
+# builds and tests.
+on:
+  push:
+    tags: ["convert-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ORT_DISABLE_TELEMETRY: "1"
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # astral-sh/setup-uv v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Tag matches the converter package version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(uv version --package knowflake-convert --short)"
+          test "convert-v$version" = "$GITHUB_REF_NAME"
+      - run: >-
+          uv build --package knowflake-convert
+          --out-dir dist/knowflake-convert
+      - name: Gates against the built wheel
+        run: |
+          wheel="$(echo "$PWD"/dist/knowflake-convert/knowflake_convert-*.whl)"
+          tests="$PWD/packages/knowflake-convert/tests"
+          uv venv --python 3.12 "$RUNNER_TEMP/base"
+          uv pip install --python "$RUNNER_TEMP/base/bin/python" "$wheel"
+          uv venv --python 3.12 "$RUNNER_TEMP/cpu"
+          uv pip install --python "$RUNNER_TEMP/cpu/bin/python" "${wheel}[cpu]"
+          cd "$RUNNER_TEMP"
+          # Both checks fail if knowflake_convert is not from site-packages.
+          base/bin/python -I "$tests/check_cpu_install.py" base
+          cpu/bin/python -I "$tests/check_cpu_install.py" cpu
+          cpu/bin/python -I -c \
+            'import knowflake_convert as k; print(k.__file__)'
+          PATH="$RUNNER_TEMP/cpu/bin:$PATH" \
+            cpu/bin/python -I -m unittest discover -s "$tests"
+      # actions/upload-artifact v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dist
+          path: dist/knowflake-convert/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      # actions/download-artifact v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: dist
+          path: dist/
+      # pypa/gh-action-pypi-publish v1.14.3
+      - uses: >-
+          pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}

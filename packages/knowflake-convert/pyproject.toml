@@ -1,20 +1,23 @@
 [project]
 name = "knowflake-convert"
 version = "0.1.0"
-description = "Inspect local PDFs offline before converting them for Knowflake"
+description = "Convert local PDFs offline to Markdown reading copies for Knowflake, with page accounting"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
 authors = [{ name = "legout" }]
-keywords = ["pdf", "inspection", "conversion", "knowledge-base"]
+keywords = ["pdf", "markdown", "conversion", "extraction", "inspection", "ocr", "offline", "knowledge-base"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
   "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
   "Topic :: Text Processing",
+  "Topic :: Text Processing :: Markup :: Markdown",
 ]
 dependencies = ["pypdfium2>=5.15,<6"]
 
@@ -29,6 +32,7 @@ cpu = [
 [project.urls]
 Homepage = "https://github.com/legout/knowflake"
 Issues = "https://github.com/legout/knowflake/issues"
+Changelog = "https://github.com/legout/knowflake/blob/main/packages/knowflake-convert/CHANGELOG.md"
 
 [project.scripts]
 knowflake-convert = "knowflake_convert.cli:main"

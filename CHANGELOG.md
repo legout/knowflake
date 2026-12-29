@@ -1,7 +1,8 @@
 # Changelog
 
 Notable changes to the `knowflake` package. A version is released
-only when its matching Git tag exists.
+only when its matching Git tag exists. The PDF converter has its own
+[changelog](packages/knowflake-convert/CHANGELOG.md).
 
 ## Unreleased
 
