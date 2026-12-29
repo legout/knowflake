@@ -11,7 +11,13 @@ import pypdfium2
 import pypdfium2.raw as pdfium_c
 
 from .geometry import _clip, _page_box
-from .inspection import InspectionError, _open_document, _read_outline, _read_snapshot
+from .inspection import (
+    InspectionError,
+    _checkpoint,
+    _open_document,
+    _read_outline,
+    _read_snapshot,
+)
 
 LINE_HYPHEN = "\x02"  # PDFium's one character for a hyphen and the line break after it
 
@@ -98,6 +104,7 @@ class PdfExtraction:
     def __next__(self):
         if self._document is None:
             raise StopIteration
+        _checkpoint()
         if self._next == len(self.selected_pages):
             self._finish()
             raise StopIteration

@@ -55,23 +55,53 @@ def python_result(path, pages=None, characters=False):
 FAULT_SCRIPT = r'''
 import io
 import os
+import signal
 import sys
+import weakref
 import pypdfium2
+import pypdfium2.raw as pdfium_c
+from pypdfium2.internal.bases import AutoCastable
 from knowflake_convert.cli import main
 mode = sys.argv.pop(1)
 get_page = pypdfium2.PdfDocument.get_page
 get_charbox = pypdfium2.PdfTextPage.get_charbox
 close = pypdfium2.PdfPage.close
 current = -1
+armed = False
+def interrupt():  # one Ctrl-C (two for sigint-twice), delivered at exactly this call
+    signal.raise_signal(signal.SIGINT)
+    if mode == 'sigint-twice':
+        signal.raise_signal(signal.SIGINT)
+def parameter(self):  # ctypes argument conversion: an exception raised here leaves as ctypes.ArgumentError
+    global armed
+    if armed:
+        armed = False
+        interrupt()
+    return self.raw
+AutoCastable._as_parameter_ = property(parameter)
 def page(document, index, *args, **kwargs):
-    global current
+    global current, armed
     current = index
+    if index == 1 and mode in ('sigint-load', 'sigint-twice'):
+        armed = True
+    if index == 1 and mode == 'sigint-finalizer':  # an exception raised in a finalizer is printed and dropped
+        weakref.finalize(set(), interrupt)
     if mode == 'partial' and index == 2:
         raise ValueError('PRIVATE_BACKEND_MARKER')
     if mode in ('wait', 'fatal') and index == 2:
         sys.stdin.buffer.read(1)
     return get_page(document, index, *args, **kwargs)
 def charbox(textpage, index, loose=False):
+    global armed
+    if current == 1 and mode in ('sigint-box', 'sigint-font'):
+        armed = mode == 'sigint-box'
+        if mode == 'sigint-font':
+            obj = pdfium_c.FPDFText_GetTextObject
+            def text_object(*args):
+                pdfium_c.FPDFText_GetTextObject = obj
+                interrupt()
+                return obj(*args)
+            pdfium_c.FPDFText_GetTextObject = text_object
     if mode == 'partial' and current == 3 and index == 1:
         raise ValueError('PRIVATE_BACKEND_MARKER')
     return get_charbox(textpage, index, loose=loose)
@@ -345,6 +375,22 @@ class ExtractCliTests(unittest.TestCase):
                             with self.assertRaises(ValueError):
                                 consume(records)
                         self.assertEqual(output.count('pdf_extraction'), 1)
+
+        # One SIGINT at the calls that used to turn it into a failed page or a fatal error, or to drop it.
+        for fault in ('sigint-load', 'sigint-box', 'sigint-font', 'sigint-finalizer', 'sigint-twice'):
+            for args in (('--jsonl',), ()):
+                with self.subTest(fault=fault, args=args):
+                    result = self.cli(*args, fault=fault)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertTrue(result.stderr.startswith('error: interrupted: extraction stopped'), result.stderr)
+                    self.assertEqual(result.stderr.count('\n'), 1, result.stderr)
+                    if args:
+                        records = self.records(result.stdout)
+                        self.assertNotIn('summary', [r['record'] for r in records])
+                        self.assertEqual([r['data']['status'] for r in records[1:]],
+                                         ['extracted'] * len(records[1:]))
+                    else:
+                        self.assertEqual(result.stdout, '')
 
 
 if __name__ == '__main__':

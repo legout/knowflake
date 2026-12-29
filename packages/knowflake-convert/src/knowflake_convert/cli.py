@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
 import warnings
 from functools import partial
@@ -13,7 +14,7 @@ from typing import NoReturn
 
 from .conversion import convert_pdf
 from .extraction import extract_pdf
-from .inspection import REMEDIES, InspectionError, inspect_pdf
+from .inspection import REMEDIES, InspectionError, _checkpoint, _ctrl_c, inspect_pdf
 
 _RANGE = re.compile(r"([0-9]+)(?:-([0-9]+))?")
 _HEADER = ("schema_version", "kind", "source_sha256", "page_count", "selected_pages", "characters", "extractor",
@@ -46,7 +47,7 @@ def main(argv=None):
     if extra:  # e.g. a shell glob matching two files; never echo the strings
         command.error("unrecognized arguments")
     if args.command != "inspect":
-        return (_extract if args.command == "extract" else _convert)(args, command)
+        return _deferring_ctrl_c(_extract if args.command == "extract" else _convert, args, command)
 
     try:
         report = inspect_pdf(args.file)
@@ -109,6 +110,31 @@ def _numbers(ranges):
 
 class _OutputFailed(Exception):
     pass
+
+
+_writing = False  # a write blocked by its reader never reaches a checkpoint
+
+
+def _record_ctrl_c(signum, frame):
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # a second Ctrl-C raises at once
+    _ctrl_c.append(True)
+    if _writing:
+        raise KeyboardInterrupt
+
+
+def _deferring_ctrl_c(run, args, command):
+    """Run with the first Ctrl-C held for the next checkpoint; an ignored or foreign handler is left alone."""
+    if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        return run(args, command)
+    try:
+        signal.signal(signal.SIGINT, _record_ctrl_c)
+    except ValueError:  # not the main thread: no signal arrives here
+        return run(args, command)
+    try:
+        return run(args, command)
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        _ctrl_c.clear()
 
 
 def _extract(args, parser):
@@ -202,11 +228,16 @@ def _stream(args, parser, stream):
 
 
 def _write(text):
+    global _writing
+    _writing = True  # before the checkpoint, so no signal falls between the two
     try:
+        _checkpoint()
         sys.stdout.write(text)
         sys.stdout.flush()
     except (OSError, AttributeError) as error:  # sys.stdout is None when the caller closed it
         raise _OutputFailed from error
+    finally:
+        _writing = False
 
 
 def extraction_summary(document, result):

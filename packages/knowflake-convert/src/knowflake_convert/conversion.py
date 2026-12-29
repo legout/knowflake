@@ -34,6 +34,7 @@ from .headings import Headings
 from .inspection import (
     _FORM_DEPTH,
     InspectionError,
+    _checkpoint,
     _open_document,
     _read_snapshot,
     _words,
@@ -134,6 +135,7 @@ def _validated(staging):
 def _publish(staging, target):
     """Move the folder in one step that fails if ``target`` exists; POSIX rename would replace an empty directory."""
     if os.name == "nt":
+        _checkpoint()
         os.rename(staging, target)  # never replaces on Windows
         return
     libc = ctypes.CDLL(None, use_errno=True)
@@ -145,6 +147,7 @@ def _publish(staging, target):
     rename = getattr(libc, name, None)
     if rename is None:  # e.g. glibc before 2.28
         raise OSError(errno.ENOSYS, "not published")
+    _checkpoint()  # the last point at which nothing is published
     failed = rename(*args)
     if failed:  # also where the filesystem has no exclusive rename: refuse rather than risk replacing
         raise OSError(ctypes.get_errno(), "not published")
@@ -197,6 +200,7 @@ def _stage(data, staging, created, ruled, recognizer, images):
             try:
                 for start, results in _batches(parser, data, page_count):
                     for offset, parsed in enumerate(results):
+                        _checkpoint()
                         index = start - 1 + offset
                         pages.append(_convert_page(document, index, parsed, inventory[index],
                                                    headings, writer, ruled, recognizer, images))
@@ -220,6 +224,7 @@ def _inventory(document, page_count):
         raise InspectionError("unsupported_input")
     inventory = []
     for index in range(page_count):
+        _checkpoint()
         try:
             page = document.get_page(index)
         except Exception:

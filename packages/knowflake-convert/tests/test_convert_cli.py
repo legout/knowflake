@@ -4,6 +4,7 @@ import json
 import os
 import resource
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,6 +50,35 @@ elif mode == 'interrupt':
         sys.stdin.buffer.read(1)
         yield from original_parse(self, *args, **kwargs)
     LiteParse.parse_batches = pause
+elif mode.startswith('sigint'):
+    import signal
+    import tempfile
+    import weakref
+    from liteparse import LiteParse
+    from pypdfium2.internal.bases import AutoCastable
+    armed = []
+    def parameter(self):  # ctypes argument conversion: an exception raised here leaves as ctypes.ArgumentError
+        if armed:
+            armed.clear()
+            signal.raise_signal(signal.SIGINT)
+        return self.raw
+    AutoCastable._as_parameter_ = property(parameter)
+    original_parse = LiteParse.parse_batches
+    def parse(self, *args, **kwargs):
+        for batch in original_parse(self, *args, **kwargs):
+            if mode == 'sigint_page':
+                armed.append(True)
+            elif mode == 'sigint_finalizer':  # an exception raised in a finalizer is printed and dropped
+                weakref.finalize(set(), signal.raise_signal, signal.SIGINT)
+            yield batch
+    LiteParse.parse_batches = parse
+    if mode == 'sigint_published':  # the private folder is removed right after the publication
+        cleanup = tempfile.TemporaryDirectory.cleanup
+        def removed(self):
+            cleanup(self)
+            signal.raise_signal(signal.SIGINT)
+        tempfile.TemporaryDirectory.cleanup = removed
+        tempfile.TemporaryDirectory.__exit__ = lambda self, *exc: self.cleanup()
 elif mode == 'backend_failure':
     from liteparse import LiteParse
     def fail(self, *args, **kwargs):
@@ -263,9 +293,25 @@ class ConvertCliTests(unittest.TestCase):
         self.assert_private(stderr.decode())
         self.assertFalse(self.output.exists())
         self.assertEqual(set(self.root.iterdir()), before)
+        # One SIGINT at the calls that used to turn it into a failed page or to drop it.
+        for inject in ('sigint_page', 'sigint_finalizer'):
+            with self.subTest(inject=inject):
+                result = self.cli('--json', inject=inject)
+                self.assert_interrupted(result)
+                self.assertEqual(set(self.root.iterdir()), before)
+        published = self.cli('--json', inject='sigint_published')
+        self.assert_interrupted(published)
+        self.assert_report(json.loads((self.output / 'report.json').read_text(encoding='utf-8')), 'ok')
+        shutil.rmtree(self.output)
         retry = self.cli('--json')
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assert_report(json.loads(retry.stdout), 'ok')
+
+    def assert_interrupted(self, result):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, 'error: interrupted: conversion stopped; '
+                                        'if the output folder exists it is complete, otherwise re-run\n')
+        self.assertEqual(result.stdout, '')
 
     def test_broken_stdout_does_not_remove_published_folder(self):
         read_fd, write_fd = os.pipe()
