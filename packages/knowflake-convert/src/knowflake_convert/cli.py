@@ -3,6 +3,7 @@
 ``knowflake-convert convert FILE --output DIR [--images] [--json]``."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -137,6 +138,16 @@ def _deferring_ctrl_c(run, args, command):
         _ctrl_c.clear()
 
 
+@contextlib.contextmanager
+def _ctrl_c_first():
+    """A recorded Ctrl-C wins over a failure found after it."""
+    try:
+        yield
+    except Exception:
+        _checkpoint()
+        raise
+
+
 def _extract(args, parser):
     stream = {"started": False}
     try:
@@ -158,7 +169,8 @@ def _convert(args, _):
     report = None
     try:
         try:
-            report = convert_pdf(args.file, output=args.output, images=args.images)
+            with _ctrl_c_first():
+                report = convert_pdf(args.file, output=args.output, images=args.images)
         except InspectionError as error:
             if args.json:
                 _write(json.dumps({"schema_version": 1, "kind": "pdf_conversion", "status": "error",
@@ -191,10 +203,11 @@ def _stream(args, parser, stream):
     pages = None if args.pages is None else _numbers(args.pages)
     try:
         try:
-            document = extract_pdf(args.file, pages=pages, characters=args.characters)
+            with _ctrl_c_first():
+                document = extract_pdf(args.file, pages=pages, characters=args.characters)
         except ValueError:  # selection outside 1..page_count, rejected before any output
             return parser.error("argument --pages: pages must lie between 1 and the physical page count")
-        with document:
+        with _ctrl_c_first(), document:
             header = {name: getattr(document, name) for name in _HEADER}
             if mode == "json":
                 _write(json.dumps(header)[:-1] + ', "pages": [')

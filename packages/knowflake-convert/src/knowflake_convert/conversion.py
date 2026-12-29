@@ -262,7 +262,9 @@ def _batches(parser, data, page_count):
     A page LiteParse does not return under its own number inside its batch (missing, duplicated, out of
     range, capped) yields None; a malformed batch range is fatal rather than guessed."""
     expected = 1
-    for batch in parser.parse_batches(data, batch_size=_BATCH):
+    batches = parser.parse_batches(data, batch_size=_BATCH)
+    _checkpoint()  # advancing the iterator parses a whole batch
+    for batch in batches:
         start, end = batch.start_page, batch.end_page
         if (batch.total_pages != page_count or start != expected or not start <= end <= page_count
                 or end - start + 1 > _BATCH):
@@ -271,6 +273,7 @@ def _batches(parser, data, page_count):
         found = {page.page_num: page for page in batch.result.pages if claims[page.page_num] == 1}
         yield start, [found.get(number) for number in range(start, end + 1)]
         expected = end + 1
+        _checkpoint()
     if expected <= page_count:  # a silent page cap or early stop
         yield expected, [None] * (page_count - expected + 1)
 
