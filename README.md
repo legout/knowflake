@@ -68,8 +68,10 @@ uv run --package knowflake python -m unittest discover -s packages/knowflake/tes
 uv build --package knowflake --out-dir dist/knowflake
 ```
 
-The independent [PDF conversion package](packages/knowflake-convert/) has
-its own dependency (`pypdfium2`) and does not depend on the core:
+The independent [PDF conversion package](packages/knowflake-convert/) turns a
+local PDF into a Markdown reading copy for `ingest`. It does not depend on the
+core, has its own dependencies and version, and its own
+[changelog](packages/knowflake-convert/CHANGELOG.md):
 
 ```sh
 uv sync --locked --package knowflake-convert --python 3.12

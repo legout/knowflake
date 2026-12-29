@@ -1,14 +1,95 @@
 # knowflake-convert
 
-Inspect, extract and convert a local PDF offline for
-[Knowflake](https://github.com/legout/knowflake). The inspection report
-accounts for every physical page and states what could be observed on it. It
-does not write Markdown, render pages, run OCR or certify that a page is blank
-or fully transcribed. [`convert`](#conversion) is a separate operation that
-needs the [`[cpu]` extra](#cpu-extra-cpu) and writes a Markdown reading copy.
-This package does not depend on Knowflake Core.
+Convert a local PDF offline, on the CPU, into a Markdown reading copy with page
+markers, table CSV files and a report on every physical page, ready to take into
+[Knowflake](https://github.com/legout/knowflake). The package can also
+[inspect a PDF and extract its native text](#inspection) without the conversion
+engines. It does not depend on Knowflake Core.
 
-Requires Python 3.12+. The only runtime dependency of the base install is
+## Quick start
+
+### Install
+
+Requires Python 3.12+. Tested on Linux aarch64 with CPython 3.12; other
+platforms are not tested. In a virtual environment:
+
+```sh
+python -m pip install "knowflake-convert[cpu]"
+# or
+uv pip install "knowflake-convert[cpu]"
+```
+
+`[cpu]` adds the engines that conversion needs. Their models come inside the
+installed packages; nothing is downloaded when you convert.
+
+### Convert one PDF
+
+```sh
+knowflake-convert convert manual.pdf --output reading --images
+```
+
+`reading` must not exist yet. `--images` keeps pictures of the visible image
+regions; leave it out to keep text and tables only.
+
+The command exits 0 with status `ok`, or 1 with status `partial`. `partial`
+still writes the complete folder; expect it for most real documents. A script
+that stops on a nonzero exit (`set -e`, `&&`) must allow for this.
+
+### Read the result
+
+- `reading/document.md` is the reading copy. A notice marks each known gap;
+  check those pages against the PDF.
+- `reading/tables/` holds the verified tables as CSV and `reading/images/` the
+  pictures. Each folder exists only if it has something in it.
+- `reading/report.json` lists status and issues for every page.
+  `reading/mapping.json` tells Core where each page and table row is.
+
+No status certifies the transcription. See [Conversion](#conversion) for what
+each issue means.
+
+### Take it into Knowflake
+
+Conversion never writes to a knowledge base. Install Core, create a bundle and
+ingest the original PDF together with the reading copy and the mapping:
+
+```sh
+python -m pip install knowflake
+
+knowflake --vault knowledge init --language en
+knowflake --vault knowledge ingest manual.pdf --title "Manual" \
+  --reading-copy reading/document.md --metadata reading/mapping.json \
+  --asset tables/0001.csv --asset images/0001.png
+knowflake --vault knowledge search --passages "pressure limit"
+```
+
+Core reads only the assets you name, with paths relative to the reading copy.
+The two names above are examples: give one `--asset` for each file your folder
+holds and you authorize. Ingest refuses a name that does not exist. Every CSV file is required: the mapping refers
+to it, and ingest refuses without it. An image you leave out is not retained and
+ingest warns about it. Core needs neither this package nor `report.json`.
+
+## What to expect
+
+- Most pages of a long manual stay `partial`.
+- A table with merged or empty cells stays text.
+- Headings come only from the PDF's bookmarks.
+- OCR text is marked as such, can be wrong and never becomes a table row.
+
+One full conversion of one manual was measured, with `--images`: 1,456 pages
+took 46 minutes on four aarch64 cores shared with other work, with a peak of
+1,470,192 KiB (1.51 GB) memory. It gave 782 headings and 288 tables, and 1,376
+pages were `partial`. This is one observation, not a throughput promise. The
+[changelog](https://github.com/legout/knowflake/blob/main/packages/knowflake-convert/CHANGELOG.md)
+lists the known limits.
+
+## Inspection
+
+The inspection report accounts for every physical page and states what could be
+observed on it. It does not write Markdown, render pages, run OCR or certify
+that a page is blank or fully transcribed. [`convert`](#conversion) is a
+separate operation that needs the [`[cpu]` extra](#cpu-extra-cpu).
+
+The only runtime dependency of the base install is
 [`pypdfium2`](https://github.com/pypdfium2-team/pypdfium2) (BSD-3-Clause and
 Apache-2.0; its wheels bundle PDFium and ship their dependency licence notices).
 
@@ -202,17 +283,12 @@ on the local CPU and without network access. Install the
 `cpu_unavailable`.
 
 ```sh
-export ORT_DISABLE_TELEMETRY=1                       # see Telemetry below
 knowflake-convert convert manual.pdf --output reading            # human summary
 knowflake-convert convert manual.pdf --output reading-2 --json   # the report as JSON
 knowflake-convert convert manual.pdf --output reading-3 --images # keep image regions
 ```
 
 ```python
-import os
-
-os.environ["ORT_DISABLE_TELEMETRY"] = "1"  # before anything imports onnxruntime
-
 from knowflake_convert import convert_pdf
 
 report = convert_pdf("manual.pdf", output="reading", images=False)
@@ -343,20 +419,16 @@ The optional `cpu` extra installs the engines for local CPU conversion:
 LiteParse, pdfplumber, RapidOCR and ONNX Runtime (CPU). The base install above
 does not change. Only [conversion](#conversion) uses these engines.
 
-`knowflake-convert` has no release yet, so no package index can install it. In
-a checkout of this repository, run this from its root to install the package
-with the extra from the lock into the workspace environment:
+```sh
+python -m pip install "knowflake-convert[cpu]"
+```
+
+Contributors: in a checkout of this repository, run this from its root to
+install the package with the extra from the lock into the workspace
+environment:
 
 ```sh
 uv sync --locked --package knowflake-convert --python 3.12 --extra cpu
-```
-
-Once a release exists, the same extra installs from a package index:
-
-```sh
-uv pip install "knowflake-convert[cpu]"
-# or
-pip install "knowflake-convert[cpu]"
 ```
 
 **Attachments.** Before any other parser sees the
@@ -391,23 +463,29 @@ them, each visible region is written as a PNG of what the page shows. Vector
 drawings on a page with native text are not detected as visual content.
 
 Tested on CPython 3.12, Linux aarch64: liteparse 2.26.0, pdfplumber
-0.11.11, rapidocr 3.10.1 and onnxruntime 1.32.0 (`CPUExecutionProvider`).
-Other platforms are not tested.
+0.11.11, rapidocr 3.10.1 and onnxruntime 1.32.0 (`CPUExecutionProvider`), with
+pypdfium2 5.15.2 and numpy 2.5.5 from the repository's lock and with pypdfium2
+5.16.1 and numpy 2.6.0 as a package index resolved them for 0.1.0. Other
+platforms are not tested.
 
-**Telemetry.** The official ONNX Runtime wheels turn Microsoft telemetry on
-by default. Once `onnxruntime` is imported (RapidOCR imports it), the
-process tries to resolve the telemetry host, even when offline. Set
-`ORT_DISABLE_TELEMETRY=1` in the environment before Python starts:
+**Telemetry.** The official ONNX Runtime wheels turn Microsoft telemetry on by
+default: once `onnxruntime` is imported without `ORT_DISABLE_TELEMETRY` set, the
+process tries to resolve the telemetry host, even when offline. Conversion sets
+`ORT_DISABLE_TELEMETRY=1` itself, if the variable is not set, just before it
+first loads RapidOCR. In the tested setup a conversion that ran OCR, through the
+CLI or `convert_pdf`, made no name lookup and no network connection attempt.
+
+This does not cover a process in which something imported `onnxruntime` before
+the conversion, and it keeps a value you set yourself (`0` leaves telemetry on).
+In those cases set the variable before Python starts:
 
 ```sh
 export ORT_DISABLE_TELEMETRY=1
 ```
 
 Setting it in `os.environ` also works, as long as that happens before
-anything imports `onnxruntime`. In the tested setup this removed every DNS
-lookup and network connection attempt without changing any results.
-`onnxruntime.disable_telemetry_events()` alone was not enough: lookups
-continued after it was called.
+anything imports `onnxruntime`. `onnxruntime.disable_telemetry_events()` alone
+was not enough: lookups continued after it was called.
 
 **Models.** RapidOCR ships its PP-OCRv6 small detection/recognition and
 angle-classifier ONNX models inside its wheel (Apache-2.0, see

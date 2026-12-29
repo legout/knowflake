@@ -1,0 +1,57 @@
+# Changelog
+
+Notable changes to the `knowflake-convert` package. A version is released
+only when its matching `convert-v<version>` Git tag exists.
+
+## 0.1.0 - unreleased
+
+First release. It does not depend on Knowflake Core.
+
+### What it does
+
+- `inspect` reports every physical page of one local PDF and checks its
+  bookmarks. `extract` streams the native page text with positions. Both need
+  only the base install.
+- `convert`, with the `cpu` extra, turns one PDF into a new folder with a
+  Markdown reading copy with page markers, a page mapping for Knowflake Core's
+  intake, a per-page report, CSV files of verified tables and, with `--images`,
+  pictures of the visible image regions. It runs on the CPU without network
+  access. A notice marks every known gap.
+
+Install with `python -m pip install "knowflake-convert[cpu]"` on Python 3.12+.
+The [README](https://github.com/legout/knowflake/blob/main/packages/knowflake-convert/README.md)
+has the quick start and the full contract.
+
+### Known limits
+
+- Most pages of a long manual stay `partial`: the reading order or a table of
+  the page cannot be verified. Check those pages against the original. No
+  status certifies the transcription.
+- Tables with merged or empty cells stay text, as do tables whose header is not
+  evidenced.
+- Headings come only from the PDF's bookmarks.
+- OCR text is marked as OCR, can be wrong and never becomes a CSV or table
+  row. A plain shape stored with JPEG compression can be read as a false
+  character without an uncertainty notice. Vector drawings on a page with
+  native text are not detected as visual content.
+- ONNX Runtime has telemetry on by default. `convert` switches it off with
+  `ORT_DISABLE_TELEMETRY=1` if the variable is not set. That is too late if
+  the process imported `onnxruntime` earlier; see Telemetry in the README.
+- Only Linux aarch64 with Python 3.12 is tested. Publishing the output folder
+  is tested on Linux only.
+
+### Measured
+
+One full conversion of one manual, with real OCR and `--images`, on Linux
+aarch64 with CPython 3.12.8 and the versions of the repository's lock:
+
+| Measure | Result |
+| --- | --- |
+| Physical pages | 1,456 |
+| Wall time | 46 min on four cores shared with other work |
+| Peak memory | 1,470,192 KiB (1.51 GB) |
+| Headings | 782 |
+| Tables | 288 |
+| `partial` pages | 1,376 |
+
+This is one observation, not a throughput promise or an accuracy rate.
