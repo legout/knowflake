@@ -67,7 +67,7 @@ get_page = pypdfium2.PdfDocument.get_page
 get_charbox = pypdfium2.PdfTextPage.get_charbox
 close = pypdfium2.PdfPage.close
 current = -1
-armed = False
+armed = fired = False
 def interrupt():  # one Ctrl-C (two for sigint-twice), delivered at exactly this call
     signal.raise_signal(signal.SIGINT)
     if mode == 'sigint-twice':
@@ -92,14 +92,16 @@ def page(document, index, *args, **kwargs):
         sys.stdin.buffer.read(1)
     return get_page(document, index, *args, **kwargs)
 def charbox(textpage, index, loose=False):
-    global armed
-    if current == 1 and mode in ('sigint-box', 'sigint-font'):
+    global armed, fired
+    if current == 1 and mode in ('sigint-box', 'sigint-font') and not fired:
+        fired = True
         armed = mode == 'sigint-box'
         if mode == 'sigint-font':
             obj = pdfium_c.FPDFText_GetTextObject
             def text_object(*args):
+                global armed
                 pdfium_c.FPDFText_GetTextObject = obj
-                interrupt()
+                armed = True  # delivered inside this call's argument conversion
                 return obj(*args)
             pdfium_c.FPDFText_GetTextObject = text_object
     if mode == 'partial' and current == 3 and index == 1:
@@ -107,8 +109,17 @@ def charbox(textpage, index, loose=False):
     return get_charbox(textpage, index, loose=loose)
 def page_close(page):
     close(page)
+    if mode == 'sigint-fatal' and current == 2:  # one Ctrl-C, then a fatal error before the next checkpoint
+        interrupt()
+        raise ValueError('PRIVATE_BACKEND_MARKER')
     if mode == 'fatal' and current == 2:
         raise ValueError('PRIVATE_BACKEND_MARKER')
+load = pdfium_c.FPDF_LoadMemDocument64
+def opening(*args):  # one Ctrl-C before PDFium reads the input
+    interrupt()
+    return load(*args)
+if mode == 'sigint-open':
+    pdfium_c.FPDF_LoadMemDocument64 = opening
 pypdfium2.PdfDocument.get_page = page
 pypdfium2.PdfTextPage.get_charbox = charbox
 pypdfium2.PdfPage.close = page_close
@@ -390,6 +401,23 @@ class ExtractCliTests(unittest.TestCase):
                         self.assertEqual([r['data']['status'] for r in records[1:]],
                                          ['extracted'] * len(records[1:]))
                     else:
+                        self.assertEqual(result.stdout, '')
+
+        # The Ctrl-C wins over a failure found after it: no error object, no second diagnostic.
+        valid = self.path.read_bytes()
+        for fault, data, options in (('sigint-open', b'%PDF-1.4 broken', ()), ('sigint-open', valid, ('--pages', '9')),
+                                     ('sigint-fatal', valid, ())):
+            self.pdf(data)
+            for mode in ('--json', '--jsonl', None):
+                with self.subTest(fault=fault, options=options, mode=mode):
+                    result = self.cli(*options, *([mode] if mode else []), fault=fault)
+                    started = fault == 'sigint-fatal' and mode is not None
+                    self.assertEqual((result.returncode, result.stderr), (
+                        1, 'error: interrupted: extraction stopped' + ('; the output is incomplete' if started else '')
+                        + ', re-run the extraction\n'))
+                    self.assertNotIn('"error"', result.stdout)
+                    self.assertNotIn('"summary"', result.stdout)
+                    if not started:
                         self.assertEqual(result.stdout, '')
 
 
