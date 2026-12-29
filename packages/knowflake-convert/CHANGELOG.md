@@ -24,9 +24,10 @@ has the quick start and the full contract.
 
 ### Known limits
 
-- Most pages of a long manual stay `partial`: the reading order or a table of
-  the page cannot be verified. Check those pages against the original. No
-  status certifies the transcription.
+- Most pages of the one long manual measured were `partial`. A page is
+  `partial` when, for example, its reading order or a table on it cannot be
+  verified. Check those pages against the original. No status certifies the
+  transcription.
 - Tables with merged or empty cells stay text, as do tables whose header is not
   evidenced.
 - Headings come only from the PDF's bookmarks.

@@ -31,21 +31,35 @@ knowflake-convert convert manual.pdf --output reading --images
 `reading` must not exist yet. `--images` keeps pictures of the visible image
 regions; leave it out to keep text and tables only.
 
-The command exits 0 with status `ok`, or 1 with status `partial`. `partial`
-still writes the complete folder; expect it for most real documents. A script
-that stops on a nonzero exit (`set -e`, `&&`) must allow for this.
+The command exits 0 with status `ok` and 1 with status `partial`. `partial`
+still writes the complete folder. In the one long manual that was measured, most
+pages were `partial`.
+
+Exit 1 alone does not mean there is a folder to use: a fatal error also exits 1,
+writes nothing and leaves an older `reading` folder as it was. A script must
+continue only on a reported `ok` or `partial`. `--json` prints that status. In a
+script, run this instead of the command above:
+
+```sh
+report=$(knowflake-convert convert manual.pdf --output reading --images --json) || true
+printf '%s' "$report" |
+  python -c 'import json, sys; sys.exit(json.load(sys.stdin)["status"] not in ("ok", "partial"))'
+```
+
+The last command succeeds only for `ok` or `partial`, so `set -e` or `&&` can
+stop the script on anything else.
 
 ### Read the result
 
-- `reading/document.md` is the reading copy. A notice marks each known gap;
-  check those pages against the PDF.
+- `reading/document.md` is the reading copy. A notice marks each known gap and
+  says what it is; check those pages against the PDF.
 - `reading/tables/` holds the verified tables as CSV and `reading/images/` the
   pictures. Each folder exists only if it has something in it.
 - `reading/report.json` lists status and issues for every page.
   `reading/mapping.json` tells Core where each page and table row is.
 
-No status certifies the transcription. See [Conversion](#conversion) for what
-each issue means.
+No status certifies the transcription. The notices in `document.md` explain
+the gaps on each page; [Conversion](#conversion) covers selected issues.
 
 ### Take it into Knowflake
 
@@ -54,6 +68,8 @@ ingest the original PDF together with the reading copy and the mapping:
 
 ```sh
 python -m pip install knowflake
+# or
+uv pip install knowflake
 
 knowflake --vault knowledge init --language en
 knowflake --vault knowledge ingest manual.pdf --title "Manual" \
@@ -70,7 +86,7 @@ ingest warns about it. Core needs neither this package nor `report.json`.
 
 ## What to expect
 
-- Most pages of a long manual stay `partial`.
+- In the one long manual measured, most pages were `partial`.
 - A table with merged or empty cells stays text.
 - Headings come only from the PDF's bookmarks.
 - OCR text is marked as such, can be wrong and never becomes a table row.
