@@ -3,9 +3,11 @@
 ``knowflake-convert convert FILE --output DIR [--images] [--json]``."""
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import signal
 import sys
 import warnings
 from functools import partial
@@ -13,7 +15,7 @@ from typing import NoReturn
 
 from .conversion import convert_pdf
 from .extraction import extract_pdf
-from .inspection import REMEDIES, InspectionError, inspect_pdf
+from .inspection import REMEDIES, InspectionError, _checkpoint, _ctrl_c, inspect_pdf
 
 _RANGE = re.compile(r"([0-9]+)(?:-([0-9]+))?")
 _HEADER = ("schema_version", "kind", "source_sha256", "page_count", "selected_pages", "characters", "extractor",
@@ -46,7 +48,7 @@ def main(argv=None):
     if extra:  # e.g. a shell glob matching two files; never echo the strings
         command.error("unrecognized arguments")
     if args.command != "inspect":
-        return (_extract if args.command == "extract" else _convert)(args, command)
+        return _deferring_ctrl_c(_extract if args.command == "extract" else _convert, args, command)
 
     try:
         report = inspect_pdf(args.file)
@@ -111,6 +113,41 @@ class _OutputFailed(Exception):
     pass
 
 
+_writing = False  # a write blocked by its reader never reaches a checkpoint
+
+
+def _record_ctrl_c(signum, frame):
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # a second Ctrl-C raises at once
+    _ctrl_c.append(True)
+    if _writing:
+        raise KeyboardInterrupt
+
+
+def _deferring_ctrl_c(run, args, command):
+    """Run with the first Ctrl-C held for the next checkpoint; an ignored or foreign handler is left alone."""
+    if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        return run(args, command)
+    try:
+        signal.signal(signal.SIGINT, _record_ctrl_c)
+    except ValueError:  # not the main thread: no signal arrives here
+        return run(args, command)
+    try:
+        return run(args, command)
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        _ctrl_c.clear()
+
+
+@contextlib.contextmanager
+def _ctrl_c_first():
+    """A recorded Ctrl-C wins over a failure found after it."""
+    try:
+        yield
+    except Exception:
+        _checkpoint()
+        raise
+
+
 def _extract(args, parser):
     stream = {"started": False}
     try:
@@ -132,7 +169,8 @@ def _convert(args, _):
     report = None
     try:
         try:
-            report = convert_pdf(args.file, output=args.output, images=args.images)
+            with _ctrl_c_first():
+                report = convert_pdf(args.file, output=args.output, images=args.images)
         except InspectionError as error:
             if args.json:
                 _write(json.dumps({"schema_version": 1, "kind": "pdf_conversion", "status": "error",
@@ -165,10 +203,11 @@ def _stream(args, parser, stream):
     pages = None if args.pages is None else _numbers(args.pages)
     try:
         try:
-            document = extract_pdf(args.file, pages=pages, characters=args.characters)
+            with _ctrl_c_first():
+                document = extract_pdf(args.file, pages=pages, characters=args.characters)
         except ValueError:  # selection outside 1..page_count, rejected before any output
             return parser.error("argument --pages: pages must lie between 1 and the physical page count")
-        with document:
+        with _ctrl_c_first(), document:
             header = {name: getattr(document, name) for name in _HEADER}
             if mode == "json":
                 _write(json.dumps(header)[:-1] + ', "pages": [')
@@ -202,11 +241,16 @@ def _stream(args, parser, stream):
 
 
 def _write(text):
+    global _writing
+    _writing = True  # before the checkpoint, so no signal falls between the two
     try:
+        _checkpoint()
         sys.stdout.write(text)
         sys.stdout.flush()
     except (OSError, AttributeError) as error:  # sys.stdout is None when the caller closed it
         raise _OutputFailed from error
+    finally:
+        _writing = False
 
 
 def extraction_summary(document, result):

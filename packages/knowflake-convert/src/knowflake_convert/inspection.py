@@ -28,6 +28,16 @@ _SAME_LINE = 0.1  # points of baseline float noise still read as one line
 _FORM_DEPTH = 15  # nesting levels of Form XObjects traversed; deeper content makes the counts unknown
 
 
+_ctrl_c = []  # filled by the CLI's signal handler only; library callers keep Python's own KeyboardInterrupt
+
+
+def _checkpoint():
+    """Stop here for a recorded Ctrl-C. Raised wherever the signal lands, it would leave a ctypes argument
+    conversion as ``ArgumentError`` (a page or inspection failure) or be dropped by a finalizer."""
+    if _ctrl_c:
+        raise KeyboardInterrupt
+
+
 class InspectionError(Exception):
     """No trustworthy report could be produced; ``code`` is stable."""
 

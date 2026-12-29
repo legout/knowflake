@@ -21,7 +21,7 @@ import pypdfium2
 import pypdfium2.raw as pdfium_c
 
 from .geometry import _clip, _enclose, _to_page, _transform, _union
-from .inspection import _FORM_DEPTH, InspectionError
+from .inspection import _FORM_DEPTH, InspectionError, _checkpoint
 from .tables import _centre, _inside, _overlaps
 
 _SCALE = 4  # pixels per PDF unit (288 dpi)
@@ -70,6 +70,7 @@ class Recognizer:
 
     def read(self, pixels):
         """([(text, score, pixel box)], unread) for a BGR array; ``unread`` when text was found but not read."""
+        _checkpoint()
         ocr = self.ocr or self._load()
         from rapidocr.inference_engine.onnxruntime import ONNXRuntimeError
         try:
