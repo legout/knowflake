@@ -4,6 +4,7 @@ import json
 import os
 import resource
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,6 +50,62 @@ elif mode == 'interrupt':
         sys.stdin.buffer.read(1)
         yield from original_parse(self, *args, **kwargs)
     LiteParse.parse_batches = pause
+elif mode.startswith('sigint'):
+    import signal
+    import tempfile
+    import weakref
+    from liteparse import LiteParse
+    from pypdfium2.internal.bases import AutoCastable
+    armed = []
+    def parameter(self):  # ctypes argument conversion: an exception raised here leaves as ctypes.ArgumentError
+        if armed:
+            armed.clear()
+            signal.raise_signal(signal.SIGINT)
+        return self.raw
+    AutoCastable._as_parameter_ = property(parameter)
+    original_parse = LiteParse.parse_batches
+    def parse(self, *args, **kwargs):
+        for batch in original_parse(self, *args, **kwargs):
+            if mode == 'sigint_page':
+                armed.append(True)
+            elif mode == 'sigint_finalizer':  # an exception raised in a finalizer is printed and dropped
+                weakref.finalize(set(), signal.raise_signal, signal.SIGINT)
+            yield batch
+    LiteParse.parse_batches = parse
+    import pypdfium2
+    if mode in ('sigint_open', 'sigint_close'):  # one Ctrl-C, then the input's own failure
+        owner, name = ((pypdfium2.raw, 'FPDF_LoadMemDocument64') if mode == 'sigint_open'
+                       else (pypdfium2.PdfDocument, 'close'))
+        call = getattr(owner, name)
+        def once(*args, **kwargs):
+            setattr(owner, name, call)
+            signal.raise_signal(signal.SIGINT)
+            return call(*args, **kwargs)
+        setattr(owner, name, once)
+    if mode in ('sigint_first_batch', 'sigint_page_16'):  # every parsed batch leaves a line on stderr
+        def reported(self, *args, **kwargs):
+            batches = original_parse(self, *args, **kwargs)
+            if mode == 'sigint_first_batch':
+                signal.raise_signal(signal.SIGINT)
+            def each():
+                for batch in batches:
+                    sys.stderr.write(f'BATCH {batch.start_page}\n')
+                    yield batch
+            return each()
+        LiteParse.parse_batches = reported
+        label = pypdfium2.PdfDocument.get_page_label
+        def labelled(document, index):
+            if mode == 'sigint_page_16' and index == 15:
+                signal.raise_signal(signal.SIGINT)
+            return label(document, index)
+        pypdfium2.PdfDocument.get_page_label = labelled
+    if mode == 'sigint_published':  # the private folder is removed right after the publication
+        cleanup = tempfile.TemporaryDirectory.cleanup
+        def removed(self):
+            cleanup(self)
+            signal.raise_signal(signal.SIGINT)
+        tempfile.TemporaryDirectory.cleanup = removed
+        tempfile.TemporaryDirectory.__exit__ = lambda self, *exc: self.cleanup()
 elif mode == 'backend_failure':
     from liteparse import LiteParse
     def fail(self, *args, **kwargs):
@@ -263,9 +320,40 @@ class ConvertCliTests(unittest.TestCase):
         self.assert_private(stderr.decode())
         self.assertFalse(self.output.exists())
         self.assertEqual(set(self.root.iterdir()), before)
+        # One SIGINT at the calls that used to turn it into a failed page or to drop it.
+        for inject in ('sigint_page', 'sigint_finalizer'):
+            with self.subTest(inject=inject):
+                result = self.cli('--json', inject=inject)
+                self.assert_interrupted(result)
+                self.assertEqual(set(self.root.iterdir()), before)
+        # No parser batch starts after the Ctrl-C.
+        single = self.source.read_bytes()
+        self.source.write_bytes(make_pdf([line(f'page {n}', 20, 160) for n in range(1, 21)]))
+        for inject, parsed in (('sigint_first_batch', ''), ('sigint_page_16', 'BATCH 1\n')):
+            with self.subTest(inject=inject):
+                self.assert_interrupted(self.cli('--json', inject=inject), parsed)
+                self.assertEqual(set(self.root.iterdir()), before)
+        # The Ctrl-C wins over a failure found after it: no error object, no second diagnostic.
+        for inject, data in (('sigint_open', b'%PDF-1.4 broken'), ('sigint_close', make_pdf(['']))):
+            self.source.write_bytes(data)
+            for args in (('--json',), ()):
+                with self.subTest(inject=inject, args=args):
+                    self.assert_interrupted(self.cli(*args, inject=inject))
+                    self.assertEqual(set(self.root.iterdir()), before)
+        self.source.write_bytes(single)
+        published = self.cli('--json', inject='sigint_published')
+        self.assert_interrupted(published)
+        self.assert_report(json.loads((self.output / 'report.json').read_text(encoding='utf-8')), 'ok')
+        shutil.rmtree(self.output)
         retry = self.cli('--json')
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assert_report(json.loads(retry.stdout), 'ok')
+
+    def assert_interrupted(self, result, earlier=''):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stderr, earlier + 'error: interrupted: conversion stopped; '
+                                        'if the output folder exists it is complete, otherwise re-run\n')
+        self.assertEqual(result.stdout, '')
 
     def test_broken_stdout_does_not_remove_published_folder(self):
         read_fd, write_fd = os.pipe()

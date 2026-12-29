@@ -181,6 +181,13 @@ already written are not a completed extraction; retry with a fresh run. A
 consumer that stops reading early (for example `| head`) ends the run without
 a summary as well.
 
+**Ctrl-C.** `extract` and `convert` stop at the next page or before the next
+output; a long page or OCR step is finished first. A second Ctrl-C interrupts at
+once and may show up as an ordinary error. The library installs no signal
+handler: in Python, a `KeyboardInterrupt` raised inside a PDFium call can come
+out as a failed page or an `InspectionError`, or be dropped, so discard the
+result of an `extract_pdf` or `convert_pdf` call during which you pressed Ctrl-C.
+
 **Human summary.** Without a machine mode `extract` prints only the status,
 physical and selected page counts, extracted, partial and failed counts, the
 no-native-text count and summary issues; no text, bookmark titles or paths

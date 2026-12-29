@@ -11,7 +11,13 @@ import pypdfium2
 import pypdfium2.raw as pdfium_c
 
 from .geometry import _clip, _page_box
-from .inspection import InspectionError, _open_document, _read_outline, _read_snapshot
+from .inspection import (
+    InspectionError,
+    _checkpoint,
+    _open_document,
+    _read_outline,
+    _read_snapshot,
+)
 
 LINE_HYPHEN = "\x02"  # PDFium's one character for a hyphen and the line break after it
 
@@ -136,6 +142,7 @@ class PdfExtraction:
 
 def extract_page(document, index, *, characters=False):
     """Native text of physical page ``index`` (zero-based) of an open ``pypdfium2.PdfDocument``."""
+    _checkpoint()  # every page loop of extraction and conversion comes through here
     page = SimpleNamespace(pdf_page=index + 1, page_label=None, page_box=None, rotation=None, status="failed",
                            text=None, spans=[], issues=[])
     if characters:

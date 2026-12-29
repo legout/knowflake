@@ -55,30 +55,71 @@ def python_result(path, pages=None, characters=False):
 FAULT_SCRIPT = r'''
 import io
 import os
+import signal
 import sys
+import weakref
 import pypdfium2
+import pypdfium2.raw as pdfium_c
+from pypdfium2.internal.bases import AutoCastable
 from knowflake_convert.cli import main
 mode = sys.argv.pop(1)
 get_page = pypdfium2.PdfDocument.get_page
 get_charbox = pypdfium2.PdfTextPage.get_charbox
 close = pypdfium2.PdfPage.close
 current = -1
+armed = fired = False
+def interrupt():  # one Ctrl-C (two for sigint-twice), delivered at exactly this call
+    signal.raise_signal(signal.SIGINT)
+    if mode == 'sigint-twice':
+        signal.raise_signal(signal.SIGINT)
+def parameter(self):  # ctypes argument conversion: an exception raised here leaves as ctypes.ArgumentError
+    global armed
+    if armed:
+        armed = False
+        interrupt()
+    return self.raw
+AutoCastable._as_parameter_ = property(parameter)
 def page(document, index, *args, **kwargs):
-    global current
+    global current, armed
     current = index
+    if index == 1 and mode in ('sigint-load', 'sigint-twice'):
+        armed = True
+    if index == 1 and mode == 'sigint-finalizer':  # an exception raised in a finalizer is printed and dropped
+        weakref.finalize(set(), interrupt)
     if mode == 'partial' and index == 2:
         raise ValueError('PRIVATE_BACKEND_MARKER')
     if mode in ('wait', 'fatal') and index == 2:
         sys.stdin.buffer.read(1)
     return get_page(document, index, *args, **kwargs)
 def charbox(textpage, index, loose=False):
+    global armed, fired
+    if current == 1 and mode in ('sigint-box', 'sigint-font') and not fired:
+        fired = True
+        armed = mode == 'sigint-box'
+        if mode == 'sigint-font':
+            obj = pdfium_c.FPDFText_GetTextObject
+            def text_object(*args):
+                global armed
+                pdfium_c.FPDFText_GetTextObject = obj
+                armed = True  # delivered inside this call's argument conversion
+                return obj(*args)
+            pdfium_c.FPDFText_GetTextObject = text_object
     if mode == 'partial' and current == 3 and index == 1:
         raise ValueError('PRIVATE_BACKEND_MARKER')
     return get_charbox(textpage, index, loose=loose)
 def page_close(page):
     close(page)
+    if mode == 'sigint-fatal' and current == 2:  # one Ctrl-C, then a fatal error before the next checkpoint
+        interrupt()
+        raise ValueError('PRIVATE_BACKEND_MARKER')
     if mode == 'fatal' and current == 2:
         raise ValueError('PRIVATE_BACKEND_MARKER')
+load = pdfium_c.FPDF_LoadMemDocument64
+def opening(*args):  # one Ctrl-C before PDFium reads the input
+    interrupt()
+    return load(*args)
+if mode == 'sigint-open':
+    pdfium_c.FPDF_LoadMemDocument64 = opening
 pypdfium2.PdfDocument.get_page = page
 pypdfium2.PdfTextPage.get_charbox = charbox
 pypdfium2.PdfPage.close = page_close
@@ -345,6 +386,39 @@ class ExtractCliTests(unittest.TestCase):
                             with self.assertRaises(ValueError):
                                 consume(records)
                         self.assertEqual(output.count('pdf_extraction'), 1)
+
+        # One SIGINT at the calls that used to turn it into a failed page or a fatal error, or to drop it.
+        for fault in ('sigint-load', 'sigint-box', 'sigint-font', 'sigint-finalizer', 'sigint-twice'):
+            for args in (('--jsonl',), ()):
+                with self.subTest(fault=fault, args=args):
+                    result = self.cli(*args, fault=fault)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertTrue(result.stderr.startswith('error: interrupted: extraction stopped'), result.stderr)
+                    self.assertEqual(result.stderr.count('\n'), 1, result.stderr)
+                    if args:
+                        records = self.records(result.stdout)
+                        self.assertNotIn('summary', [r['record'] for r in records])
+                        self.assertEqual([r['data']['status'] for r in records[1:]],
+                                         ['extracted'] * len(records[1:]))
+                    else:
+                        self.assertEqual(result.stdout, '')
+
+        # The Ctrl-C wins over a failure found after it: no error object, no second diagnostic.
+        valid = self.path.read_bytes()
+        for fault, data, options in (('sigint-open', b'%PDF-1.4 broken', ()), ('sigint-open', valid, ('--pages', '9')),
+                                     ('sigint-fatal', valid, ())):
+            self.pdf(data)
+            for mode in ('--json', '--jsonl', None):
+                with self.subTest(fault=fault, options=options, mode=mode):
+                    result = self.cli(*options, *([mode] if mode else []), fault=fault)
+                    started = fault == 'sigint-fatal' and mode is not None
+                    self.assertEqual((result.returncode, result.stderr), (
+                        1, 'error: interrupted: extraction stopped' + ('; the output is incomplete' if started else '')
+                        + ', re-run the extraction\n'))
+                    self.assertNotIn('"error"', result.stdout)
+                    self.assertNotIn('"summary"', result.stdout)
+                    if not started:
+                        self.assertEqual(result.stdout, '')
 
 
 if __name__ == '__main__':
