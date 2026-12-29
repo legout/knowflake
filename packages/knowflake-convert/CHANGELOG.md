@@ -3,7 +3,7 @@
 Notable changes to the `knowflake-convert` package. A version is released
 only when its matching `convert-v<version>` Git tag exists.
 
-## 0.1.0 - unreleased
+## 0.1.0 - 2026-12-29
 
 First release. It does not depend on Knowflake Core.
 

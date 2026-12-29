@@ -113,7 +113,7 @@ Related research: [Hermes grounded citations](research/2026-12-17-hermes-grounde
 
 ## Resume here
 
-State on 2026-12-29, `main` at `787aff5ed9ccf4e11de776c8f1af790720406fba`.
+State on 2026-12-29, `main` at `113557c1f035cd7e5fdfc2f5718c6a199388d4d2`.
 
 | Plan | State |
 | --- | --- |
@@ -123,7 +123,7 @@ State on 2026-12-29, `main` at `787aff5ed9ccf4e11de776c8f1af790720406fba`.
 | 0006 CPU PDF conversion | Complete through step 6e ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69), [#85](https://github.com/legout/knowflake/pull/85), [#87](https://github.com/legout/knowflake/pull/87), [#89](https://github.com/legout/knowflake/pull/89), [#91](https://github.com/legout/knowflake/pull/91)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) accepted and closed 2026-12-25. Open: [#44](https://github.com/legout/knowflake/issues/44) (epic; [R6](specs/2026-12-26-0006-r6-no-second-opinion.md) removed the Docling review in [#97](https://github.com/legout/knowflake/issues/97), done, [#98](https://github.com/legout/knowflake/issues/98) closed with stop), [#58](https://github.com/legout/knowflake/issues/58) (cost; Phase 2). Cleanup [#93](https://github.com/legout/knowflake/issues/93)–[#95](https://github.com/legout/knowflake/issues/95) authorized 2026-12-26 |
 | 0007 passage retrieval and S3 publication | Complete, [Epic #60](https://github.com/legout/knowflake/issues/60) closed |
 
-**Released.** `knowflake` 0.3.0 on 2026-12-23. `knowflake-convert` has no release; 0.1.0 is prepared ([#106](https://github.com/legout/knowflake/issues/106)), and its merge, tag `convert-v0.1.0` and upload are separate owner decisions.
+**Released.** `knowflake` 0.3.0 on 2026-12-23. `knowflake-convert` has no release; its 0.1.0 release files are ready ([#106](https://github.com/legout/knowflake/issues/106)), and their merge, tag `convert-v0.1.0` and upload are separate owner decisions.
 
 **Verified since:** 0.3.0 against a real S3 provider, Cloudflare R2 ([#83](https://github.com/legout/knowflake/issues/83)). Total request counts were not measured.
 
@@ -141,8 +141,9 @@ State on 2026-12-29, `main` at `787aff5ed9ccf4e11de776c8f1af790720406fba`.
 2. [#97](https://github.com/legout/knowflake/issues/97) removed the Docling second opinion ([Spec 0006 R6](specs/2026-12-26-0006-r6-no-second-opinion.md), done): merged as [PR #102](https://github.com/legout/knowflake/pull/102), and its full M03 run passed with 46 min, 1.51 GB peak, 782 headings, 288 tables and 1,376 `partial` pages.
 3. [#92](https://github.com/legout/knowflake/issues/92) (done): pages with private-use characters say so and are `partial`, merged as [PR #103](https://github.com/legout/knowflake/pull/103).
 4. [#98](https://github.com/legout/knowflake/issues/98) (spike, closed): **stop**. The note on table and order proposers is in [PR #105](https://github.com/legout/knowflake/pull/105); there is no Spec 0006 R7 for a model.
-5. **Next:** the converter release ([#106](https://github.com/legout/knowflake/issues/106)), which waits for [#108](https://github.com/legout/knowflake/issues/108). Merge, tag and upload remain separate owner decisions.
-6. Not authorized: [#104](https://github.com/legout/knowflake/issues/104) (filed) and Phase 2 of [#58](https://github.com/legout/knowflake/issues/58).
+5. [#108](https://github.com/legout/knowflake/issues/108) (done): Ctrl-C reliably stops `extract` and `convert`, merged as [PR #109](https://github.com/legout/knowflake/pull/109), `main` at `113557c1f035cd7e5fdfc2f5718c6a199388d4d2`.
+6. **Next:** the converter release ([#106](https://github.com/legout/knowflake/issues/106)). The release files are ready. Merge, tag `convert-v0.1.0` and upload remain separate owner decisions.
+7. Not authorized: [#104](https://github.com/legout/knowflake/issues/104) (filed) and Phase 2 of [#58](https://github.com/legout/knowflake/issues/58).
 
 Anything further, including steps 4–6 of the [order of work](#order-of-work), needs its own approval.
 

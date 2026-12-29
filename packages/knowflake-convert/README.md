@@ -43,11 +43,13 @@ script, run this instead of the command above:
 ```sh
 report=$(knowflake-convert convert manual.pdf --output reading --images --json) || true
 printf '%s' "$report" |
-  python -c 'import json, sys; sys.exit(json.load(sys.stdin)["status"] not in ("ok", "partial"))'
+  python -c 'import json, sys; sys.exit(json.load(sys.stdin)["status"] not in ("ok", "partial"))' || exit 1
 ```
 
-The last command succeeds only for `ok` or `partial`, so `set -e` or `&&` can
-stop the script on anything else.
+The `|| exit 1` stops the script on anything but a reported `ok` or `partial`,
+also without `set -e`. The exit ends the script, so use this block in a script
+file. Do not paste it into an interactive shell: there it would close the
+shell.
 
 ### Read the result
 
