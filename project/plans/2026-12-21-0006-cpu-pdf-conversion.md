@@ -1,6 +1,6 @@
 # 0006 · Local CPU PDF conversion — implementation plan
 
-> **Status 2026-12-28:** [#92](https://github.com/legout/knowflake/issues/92) (font-character notice) is done. [#97](https://github.com/legout/knowflake/issues/97) merged as [PR #102](https://github.com/legout/knowflake/pull/102); its full M03 run passed (46 min, 1.51 GB peak, 782 headings, 288 tables, 1,376 `partial` pages). Next: [#98](https://github.com/legout/knowflake/issues/98).
+> **Status 2026-12-28:** [#92](https://github.com/legout/knowflake/issues/92) (font-character notice) is done. [#97](https://github.com/legout/knowflake/issues/97) merged as [PR #102](https://github.com/legout/knowflake/pull/102); its full M03 run passed (46 min, 1.51 GB peak, 782 headings, 288 tables, 1,376 `partial` pages). [#98](https://github.com/legout/knowflake/issues/98) closed with stop. `knowflake-convert` 0.1.0 released 2026-12-29 ([#106](https://github.com/legout/knowflake/issues/106)). Next, measurements only: [#110](https://github.com/legout/knowflake/issues/110), then [#111](https://github.com/legout/knowflake/issues/111).
 
 > **Status 2026-12-28 (before the merge):** [#97](https://github.com/legout/knowflake/issues/97) implements [Spec R6](../specs/2026-12-26-0006-r6-no-second-opinion.md): the Docling second opinion is removed. Step 3, step 6a and every mention of Docling, its weights or a review below are history. The full M03 run on the merged candidate is still open; merge is the owner's.
 >
