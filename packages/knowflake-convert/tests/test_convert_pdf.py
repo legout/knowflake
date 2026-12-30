@@ -286,6 +286,36 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertIn(b'CV1', document)
         self.assertEqual(sum(block['kind'] == 'notice' for block in report['pages'][0]['blocks']), 0)
 
+    def test_raised_digit_exclusions_and_plain_control(self):
+        cases = [('space', raised_line('x ', '1'), 'x 1'),
+                 ('star', raised_line('x', '*'), r'x\*'),
+                 ('letters', raised_line('4', 'th'), '4th'),
+                 ('normal digit', line('401', 20, 160, 12), '401'),
+                 ('same baseline', raised_line('400', '1', rise=0), '4001'),
+                 ('lowered index', raised_line('400', '1', rise=-2), '4001'),
+                 ('plain', line('plain text', 20, 160, 12), 'plain text')]
+        for name, content, expected in cases:
+            with self.subTest(case=name):
+                self.output = self.root / f'control-{name}'
+                self.source.write_bytes(make_pdf([content]))
+                report = self.convert()
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                self.assertIn(expected, document.replace('\n', ''))
+                self.assertNotIn('↑', document)
+                self.assertNotIn('raised_digits_unmarked', report['pages'][0]['issues'])
+
+    def test_raised_mark_line_end_and_line_end_hyphen(self):
+        cases = [('end', raised_line('CV', '1', y=160) + ' ' + line('next words', 20, 148),
+                  r'CV\[↑1\]'),
+                 ('hyphen', raised_line('CV', '1', '-', y=160) + ' ' + line('continued', 20, 148),
+                  r'CV\[↑1\]-')]
+        for name, content, expected in cases:
+            with self.subTest(case=name):
+                self.output = self.root / f'line-{name}'
+                self.source.write_bytes(make_pdf([content]))
+                self.convert()
+                self.assertIn(expected, (self.output / 'document.md').read_text(encoding='utf-8'))
+
     def test_private_use_characters_are_kept_and_counted_in_one_notice_per_page(self):
         title = ''.join(f'\\{byte:03o}' for byte in '\ufeffSetup \ue000'.encode('utf-16-be'))
         accepted = ' '.join((line('Setup ~', 20, 185, 12), grid().replace(r'caf\351, tea', 'tea ^'),
