@@ -286,9 +286,11 @@ class DigitalConversionTests(unittest.TestCase):
                     stack.callback(root.removeHandler, handler)
                     calls = [stack.enter_context(mock.patch.object(pypdfium2.raw, name,
                              side_effect=AssertionError('attachment content requested')))
-                             for name in ('FPDFDoc_GetAttachment', 'FPDFAttachment_GetName',
-                                          'FPDFAttachment_GetFile', 'FPDFAttachment_GetValueType',
-                                          'FPDFAttachment_GetStringValue')]
+                             for name in ('FPDFDoc_GetAttachment', 'FPDFAnnot_GetFileAttachment',
+                                          'FPDFAttachment_GetName', 'FPDFAttachment_GetFile',
+                                          'FPDFAttachment_GetValueType', 'FPDFAttachment_GetStringValue',
+                                          'FPDFAttachment_GetAFRelationship', 'FPDFAttachment_GetDescription',
+                                          'FPDFAttachment_GetSubtype', 'FPDFAttachment_HasKey')]
                     convert_pdf(self.source, output=self.root / kind)
                 self.assertFalse(any(call.called for call in calls))
                 self.assertNotIn(SENTINEL.decode(), stream.getvalue())
