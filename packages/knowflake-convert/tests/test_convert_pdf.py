@@ -503,6 +503,14 @@ class ConvertPdfTests(unittest.TestCase):
                     text_blocks = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'text']
                     self.assertEqual([block['native_byte_ranges'] for block in text_blocks],
                                      [[[0, len(expected.encode('utf-8'))]]])
+                else:
+                    self.assertEqual((report['pages'][0]['status'], report['pages'][0]['issues']),
+                                     ('partial', ['structure_unresolved']))
+                    notice = ('*Conversion notice (PDF page 1): layout structure is unresolved; '
+                              'text follows native order.*')
+                    self.assertEqual(document, '<!-- pdf_page: 1 -->\n\n' + notice + '\n\n' + expected + '\n\n')
+                    self.assertEqual([block['native_byte_ranges'] for block in report['pages'][0]['blocks']
+                                      if block['kind'] == 'text'], [None])
         self.output = self.root / 'control-ocr'
         self.source.write_bytes(scanned_pdf(raster()))
         with mock.patch.object(RapidOCR, '__call__', controlled_lines(['4001'])):
@@ -511,7 +519,13 @@ class ConvertPdfTests(unittest.TestCase):
         document = (self.output / 'document.md').read_text(encoding='utf-8')
         self.assertIn('4001', document)
         self.assertNotIn('↑', document)
-        self.assertNotIn('raised_digits_unmarked', report['pages'][0]['issues'])
+        self.assertEqual((report['pages'][0]['status'], report['pages'][0]['issues']),
+                         ('partial', ['visual_content_omitted']))
+        data = (self.output / 'document.md').read_bytes()
+        blocks = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'text']
+        self.assertEqual([(block['method'], data[slice(*block['byte_range'])], block['native_byte_ranges'])
+                          for block in blocks],
+                         [('native', b'Running header', [[0, len(b'Running header')]]), ('ocr', b'4001', None)])
 
     def test_raised_mark_line_end_and_line_end_hyphen(self):
         cases = [('end', raised_line('CV', '1', y=160) + ' ' + line('next words', 20, 148),
