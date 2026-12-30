@@ -1921,9 +1921,9 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertIsNone(record.exc_info)
                 self.assertIn('conversion_failed', output)
                 self.assertIn(f'{cause.__module__}.{cause.__qualname__}', output)
-                self.assertRegex(output, r'\n  conversion\.py:\d+ in \w+')
+                self.assertRegex(output, r'\n  (conversion|visual)\.py:\d+ in \w+')
                 if 'damaged' in case:
-                    self.assertIn('pdfminer.psparser.PSSyntaxError', output)  # the chain, not only its end
+                    self.assertIn('pdfminer.psexceptions.PSSyntaxError', output)  # the chain, not only its end
                     self.assertRegex(output, r'\n  tables\.py:\d+ in candidates')
                 self.assertFalse(self.output.exists())
         self.assertEqual((logger.level, logger.handlers), (logging.NOTSET, []))

@@ -452,9 +452,11 @@ original; it is created with your normal file permissions. `--images`
 authorizes only pictures of what the pages show, no other files. The CLI's own
 messages contain no paths or page text. In Python, the engines' log records can
 contain both: they are not printed by default, but reach any logging handlers
-your application configures. The cause of a `conversion_failed` goes to the
-`knowflake_convert` logger at DEBUG, so it appears only if you set up logging
-for that level; such a log can contain paths and document text.
+your application configures. For a `conversion_failed`, the
+`knowflake_convert` logger writes one record at DEBUG, so it appears only if you
+set up logging for that level. It names the exception types and the code
+locations (file name, line, function), not the exception messages, so it quotes
+no document text and no paths of your files.
 
 **Intake into Knowflake.** Conversion never writes to a knowledge base.
 Install Core separately and pass it the original PDF, `document.md`,

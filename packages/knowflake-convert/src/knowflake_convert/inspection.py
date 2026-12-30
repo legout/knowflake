@@ -2,9 +2,12 @@
 
 import ctypes
 import hashlib
+import logging
 import math
 import os
 import stat
+import sys
+import traceback
 
 import pypdfium2
 import pypdfium2.raw as pdfium_c
@@ -44,6 +47,19 @@ class InspectionError(Exception):
     def __init__(self, code):
         super().__init__(f"{code}: {REMEDIES[code]}")
         self.code = code
+
+
+def _log_failure():
+    """One DEBUG record for the exception being handled: the types along its chain and the code locations. Never
+    a message, note or value: a parser's can quote the file, attachment names among it."""
+    error, seen, lines = sys.exc_info()[1], set(), []
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        lines.append(f"{type(error).__module__}.{type(error).__qualname__}")
+        lines += [f"  {os.path.basename(frame.f_code.co_filename)}:{number} in {frame.f_code.co_name}"
+                  for frame, number in traceback.walk_tb(error.__traceback__)]
+        error = error.__cause__ or error.__context__
+    logging.getLogger("knowflake_convert").debug("conversion_failed\n%s", "\n".join(lines), stacklevel=2)
 
 
 def inspect_pdf(path):

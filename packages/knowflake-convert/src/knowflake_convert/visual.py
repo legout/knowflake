@@ -9,7 +9,6 @@ solid shape that cannot be one is no text; the shape itself stays a figure or a 
 
 import ctypes
 import io
-import logging
 import math
 import os
 import unicodedata
@@ -21,7 +20,7 @@ import pypdfium2
 import pypdfium2.raw as pdfium_c
 
 from .geometry import _clip, _enclose, _to_page, _transform, _union
-from .inspection import _FORM_DEPTH, InspectionError, _checkpoint
+from .inspection import _FORM_DEPTH, InspectionError, _checkpoint, _log_failure
 from .tables import _centre, _inside, _overlaps
 
 _SCALE = 4  # pixels per PDF unit (288 dpi)
@@ -76,7 +75,7 @@ class Recognizer:
         try:
             result = ocr(pixels)
         except ONNXRuntimeError:
-            logging.getLogger("knowflake_convert").debug("conversion_failed", exc_info=True)
+            _log_failure()
             raise InspectionError("conversion_failed") from None
         except Exception:  # its models load on first use
             raise InspectionError("ocr_unavailable") from None

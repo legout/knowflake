@@ -36,6 +36,7 @@ from .inspection import (
     _FORM_DEPTH,
     InspectionError,
     _checkpoint,
+    _log_failure,
     _open_document,
     _read_snapshot,
     _words,
@@ -51,7 +52,6 @@ _LINE_START = re.compile(r"[#>+=-]")
 _ORDERED = re.compile(r"\d+(?=[.)](?:\s|$))")  # digits of an ordered-list marker, not of a decimal value
 _ENGINE_LOGGERS = ("pdfminer", "pdfplumber")
 _SILENT = logging.NullHandler()
-_LOG = logging.getLogger("knowflake_convert")  # causes hold paths and text: DEBUG only, no handler or level
 
 
 def convert_pdf(source, *, output, images=False):
@@ -86,7 +86,7 @@ def convert_pdf(source, *, output, images=False):
     except OSError:
         raise InspectionError("output_unavailable") from None
     except Exception:
-        _LOG.debug("conversion_failed", exc_info=True)
+        _log_failure()
         raise InspectionError("conversion_failed") from None
 
 
@@ -172,7 +172,7 @@ def stage_pdf(source, staging_directory, *, images=False):
                 path.rmdir() if path.is_dir() else path.unlink(missing_ok=True)
         if isinstance(error, (InspectionError, KeyboardInterrupt, SystemExit)):
             raise
-        _LOG.debug("conversion_failed", exc_info=True)
+        _log_failure()
         raise InspectionError("conversion_failed") from None
     finally:
         with contextlib.suppress(Exception):  # it reads the pages again; what was needed of them is already read
@@ -208,7 +208,7 @@ def _stage(data, staging, created, ruled, recognizer, images):
                             _attachment_gap(page, attached[index], writer)
                         pages.append(page)
             except ParseError:
-                _LOG.debug("conversion_failed", exc_info=True)
+                _log_failure()
                 raise InspectionError("conversion_failed") from None
     finally:
         document.close()

@@ -15,7 +15,9 @@ only when its matching `convert-v<version>` Git tag exists.
   without any usable page still ends with `no_usable_content` and no output.
   The icon of a file annotation is kept out of OCR and images, and the log
   records of pdfplumber and pdfminer, which quote attachment names, are dropped
-  while pdfplumber reads.
+  while pdfplumber reads. The converter's own DEBUG record for a
+  `conversion_failed` now holds only exception types and code locations, no
+  messages.
   `unsupported_input` now means only that the check could not complete. The
   other parsers receive the whole file and may read embedded bytes internally.
   Do not use `convert` where policy requires prior proof that a file has no
