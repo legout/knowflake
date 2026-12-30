@@ -196,7 +196,9 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual((page['status'], page['issues']), ('partial', issues))
         notices = b' '.join(document[slice(*block['byte_range'])] for block in page['blocks']
                             if block['kind'] == 'notice')
-        self.assertIn(b'layout structure is unresolved; text follows native order', notices)
+        self.assertIn(b'the reading order could not be verified; '
+                      b'text outside verified tables follows the order '
+                      b'stored in the PDF, which can differ from the printed order', notices)
         self.assertNotIn('docling', page['engines'])
 
     def assert_accepted(self, page):
@@ -331,8 +333,9 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertEqual([block['native_byte_ranges'] for block in text_blocks],
                                      [None] if fallback else [[[0, len((before + raised + after).encode())]]])
                     document = (self.output / 'document.md').read_text(encoding='utf-8')
-                    notice = ('*Conversion notice (PDF page 1): layout structure is unresolved; '
-                              'text follows native order.*\n\n') if fallback else ''
+                    notice = ('*Conversion notice (PDF page 1): the reading order could not be verified; '
+                              'text outside verified tables follows the order '
+                              'stored in the PDF, which can differ from the printed order.*\n\n') if fallback else ''
                     self.assertEqual(document.replace(r'\[↑', '').replace(r'\]', ''),
                                      '<!-- pdf_page: 1 -->\n\n' + notice + before + raised + after + '\n\n')
                     self.assertIn(expected, document)
@@ -386,8 +389,9 @@ class ConvertPdfTests(unittest.TestCase):
                 expected_rows = [['Code1', 'Value', 'Remark'], ['4001', '-5', 'cafØ, tea'],
                                  ['002', '+8', 'say "hi"']]
                 self.assert_table_native_ranges(report, expected_rows)
-                notice = ('*Conversion notice (PDF page 1): layout structure is unresolved; '
-                          'text follows native order.*\n\n') if fallback else ''
+                notice = ('*Conversion notice (PDF page 1): the reading order could not be verified; '
+                          'text outside verified tables follows the order '
+                          'stored in the PDF, which can differ from the printed order.*\n\n') if fallback else ''
                 self.assertEqual(document.decode('utf-8').replace(r'\[↑', '').replace(r'\]', ''),
                                  '<!-- pdf_page: 1 -->\n\n' + notice + 'Before table\n\n'
                                  '| Code1 | Value | Remark |\n| --- | --- | --- |\n| 4001 | -5 | cafØ, tea |\n'
@@ -506,8 +510,9 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertEqual(document.decode('utf-8'), '<!-- pdf_page: 1 -->\n\nCV\\[↑1\\]\n\nCV1\n\n')
 
     def test_raised_runs_side_by_side_in_text(self):
-        notice = ('*Conversion notice (PDF page 1): layout structure is unresolved; '
-                  'text follows native order.*\n\n')
+        notice = ('*Conversion notice (PDF page 1): the reading order could not be verified; '
+                  'text outside verified tables follows the order '
+                  'stored in the PDF, which can differ from the printed order.*\n\n')
         # On the accepted page LiteParse gives the raised digits as their own item, so the text has a line break.
         for name, low, high, body in (('accepted', 2.15, 3.8, '10\n'), ('native-order', 2.8, 4.9, notice + '10')):
             with self.subTest(case=name):
@@ -563,8 +568,9 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assert_conversion_ranges(report)
                 self.assertEqual(report['pages'][0]['issues'], ['structure_unresolved'])  # with or without marks
                 self.assertEqual((self.output / 'document.md').read_text(encoding='utf-8'),
-                                 '<!-- pdf_page: 1 -->\n\n*Conversion notice (PDF page 1): layout structure is '
-                                 'unresolved; text follows native order.*\n\n'
+                                 '<!-- pdf_page: 1 -->\n\n*Conversion notice (PDF page 1): the reading order could '
+                                 'not be verified; text outside verified tables follows the order '
+                                 'stored in the PDF, which can differ from the printed order.*\n\n'
                                  + expected.replace('[', r'\[').replace(']', r'\]') + '\n\n')
 
     def test_raised_marks_move_no_markdown_escape(self):
@@ -638,8 +644,9 @@ class ConvertPdfTests(unittest.TestCase):
                 else:
                     self.assertEqual((report['pages'][0]['status'], report['pages'][0]['issues']),
                                      ('partial', ['structure_unresolved']))
-                    notice = ('*Conversion notice (PDF page 1): layout structure is unresolved; '
-                              'text follows native order.*')
+                    notice = ('*Conversion notice (PDF page 1): the reading order could not be verified; '
+                              'text outside verified tables follows the order '
+                              'stored in the PDF, which can differ from the printed order.*')
                     self.assertEqual(document, '<!-- pdf_page: 1 -->\n\n' + notice + '\n\n' + expected + '\n\n')
                     self.assertEqual([block['native_byte_ranges'] for block in report['pages'][0]['blocks']
                                       if block['kind'] == 'text'], [None])
@@ -663,8 +670,9 @@ class ConvertPdfTests(unittest.TestCase):
         cases = [('end', raised_line('CV', '1', y=160) + ' ' + line('next words', 20, 148),
                   '<!-- pdf_page: 1 -->\n\nCV\\[↑1\\]\nnext words\n\n'),
                  ('hyphen', raised_line('CV', '1', '-', y=160) + ' ' + line('continued', 20, 148),
-                  '<!-- pdf_page: 1 -->\n\n*Conversion notice (PDF page 1): layout structure is unresolved; '
-                  'text follows native order.*\n\nCV\\[↑1\\]-\ncontinued\n\n')]
+                  '<!-- pdf_page: 1 -->\n\n*Conversion notice (PDF page 1): the reading order could not be verified; '
+                  'text outside verified tables follows the order '
+                  'stored in the PDF, which can differ from the printed order.*\n\nCV\\[↑1\\]-\ncontinued\n\n')]
         for name, content, expected in cases:
             with self.subTest(case=name):
                 self.output = self.root / f'line-{name}'
@@ -709,7 +717,9 @@ class ConvertPdfTests(unittest.TestCase):
             'After \ue000\uf8ff \ue123 \uf900 \u2022', notice.format(1, '5 characters')])
         self.assertEqual(shown[1], ['<!-- pdf_page: 2 -->', 'Only \uf900 and \u2022'])
         self.assertEqual([text for text in shown[2] if text.startswith('*')], [
-            '*Conversion notice (PDF page 3): layout structure is unresolved; text follows native order.*',
+            '*Conversion notice (PDF page 3): the reading order could not be verified; '
+            'text outside verified tables follows the order '
+            'stored in the PDF, which can differ from the printed order.*',
             notice.format(3, '1 character')])
         self.assertIn('Left \ue000', document.decode('utf-8'))
         for page in report['pages']:
@@ -802,7 +812,9 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual((page['method'], page['issues'], page['engines']),
                          ('native', ['structure_unresolved'], ['pdfium', 'liteparse']))
         document = (self.output / 'document.md').read_bytes()
-        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+        self.assertIn(b'*Conversion notice (PDF page 2): the reading order could not be verified; '
+                      b'text outside verified tables follows the order '
+                      b'stored in the PDF, which can differ from the printed order.*',
                       document)
         order = [value.encode() for value in ('A heading spanning both body columns', 'Left top', 'Right top',
                                                'Left bottom', 'Right bottom')]
@@ -1372,7 +1384,9 @@ class ConvertPdfTests(unittest.TestCase):
                          ('partial', 'native', ['structure_unresolved'], ['pdfium']))
         document = (self.output / 'document.md').read_bytes()
         self.assertEqual([block['kind'] for block in page['blocks']], ['page_marker', 'notice', 'text'])
-        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+        self.assertIn(b'*Conversion notice (PDF page 2): the reading order could not be verified; '
+                      b'text outside verified tables follows the order '
+                      b'stored in the PDF, which can differ from the printed order.*',
                       document)
         block = page['blocks'][2]
         self.assertEqual(document[slice(*block['byte_range'])], b'Late native value 150 kB\nNative lower text')
@@ -1449,8 +1463,9 @@ class ConvertPdfTests(unittest.TestCase):
                     page = report['pages'][number - 1]
                     notices = [document[slice(*block['byte_range'])] for block in page['blocks']
                                if block['method'] == 'generated' and block['kind'] == 'notice']
-                    self.assertIn(f'*Conversion notice (PDF page {number}): layout structure is unresolved; '
-                                  'text follows native order.*'.encode(), notices)
+                    self.assertIn(f'*Conversion notice (PDF page {number}): the reading order could not be verified; '
+                                  'text outside verified tables follows the order '
+                                  'stored in the PDF, which can differ from the printed order.*'.encode(), notices)
                     for block in page['blocks']:
                         self.assertIn('box', block)
                         self.assertIn('native_byte_ranges', block)
@@ -1494,7 +1509,9 @@ class ConvertPdfTests(unittest.TestCase):
         page = report['pages'][0]
         self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved']))
         document = (self.output / 'document.md').read_bytes()
-        self.assertIn(b'layout structure is unresolved; text follows native order', document)
+        self.assertIn(b'the reading order could not be verified; '
+                      b'text outside verified tables follows the order '
+                      b'stored in the PDF, which can differ from the printed order', document)
         self.assertIn(b'inter-\nnational', document)
         self.assertNotIn(b'\x02', document)
 
@@ -1758,7 +1775,9 @@ class ConvertPdfTests(unittest.TestCase):
         self.assertEqual(document.count(b'<!-- pdf_page:'), 4)
         self.assertNotIn(b'Unreadable page', document)  # nothing is invented for a failed page
         self.assertIn(b'*Conversion notice (PDF page 4): native text could not be read; no text is given.*', document)
-        self.assertIn(b'*Conversion notice (PDF page 2): layout structure is unresolved; text follows native order.*',
+        self.assertIn(b'*Conversion notice (PDF page 2): the reading order could not be verified; '
+                      b'text outside verified tables follows the order '
+                      b'stored in the PDF, which can differ from the printed order.*',
                       document)
 
     def test_second_opinion_leaves_no_error_code_nor_staging_parameter(self):

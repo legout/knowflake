@@ -22,6 +22,14 @@ A page that a review used to settle returns to native order with the notice. Its
 1. **Interface.** `convert_pdf` keeps its signature. `stage_pdf` loses `artifacts_path`. A `DOCLING_ARTIFACTS_PATH` that is still set in someone's environment is ignored without a message.
 2. **What a page still says.** With `second_pass_reasons` the difference between `reading_order_conflict` and `page_unaccounted` leaves the report. The issue codes stay as they are: `structure_unresolved`, `table_unresolved`, `ocr_native_conflict` and the others, with their notices. No replacement field. The spike [#98](https://github.com/legout/knowflake/issues/98) can take the reasons from the accepted [#51](https://github.com/legout/knowflake/issues/51) output.
 
+## Note, 2026-12-30
+
+The owner approved a clearer wording for the unresolved-structure notice ([#129](https://github.com/legout/knowflake/issues/129)):
+
+> the reading order could not be verified; text outside verified tables follows the order stored in the PDF, which can differ from the printed order
+
+Only the text changes. Which pages get the notice, the issue code, the status and the other notices stay. Only new conversions carry it.
+
 ## Acceptance
 
 The checkable criteria are in [#97](https://github.com/legout/knowflake/issues/97). The full M03 run without layout or table models, with real OCR, is among them.

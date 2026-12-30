@@ -236,7 +236,9 @@ class DigitalConversionTests(unittest.TestCase):
         document, mapping, report = self.outputs()
         page = report['pages'][0]
         self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved']))  # a code block
-        self.assertIn(b'layout structure is unresolved; text follows native order', document)
+        self.assertIn(b'the reading order could not be verified; '
+                      b'text outside verified tables follows the order '
+                      b'stored in the PDF, which can differ from the printed order', document)
         self.assert_occurrence(document, mapping, 'A😀B', 1)
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
@@ -526,7 +528,9 @@ class DigitalConversionTests(unittest.TestCase):
                 self.assertEqual([p['status'] for p in mapping['coverage']['pages']], statuses)
                 self.assertEqual([p['issues'] for p in report['pages']],
                                  [[] if status == 'text' else ['structure_unresolved'] for status in statuses])
-                self.assertIn(b'layout structure is unresolved; text follows native order', document)
+                self.assertIn(b'the reading order could not be verified; '
+                              b'text outside verified tables follows the order '
+                              b'stored in the PDF, which can differ from the printed order', document)
                 text = document.decode('utf-8')
                 for value in ('Ma\u00df: 10 \u00b5m', 'before heading', 'left top', 'left bottom', 'right top',
                               'right bottom'):

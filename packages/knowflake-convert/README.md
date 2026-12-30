@@ -326,7 +326,11 @@ report = convert_pdf("manual.pdf", output="reading", images=False)
 
 **Unclear pages.** Where the reading order or the text of a page cannot be
 verified, the page keeps its native text in the order stored in the PDF, under a
-notice that says so. In columns that order can run across them. Such a page is
+notice that says so. In columns that order can run across them. The notice reads
+"the reading order could not be verified; text outside verified tables follows
+the order stored in the PDF, which can differ from the printed order". Only new
+conversions carry this text; earlier reading copies keep their former notice.
+Such a page is
 `partial` with `structure_unresolved`; `table_unresolved` or
 `ocr_native_conflict` name a table or a differing recognized value as the cause.
 Nothing is guessed and repeating the conversion does not settle the page: check

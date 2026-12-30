@@ -294,7 +294,9 @@ class ConvertCliTests(unittest.TestCase):
                 page = report['pages'][2]
                 self.assertEqual((page['status'], page['issues']), ('partial', ['structure_unresolved']))
                 document = (self.output / 'document.md').read_bytes()
-                self.assertIn(b'layout structure is unresolved; text follows native order', document)
+                self.assertIn(b'the reading order could not be verified; '
+                              b'text outside verified tables follows the order '
+                              b'stored in the PDF, which can differ from the printed order', document)
                 values = [b'CPU 200 kB', b'Last lower text', b'Right upper', b'Right lower']
                 for text in values:
                     self.assertEqual(document.count(text), 1)
