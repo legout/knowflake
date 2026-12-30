@@ -5,12 +5,16 @@ only when its matching `convert-v<version>` Git tag exists.
 
 ## 0.2.0 - 2026-12-30
 
-**PDFs with an attachment, such as electronic invoices, now convert. The result
-is always `partial` (exit 1). The attachment is not opened, and its content is
-missing from the reading copy.**
+**An attachment that PDFium reports, as in many electronic invoices, no longer
+stops a conversion by itself. If output is written, it is `partial` (exit 1).
+The attachment is not opened, and its content is missing from the reading
+copy.**
 
-0.1.1 refuses such files with `unsupported_input`. A script that relied on that
-code to set them aside must look for the issue `attachment_omitted` instead.
+0.1.1 refuses such files with `unsupported_input`. A script that used that code
+to set them aside must now also look for the issue `attachment_omitted` on the
+pages in `report.json`. Keep handling errors separately: such a file can still
+end with `unsupported_input`, `no_usable_content` or another error, and then
+there is no report.
 
 Documents converted with 0.1.1 need no new conversion. Documents converted with
 0.1.0 that print raised digits still do; see 0.1.1.
