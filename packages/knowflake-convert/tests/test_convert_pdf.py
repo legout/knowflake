@@ -69,7 +69,7 @@ def bold_table(rows, top, xs=(15, 70, 120, 190)):
     return ' '.join(rules + cells)
 
 
-def raised_line(before, raised, after='', x=20, y=160, size=12, rise=2.0):
+def raised_line(before, raised, after='', x=20, y=160, size=12, rise=2.15):
     """One text object, with a smaller raised run and no artificial inter-character gap."""
     return (f'BT /F1 {size} Tf {x} {y} Td ({before}) Tj '
             f'/F1 {size * .75} Tf {rise} Ts ({raised}) Tj '
@@ -254,6 +254,7 @@ class ConvertPdfTests(unittest.TestCase):
         boxes = [char['box'] for char in native.characters]
         height = boxes[2][3] - boxes[2][1]
         self.assertTrue(.35 <= (boxes[3][3] - boxes[3][1]) / height <= .85)
+        # Box bottoms, not C4f's baselines: extract gives no baseline.
         self.assertTrue(.15 <= (boxes[3][1] - boxes[2][1]) / height <= .70)
         self.assertLessEqual(abs(boxes[3][0] - boxes[2][2]), .1)
         parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
@@ -335,8 +336,8 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertEqual(headings, [('# ' + expected).encode()])
 
     def test_raised_header_and_cell_in_kept_table(self):
-        content = grid().replace(line('Code', 20, 155, 8), raised_line('Code', '1', x=20, y=155, size=8, rise=1.4))
-        content = content.replace(line('001', 20, 130, 8), raised_line('400', '1', x=20, y=130, size=8, rise=1.4))
+        content = grid().replace(line('Code', 20, 155, 8), raised_line('Code', '1', x=20, y=155, size=8, rise=1.6))
+        content = content.replace(line('001', 20, 130, 8), raised_line('400', '1', x=20, y=130, size=8, rise=1.6))
         content = line('Before table', 20, 185) + ' ' + content + ' ' + line('After table', 20, 75)
         self.source.write_bytes(make_pdf([content]))
         for fallback in (False, True):
@@ -389,10 +390,10 @@ class ConvertPdfTests(unittest.TestCase):
                 self.output = self.root / f'grid-example-{cases.index((before, raised, after, expected))}'
                 content = bold_table(GOOD, 350, xs=(15, 55, 155, 190)).replace(
                     line('Value', 60, 339, 8).replace('/F1', '/F2'),
-                    raised_line('V ' + before, raised, after + ' label', x=60, y=339, size=8, rise=1.28)
+                    raised_line('V ' + before, raised, after + ' label', x=60, y=339, size=8, rise=1.6)
                     .replace('/F1', '/F2'))
                 content = content.replace(line('-5', 60, 323, 8),
-                                          raised_line(before, raised, after, x=60, y=323, size=8, rise=1.28))
+                                          raised_line(before, raised, after, x=60, y=323, size=8, rise=1.6))
                 self.source.write_bytes(bold_pdf(content))
                 report = self.convert_raised()
                 self.assert_conversion_ranges(report)
@@ -446,6 +447,7 @@ class ConvertPdfTests(unittest.TestCase):
         neighbor = native.characters[6]['box']
         height = neighbor[3] - neighbor[1]
         self.assertLess(second[3] - second[1], .85 * (first[3] - first[1]))
+        # Box bottoms, not C4f's baselines: extract gives no baseline.
         self.assertTrue(.15 <= (second[1] - neighbor[1]) / height <= .70)
 
         def mismatch_width(pages):
@@ -486,6 +488,7 @@ class ConvertPdfTests(unittest.TestCase):
                  ('normal digit', line('401', 20, 160, 12), '401'),
                  ('same baseline', raised_line('400', '1', rise=0), '4001'),
                  ('lowered index', raised_line('400', '1', rise=-2), '4001'),
+                 ('below the limit', raised_line('400', '1', rise=1.7), '4001'),  # baseline about 12 % higher
                  ('plain', line('plain text', 20, 160, 12), 'plain text')]
         for name, content, expected in cases:
             with self.subTest(case=name):
