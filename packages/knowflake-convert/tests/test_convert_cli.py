@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from PIL import Image, ImageDraw
-from test_conversion import SENTINEL, line, make_pdf, with_attachment
+from test_conversion import NAME, SENTINEL, line, make_pdf, with_attachment
 from test_conversion_tables import grid
 from test_conversion_visual import scanned_pdf
 
@@ -196,9 +196,11 @@ class ConvertCliTests(unittest.TestCase):
                 self.assertIn('*Conversion notice (PDF page 1): the PDF carries 1 attached file; '
                               'it was not opened and its content is not in this copy.*', document)
                 self.assertNotIn(SENTINEL.decode(), result.stdout + result.stderr)
+                self.assertNotIn(NAME.decode(), result.stdout + result.stderr)
                 for path in self.output.rglob('*'):
                     if path.is_file():
                         self.assertNotIn(SENTINEL, path.read_bytes())
+                        self.assertNotIn(NAME, path.read_bytes())
                 self.output.rename(self.root / f'attachment-{index}')
 
     def test_partial_graphic_is_published_and_visible_as_gap(self):

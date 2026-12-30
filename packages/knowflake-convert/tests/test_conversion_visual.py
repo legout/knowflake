@@ -13,7 +13,7 @@ import pypdfium2
 from knowflake_convert import InspectionError
 from knowflake_convert.conversion import stage_pdf
 from PIL import Image, ImageDraw, ImageFont
-from test_conversion import line, without_models
+from test_conversion import line, with_annotation, without_models
 from test_conversion_tables import grid
 
 
@@ -172,6 +172,46 @@ class VisualConversionTests(unittest.TestCase):
                 self.assertLess(start, end)
                 self.assertTrue(document[start:end].decode('utf-8'))
                 self.assertEqual(item['locations'], [{'pdf_page': 1}])
+
+    def test_a_file_icon_is_not_read_or_rendered(self):
+        icon = b'1 1 0 rg 0 0 20 20 re f 0 0 0 RG 2 w 6 6 m 14 14 l S'
+        image_only = b'q 180 0 0 90 10 60 cm /Im1 Do Q'
+
+        def read(name, data):
+            """(report page, reading copy without the attachment notice, the PNG files) of one conversion."""
+            self.source.write_bytes(data)
+            self.stage = self.root / name
+            self.stage.mkdir()
+            self.convert(images=True)
+            document, _, report = self.outputs()
+            page = report['pages'][0]
+            notices = [b for b in page['blocks'] if b['kind'] == 'notice'
+                       and b'attached file' in document[slice(*b['byte_range'])]]
+            for block in notices:
+                start, end = block['byte_range']
+                document = document[:start] + document[end + 2:]
+                page['blocks'].remove(block)
+            for block in page['blocks']:
+                del block['byte_range']  # the notice shifts what follows it
+            return page, document, {path.name: path.read_bytes() for path in sorted(self.stage.glob('images/*'))}
+
+        for scan, contents in (('header', None), ('page', image_only)):
+            data = scanned_pdf(raster(), contents)
+            page, document, images = read(scan, data)
+            self.assertTrue(images)
+            self.assertIn(b'Tolerance', document)  # real OCR reads the scan
+            for place, rect in (('beside', (163, 122, 183, 142)), ('over', (30, 122, 50, 142))):
+                with self.subTest(scan=scan, icon=place):
+                    def annotated(subtype, data=data, rect=rect):
+                        return with_annotation(data, subtype, page_number=1, rect=rect, appearance=icon)
+
+                    after, copy, crops = read(f'{scan}-{place}', annotated(b'FileAttachment'))
+                    self.assertEqual(after['issues'], sorted([*page['issues'], 'attachment_omitted']))
+                    self.assertEqual(after['status'], 'partial')
+                    self.assertEqual((copy, crops), (document, images))
+                    self.assertEqual(after['blocks'], page['blocks'])
+                    # Any other annotation with the same appearance is still part of what is seen.
+                    self.assertNotEqual(read(f'{scan}-{place}-stamp', annotated(b'Stamp'))[2], images)
 
     def test_requested_visual_is_embedded_and_hash_matches(self):
         self.convert(images=True)
