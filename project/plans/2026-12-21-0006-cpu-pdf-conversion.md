@@ -110,7 +110,7 @@ Drive a multi-page fixture with easy pages and a late conflict, using independen
 
 ## 6h. Convert the pages of a PDF with an attachment — approved R8 delta
 
-[#117](https://github.com/legout/knowflake/issues/117), [Spec R8](../specs/2026-12-30-0006-r8-attachments.md). The preflight in `src/knowflake_convert/conversion.py` counts reported attachments per page instead of refusing; each affected page gets `attachment_omitted`, its notice and `partial`. Independent red tests are in `tests/test_conversion.py`, `tests/test_convert_pdf.py` and `tests/test_convert_cli.py`. The Core intake of a converted invoice (R8-F) is checked on the installed wheels.
+[#117](https://github.com/legout/knowflake/issues/117), [Spec R8](../specs/2026-12-30-0006-r8-attachments.md). The preflight in `src/knowflake_convert/conversion.py` counts reported attachments per page instead of refusing; each affected page gets `attachment_omitted`, its notice and `partial` (a failed page stays `failed`); a PDF without any usable page still ends with `no_usable_content`. The preflight also hides each file annotation in the in-memory document, so its icon reaches neither OCR nor images, and `tables.py` drops the engine's log records while pdfplumber reads. Independent red tests are in `tests/test_conversion.py`, `tests/test_convert_pdf.py` and `tests/test_convert_cli.py`. The Core intake of a converted invoice (R8-F) is checked on the installed wheels.
 
 ## 7. Verify the integrated wheels, Core handoff and long manual
 

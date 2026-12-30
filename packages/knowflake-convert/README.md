@@ -91,8 +91,9 @@ ingest warns about it. Core needs neither this package nor `report.json`.
 ## What to expect
 
 - In the one long manual measured, most pages were `partial`.
-- A PDF with an attachment, such as many electronic invoices, is always
-  `partial`: the attachment is [not opened](#conversion).
+- A published conversion of a PDF with a reported attachment, such as many
+  electronic invoices, is always `partial`: the attachment is
+  [not opened](#conversion).
 - A table with merged or empty cells stays text.
 - Headings come only from the PDF's bookmarks.
 - OCR text is marked as such, can be wrong and never becomes a table row.
@@ -486,10 +487,15 @@ exports or follows an attachment and never uses it as a source, also with
 `--images`. The result says that one exists: a notice and the issue
 `attachment_omitted` on page 1 for attachments of the document, and on the page
 that carries a file annotation. That page is `partial` (a failed page stays
-`failed`), so the conversion is always `partial`. No name, type or size of the
-attached file is given. If a check cannot complete (including an unknown
-annotation subtype), conversion stops with `unsupported_input` and writes
-nothing.
+`failed`), so a published conversion with a reported attachment is always
+`partial`. A PDF without any usable page still ends with `no_usable_content`
+and writes nothing: the notice is not content. No name, type or size of the
+attached file is given. The icon of a file annotation is neither read by OCR nor
+shown in page or region images; other annotations render as before. While
+pdfplumber reads any PDF, the log records of it and of pdfminer are dropped,
+because they quote what they parse, attachment names among it. If a check cannot
+complete (including an unknown annotation subtype, or PDFium refusing to hide a
+file icon), conversion stops with `unsupported_input` and writes nothing.
 
 Limits:
 
@@ -497,6 +503,8 @@ Limits:
   reported attachment, and may read embedded bytes internally. The converter is
   no sanitizer and no isolation boundary. Where a policy forbids that, do not
   convert such files.
+- Do not use this mode where policy requires prior proof that a file has no
+  attachment.
 - The checks see what PDFium reports. A file referenced only through `/AF`
   passes without a notice.
 - For an electronic invoice the attached XML can be the legally relevant part.

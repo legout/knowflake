@@ -245,6 +245,10 @@ def _inventory(document, page_count):
                     raise InspectionError("unsupported_input")
                 try:
                     subtype = pdfium_c.FPDFAnnot_GetSubtype(annot)
+                    # A file icon is not page content: hidden in this in-memory copy, so no rendering shows it.
+                    if (subtype == pdfium_c.FPDF_ANNOT_FILEATTACHMENT
+                            and not pdfium_c.FPDFAnnot_SetFlags(annot, pdfium_c.FPDF_ANNOT_FLAG_HIDDEN)):
+                        raise InspectionError("unsupported_input")
                 finally:
                     pdfium_c.FPDFPage_CloseAnnot(annot)
                 if not _KNOWN_ANNOT <= subtype <= _LAST_ANNOT:

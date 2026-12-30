@@ -10,9 +10,16 @@ only when its matching `convert-v<version>` Git tag exists.
 - `convert` no longer refuses a PDF with a reported attachment, for example an
   electronic invoice with embedded XML. It converts the pages and never opens
   the attachment. The affected page gets the issue `attachment_omitted` and a
-  notice and is `partial`, so such a conversion is always `partial` (exit 1).
+  notice and is `partial` (a failed page stays `failed`), so a published
+  conversion with a reported attachment is always `partial` (exit 1). A PDF
+  without any usable page still ends with `no_usable_content` and no output.
+  The icon of a file annotation is kept out of OCR and images, and the log
+  records of pdfplumber and pdfminer, which quote attachment names, are dropped
+  while pdfplumber reads.
   `unsupported_input` now means only that the check could not complete. The
   other parsers receive the whole file and may read embedded bytes internally.
+  Do not use `convert` where policy requires prior proof that a file has no
+  attachment.
 
 ### Fixed
 

@@ -6,10 +6,13 @@ grid with one header row, every cell holds one contiguous native run, and the pr
 texts agree with those runs. Anything less stays text with a notice, never a guessed row.
 """
 
+import contextlib
 import copy
 import io
 import itertools
+import logging
 import re
+import threading
 
 from .geometry import _union
 from .inspection import InspectionError, _words
@@ -20,6 +23,26 @@ _ALIGN = 0.5  # points two grid edges may differ and still be one line
 _STRIP = 0.8  # blank points between two drawn lines that end one table and open the next (Spec 0006 R5, C4d 5)
 _JOINT = 2.0  # points a drawn line may stop short of the table's edge or of its next piece
 _NUMBER = re.compile(r"[+\-\u2212\u00b1]?\d+(?:[.,\s]\d+)*%?")  # a signed number in any script's digits
+
+
+@contextlib.contextmanager
+def _unlogged():
+    """pdfminer's log records quote what it parses, attachment names among it: drop those of this thread while
+    pdfplumber works. A filter per engine logger, removed again; the caller's levels and handlers stay."""
+    thread = threading.get_ident()
+
+    def drop(record):
+        return threading.get_ident() != thread
+
+    loggers = [logger for name, logger in list(logging.Logger.manager.loggerDict.items())
+               if name.split(".")[0] in ("pdfminer", "pdfplumber") and isinstance(logger, logging.Logger)]
+    try:
+        for logger in loggers:
+            logger.addFilter(drop)
+        yield
+    finally:
+        for logger in loggers:
+            logger.removeFilter(drop)
 
 
 class RuledTables:
@@ -46,9 +69,14 @@ class RuledTables:
                 import pdfplumber
             except ImportError:
                 raise InspectionError("cpu_unavailable") from None
-            self.pdf = pdfplumber.open(io.BytesIO(self.data))
+            with _unlogged():  # after the import, which creates the engine's loggers
+                self.pdf = pdfplumber.open(io.BytesIO(self.data))
             _decode_copies(self.pdf.doc)
-        page = self.pdf.pages[index]
+        with _unlogged():
+            return self._detect(self.pdf, index, page_box)
+
+    def _detect(self, pdf, index, page_box):
+        page = pdf.pages[index]
         contents = page.page_obj.contents
         page.page_obj.contents = [copy.copy(c) for c in contents]  # decoded here, dropped below
         try:
@@ -75,7 +103,8 @@ class RuledTables:
 
     def close(self):
         if self.pdf is not None:
-            self.pdf.close()
+            with _unlogged():
+                self.pdf.close()
 
 
 def _decode_copies(doc):
