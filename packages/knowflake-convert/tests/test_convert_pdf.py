@@ -579,6 +579,23 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertEqual(written.replace(r'\[↑', '').replace(r'\]', ''), unmarked)
                     self.assertEqual(written, marked)
 
+    def test_raised_orientation_follows_the_signed_font_size(self):
+        # Two encodings of one upright and of one turned line: a negative font size undoes or causes the half turn.
+        cases = [('upright', 'BT /F1 12 Tf 1 0 0 1 80 90 Tm (80) Tj /F1 9 Tf 2.45 Ts (7) Tj ET', r'80\[↑7\]'),
+                 ('upright negative size',
+                  'BT /F1 -12 Tf -1 0 0 -1 80 90 Tm (80) Tj /F1 -9 Tf -2.45 Ts (7) Tj ET', r'80\[↑7\]'),
+                 ('turned negative size', 'BT /F1 -9 Tf 80 90 Td (7) Tj /F1 -12 Tf -2.4 Ts (3) Tj ET', '37'),
+                 ('turned matrix', 'BT /F1 9 Tf -1 0 0 -1 80 90 Tm (7) Tj /F1 12 Tf 2.4 Ts (3) Tj ET', '37')]
+        for name, content, expected in cases:
+            with self.subTest(case=name):
+                self.output = self.root / f'orientation-{name}'
+                self.source.write_bytes(make_pdf([content]))
+                report = self.convert_raised()
+                self.assert_conversion_ranges(report)
+                self.assert_accepted(report['pages'][0])
+                self.assertEqual((self.output / 'document.md').read_text(encoding='utf-8'),
+                                 '<!-- pdf_page: 1 -->\n\n' + expected + '\n\n')
+
     def test_raised_digit_exclusions_and_plain_control(self):
         cases = [('space', raised_line('x ', '1'), 'x 1'),
                  ('star', raised_line('x', '*'), r'x\*'),

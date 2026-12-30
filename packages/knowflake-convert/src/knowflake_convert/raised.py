@@ -136,18 +136,22 @@ def _glyph(textpage, slot, fonts):
             and pdfium_c.FPDFText_GetCharOrigin(textpage, slot, x, y)
             and pdfium_c.FPDFText_GetMatrix(textpage, slot, matrix)):
         return None
-    # The limits compare page heights of axis-parallel boxes: on a turned line, advance would read as a raise.
-    # The baseline is (a, b); a slanted font (c) on a horizontal line is judged.
-    if not (matrix.d > 0 and abs(matrix.b) <= _UPRIGHT * matrix.a):
-        return None
     obj = ctypes.cast(pdfium_c.FPDFText_GetTextObject(textpage, slot), ctypes.c_void_p).value
     if obj not in fonts:
-        fonts[obj] = _font(textpage, slot, obj)[0]
+        fonts[obj] = _font(textpage, slot, obj)[:2]
+    name, size = fonts[obj]
+    if not size:  # unknown or zero: the direction of the axes is unknown, no position is claimed
+        return None
+    # The limits compare page heights of axis-parallel boxes: on a turned line, advance would read as a raise.
+    # The matrix lacks the sign of the font size; with it the baseline is (a, b). A slanted font (c) is judged.
+    sign = math.copysign(1, size)
+    if not (sign * matrix.d > 0 and abs(matrix.b) <= _UPRIGHT * sign * matrix.a):
+        return None
     try:
         box = textpage.get_charbox(slot, loose=True)
     except Exception:
         return None
-    return (*box, y.value, fonts[obj]) if all(math.isfinite(v) for v in box) else None
+    return (*box, y.value, name) if all(math.isfinite(v) for v in box) else None
 
 
 def _runs(text, glyphs):
