@@ -68,7 +68,7 @@ def bold_table(rows, top, xs=(15, 70, 120, 190)):
     return ' '.join(rules + cells)
 
 
-def raised_line(before, raised, after='', x=20, y=160, size=12, rise=2):
+def raised_line(before, raised, after='', x=20, y=160, size=12, rise=2.0):
     """One text object, with a smaller raised run and no artificial inter-character gap."""
     return (f'BT /F1 {size} Tf {x} {y} Td ({before}) Tj '
             f'/F1 {size * .75} Tf {rise} Ts ({raised}) Tj '
@@ -219,6 +219,72 @@ class ConvertPdfTests(unittest.TestCase):
         self.assert_accepted(report['pages'][0])
         document = (self.output / 'document.md').read_bytes()
         self.assertIn(r'400\[↑1\]'.encode(), document)
+
+    def test_raised_examples_in_text_on_accepted_and_native_order_pages(self):
+        cases = [('400', '1', '', r'400\[↑1\]'), ('CV', '1', '', r'CV\[↑1\]'),
+                 ('DIR', '1, 2', '', r'DIR\[↑1, 2\]'), ('100/', '1', '80 kHz', r'100/\[↑1\]80 kHz'),
+                 ('m', '2', '', r'm\[↑2\]'), ('10', '-4', '', r'10\[↑-4\]')]
+        for before, raised, after, expected in cases:
+            for fallback in (False, True):
+                with self.subTest(example=expected, native_order=fallback):
+                    self.output = self.root / f'case-{cases.index((before, raised, after, expected))}-{fallback}'
+                    self.source.write_bytes(make_pdf([raised_line(before, raised, after)]))
+                    with knowflake_convert.extract_pdf(self.source, characters=True) as extraction:
+                        native = next(extraction).text
+                    self.assertEqual(native.replace('\r\n', ''), before + raised + after)
+                    with self.transform_first_pass(lambda pages: []) if fallback else contextlib.nullcontext():
+                        report = self.convert()
+                    page = report['pages'][0]
+                    self.assertEqual((page['status'], page['issues']),
+                                     ('partial', ['structure_unresolved']) if fallback else ('text', []))
+                    self.assertIn(expected.encode(), (self.output / 'document.md').read_bytes())
+
+    def test_raised_digit_in_confirmed_heading(self):
+        self.source.write_bytes(outlined_pdf([('4001', None, 0, 170)], [raised_line('400', '1')]))
+        report = self.convert()
+        self.assert_accepted(report['pages'][0])
+        document = (self.output / 'document.md').read_bytes()
+        headings = [document[slice(*block['byte_range'])] for block in report['pages'][0]['blocks']
+                    if block['kind'] == 'heading']
+        self.assertEqual(headings, [r'# 400\[↑1\]'.encode()])
+
+    def test_raised_header_and_cell_in_kept_table(self):
+        content = grid().replace(line('Code', 20, 155, 8), raised_line('Code', '1', x=20, y=155, size=8, rise=1.4))
+        content = content.replace(line('001', 20, 130, 8), raised_line('400', '1', x=20, y=130, size=8, rise=1.4))
+        content = line('Before table', 20, 185) + ' ' + content + ' ' + line('After table', 20, 75)
+        self.source.write_bytes(make_pdf([content]))
+        for fallback in (False, True):
+            with self.subTest(native_order=fallback):
+                self.output = self.root / f'table-{fallback}'
+                def conflict(pages):
+                    page, = pages
+                    items = list(page.text_items)
+                    before = next(item for item in items if item.text == 'Before table')
+                    after = next(i for i, item in enumerate(items) if item.text == 'After table')
+                    items[after] = dataclasses.replace(items[after], y=before.y)
+                    return [dataclasses.replace(page, text_items=items)]
+                with self.transform_first_pass(conflict) if fallback else contextlib.nullcontext():
+                    report = self.convert()
+                document = (self.output / 'document.md').read_bytes()
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
+                self.assertEqual(report['pages'][0]['status'], 'partial' if fallback else 'text')
+                self.assertIn(r'Code\[↑1\]'.encode(), document)
+                self.assertIn(r'400\[↑1\]'.encode(), document)
+                with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+                    rows = list(csv.reader(f))
+                self.assertEqual((rows[0][0], rows[1][0]), ('Code[↑1]', '400[↑1]'))
+
+    def test_raised_runs_remain_at_their_own_occurrences(self):
+        content = (raised_line('CV', '1', ' and ', y=160) + ' ' +
+                   raised_line('400', '1', y=160, x=100) + ' ' + line('CV1', 20, 130))
+        self.source.write_bytes(make_pdf([content]))
+        report = self.convert()
+        document = (self.output / 'document.md').read_bytes()
+        self.assertIn(r'CV\[↑1\]'.encode(), document)
+        self.assertIn(r'400\[↑1\]'.encode(), document)
+        self.assertIn(b'CV1', document)
+        self.assertEqual(sum(block['kind'] == 'notice' for block in report['pages'][0]['blocks']), 0)
 
     def test_private_use_characters_are_kept_and_counted_in_one_notice_per_page(self):
         title = ''.join(f'\\{byte:03o}' for byte in '\ufeffSetup \ue000'.encode('utf-16-be'))
