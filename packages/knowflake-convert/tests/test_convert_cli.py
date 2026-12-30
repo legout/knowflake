@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from PIL import Image, ImageDraw
-from test_conversion import line, make_pdf
+from test_conversion import SENTINEL, line, make_pdf, with_attachment
 from test_conversion_tables import grid
 from test_conversion_visual import scanned_pdf
 
@@ -178,6 +178,28 @@ class ConvertCliTests(unittest.TestCase):
         self.assertIn('1', human.stdout)
         self.assert_private(human.stdout + human.stderr)
         self.assertTrue((self.output / 'report.json').is_file())
+
+    def test_attachment_is_partial_without_exposing_name_or_payload(self):
+        self.source.write_bytes(with_attachment(self.source.read_bytes()))
+        for index, args in enumerate((('--json',), ('--images', '--json'), ())):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads((self.output / 'report.json').read_text())
+                self.assertEqual((report['schema_version'], report['status']), (1, 'partial'))
+                if '--json' in args:
+                    self.assertEqual(json.loads(result.stdout), report)
+                else:
+                    self.assertIn('partial', result.stdout.lower())
+                self.assertEqual(report['pages'][0]['issues'], ['attachment_omitted'])
+                document = (self.output / 'document.md').read_text()
+                self.assertIn('*Conversion notice (PDF page 1): the PDF carries 1 attached file; '
+                              'it was not opened and its content is not in this copy.*', document)
+                self.assertNotIn(SENTINEL.decode(), result.stdout + result.stderr)
+                for path in self.output.rglob('*'):
+                    if path.is_file():
+                        self.assertNotIn(SENTINEL, path.read_bytes())
+                self.output.rename(self.root / f'attachment-{index}')
 
     def test_partial_graphic_is_published_and_visible_as_gap(self):
         image = Image.new('RGB', (1200, 360), 'white')
