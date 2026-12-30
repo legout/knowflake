@@ -25,7 +25,16 @@ from knowflake_convert import InspectionError, conversion, inspect_pdf
 from PIL import Image, ImageDraw
 from rapidocr import RapidOCR
 from rapidocr.utils.output import RapidOCROutput
-from test_conversion import line, make_pdf, outlined_pdf, with_annotation, with_attachment, without_models
+from test_conversion import (
+    NAME,
+    SENTINEL,
+    line,
+    make_pdf,
+    outlined_pdf,
+    with_annotation,
+    with_attachment,
+    without_models,
+)
 from test_conversion_tables import grid
 from test_conversion_visual import controlled_lines, raster, scanned_pdf
 from test_extraction import positioned_pdf
@@ -1859,6 +1868,7 @@ class ConvertPdfTests(unittest.TestCase):
     def test_fatal_conversion_keeps_its_cause_in_one_debug_record(self):
         from liteparse import LiteParse
         from liteparse.types import ParseError
+        from pdfplumber.utils.exceptions import PdfminerException
         from rapidocr.inference_engine.onnxruntime import ONNXRuntimeError
 
         def inconsistent(_source, staging, **_kwargs):
@@ -1868,6 +1878,17 @@ class ConvertPdfTests(unittest.TestCase):
         image = Image.new('RGB', (1200, 360), 'white')
         ImageDraw.Draw(image).rectangle((100, 100, 500, 250), fill='black')
         scan = scanned_pdf(image)
+        # Real damage, no mock: the parser's error quotes a dictionary that names the attachment.
+        attached = with_attachment(make_pdf([grid()]))
+        catalog = attached.replace(b'/Names << /EmbeddedFiles << /Names [', b'/Names<</EmbeddedFiles<</Names[').replace(
+            b'] >> >> >>\nendobj\n20', b'] >> >> /Lang>>\nendobj\n20')  # no value; the xref offsets stay
+        previous = int(attached.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+        page = re.findall(rb'(?:^|\n)6 0 obj\n(.*?)\nendobj', attached, re.DOTALL)[-1][:-2]
+        page += (b' /Annots [<< /Type /Annot /Subtype /FileAttachment /Rect [1 1 9 9] /FS << /Type /Filespec /F ('
+                 + NAME + b') /EF << /F 21 0 R >> >> /Name >>] >>')
+        damaged = b'6 0 obj\n' + page + b'\nendobj\n'
+        annotation = (attached + damaged + b'xref\n6 1\n%010d 00000 n \ntrailer\n<< /Size 22 /Root 1 0 R /Prev %d >>\n'
+                      b'startxref\n%d\n%%%%EOF\n' % (len(attached), previous, len(attached) + len(damaged)))
         cases = {
             'parser error': (None, ParseError, [mock.patch.object(
                 LiteParse, 'parse_batches', side_effect=ParseError('PRIVATE excerpt'))]),
@@ -1878,6 +1899,8 @@ class ConvertPdfTests(unittest.TestCase):
             'recognition error': (scan, ONNXRuntimeError, [
                 mock.patch.object(RapidOCR, '__init__', return_value=None),
                 mock.patch.object(RapidOCR, '__call__', side_effect=ONNXRuntimeError('PRIVATE excerpt'))]),
+            'damaged catalog': (catalog, PdfminerException, []),
+            'damaged annotation': (annotation, PdfminerException, []),
         }
         logger = logging.getLogger('knowflake_convert')
         for case, (data, cause, patches) in cases.items():
@@ -1891,8 +1914,17 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 'conversion_failed')
                 [record] = logs.records
                 self.assertEqual(record.levelno, logging.DEBUG)
-                assert record.exc_info is not None
-                self.assertIs(record.exc_info[0], cause)
+                [output] = logs.output  # as a handler formats it, traceback and all
+                for secret in ('PRIVATE', NAME.decode(), SENTINEL.decode(), str(self.root)):
+                    self.assertNotIn(secret, f'{output} {record.__dict__}')
+                self.assertNotIn(os.sep, output)
+                self.assertIsNone(record.exc_info)
+                self.assertIn('conversion_failed', output)
+                self.assertIn(f'{cause.__module__}.{cause.__qualname__}', output)
+                self.assertRegex(output, r'\n  conversion\.py:\d+ in \w+')
+                if 'damaged' in case:
+                    self.assertIn('pdfminer.psparser.PSSyntaxError', output)  # the chain, not only its end
+                    self.assertRegex(output, r'\n  tables\.py:\d+ in candidates')
                 self.assertFalse(self.output.exists())
         self.assertEqual((logger.level, logger.handlers), (logging.NOTSET, []))
 
