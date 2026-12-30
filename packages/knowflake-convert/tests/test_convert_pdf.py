@@ -25,7 +25,7 @@ from knowflake_convert import InspectionError, conversion, inspect_pdf
 from PIL import Image, ImageDraw
 from rapidocr import RapidOCR
 from rapidocr.utils.output import RapidOCROutput
-from test_conversion import line, make_pdf, outlined_pdf, with_annotation, without_models
+from test_conversion import line, make_pdf, outlined_pdf, with_annotation, with_attachment, without_models
 from test_conversion_tables import grid
 from test_conversion_visual import controlled_lines, raster, scanned_pdf
 from test_extraction import positioned_pdf
@@ -1896,11 +1896,9 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertFalse(self.output.exists())
         self.assertEqual((logger.level, logger.handlers), (logging.NOTSET, []))
 
-    def test_invalid_source_and_attachment_leave_destination_available_for_retry(self):
+    def test_invalid_source_leaves_destination_available_for_retry(self):
         original = self.source.read_bytes()
-        for data, code in ((b'not a PDF', 'invalid_pdf'),
-                           (with_annotation(make_pdf([line('first', 20, 160), line('last', 20, 160)]),
-                                            b'FileAttachment'), 'unsupported_input')):
+        for data, code in ((b'not a PDF', 'invalid_pdf'),):
             with self.subTest(code=code):
                 self.source.write_bytes(data)
                 before = set(self.root.iterdir())
@@ -1911,6 +1909,91 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertFalse(self.output.exists())
         self.source.write_bytes(original)
         self.assert_published(self.convert())
+
+    def test_attachments_preserve_page_content_and_native_ranges(self):
+        original = outlined_pdf([('Inventory', None, 0, 190)],
+                                [' '.join((line('Inventory', 20, 190, 14), grid())),
+                                 line('Second page', 20, 160)])
+        self.source.write_bytes(original)
+        baseline = self.convert()
+        self.assertTrue(all('attachment_omitted' not in page['issues'] for page in baseline['pages']))
+        base_document = (self.output / 'document.md').read_bytes()
+        base_mapping = json.loads((self.output / 'mapping.json').read_text())
+        self.assertIn(b'# Inventory', base_document)
+        self.assertTrue(any(item['kind'] == 'table' for item in base_mapping['items']))
+        self.output.rename(self.root / 'baseline')
+        for kind in ('document', 'annotation', 'both'):
+            with self.subTest(kind=kind):
+                data = original
+                if kind in ('document', 'both'):
+                    data = with_attachment(data)
+                if kind in ('annotation', 'both'):
+                    data = with_annotation(data, b'FileAttachment')
+                self.source.write_bytes(data)
+                result = self.convert_raised()
+                document = (self.output / 'document.md').read_bytes()
+                mapping = json.loads((self.output / 'mapping.json').read_text())
+                self.assertEqual(mapping['schema_version'], 1)
+                affected = {1} if kind == 'document' else {2} if kind == 'annotation' else {1, 2}
+                self.assertEqual((result['schema_version'], result['status']), (1, 'partial'))
+                for number, (before, after) in enumerate(zip(baseline['pages'], result['pages'], strict=True), 1):
+                    self.assertEqual('attachment_omitted' in after['issues'], number in affected)
+                    if number in affected:
+                        notice = (f'*Conversion notice (PDF page {number}): the PDF carries 1 attached file; '
+                                  'it was not opened and its content is not in this copy.*').encode()
+                        self.assertEqual(document.count(notice), 1)
+                    self.assertEqual(after['status'], 'partial' if number in affected else before['status'])
+                    blocks = [b for b in after['blocks'] if not (b['kind'] == 'notice' and
+                              b'attached file' in document[slice(*b['byte_range'])])]
+                    self.assertEqual(len(blocks), len(before['blocks']))
+                    for old, new in zip(before['blocks'], blocks, strict=True):
+                        self.assertEqual(base_document[slice(*old['byte_range'])], document[slice(*new['byte_range'])])
+                        self.assertEqual({k: v for k, v in old.items() if k != 'byte_range'},
+                                         {k: v for k, v in new.items() if k != 'byte_range'})
+                notices = [b for page in result['pages'] for b in page['blocks'] if b['kind'] == 'notice'
+                           and b'attached file' in document[slice(*b['byte_range'])]]
+                stripped = document
+                for block in sorted(notices, key=lambda b: b['byte_range'][0], reverse=True):
+                    start, end = block['byte_range']
+                    stripped = stripped[:start] + stripped[end + 2:]
+                self.assertEqual(stripped, base_document)
+                base_items = base_mapping['items']
+                items = [item for item in mapping['items'] if not (item.get('byte_range') and
+                         b'attached file' in document[slice(*item['byte_range'])])]
+                self.assertEqual(len(items), len(base_items))
+                for old, new in zip(base_items, items, strict=True):
+                    self.assertEqual({k: v for k, v in old.items() if k != 'byte_range'},
+                                     {k: v for k, v in new.items() if k != 'byte_range'})
+                    if 'byte_range' in old:
+                        self.assertEqual(base_document[slice(*old['byte_range'])], document[slice(*new['byte_range'])])
+                self.assertEqual((self.root / 'baseline/tables/0001.csv').read_bytes(),
+                                 (self.output / 'tables/0001.csv').read_bytes())
+                self.output.rename(self.root / kind)
+
+    def test_attachment_notices_on_normal_blank_and_failed_first_pages(self):
+        for page_kind in ('normal', 'blank', 'failed'):
+            for count in (1, 2):
+                with self.subTest(page=page_kind, count=count):
+                    first = '' if page_kind == 'blank' else line('First page', 20, 160)
+                    data = make_pdf([first, line('Second page', 20, 160)])
+                    if page_kind == 'failed':
+                        data = unreadable_page(data, 1)
+                    data = with_attachment(data)
+                    if count == 2:
+                        data = with_annotation(data, b'FileAttachment', page_number=1)
+                    self.source.write_bytes(data)
+                    result = self.convert()
+                    document = (self.output / 'document.md').read_bytes()
+                    page = result['pages'][0]
+                    wording = ('1 attached file; it was not opened and its content is not in this copy' if count == 1
+                               else '2 attached files; they were not opened and their content is not in this copy')
+                    notice = f'*Conversion notice (PDF page 1): the PDF carries {wording}.*'.encode()
+                    self.assertEqual(document.count(notice), 1)
+                    self.assertEqual(page['issues'].count('attachment_omitted'), 1)
+                    self.assertNotIn('attachment_omitted', result['pages'][1]['issues'])
+                    self.assertEqual(page['status'], 'failed' if page_kind == 'failed' else 'partial')
+                    self.assertEqual(result['status'], 'partial')
+                    self.output.rename(self.root / f'{page_kind}-{count}')
 
     def test_excluded_table_publishes_partial_report_without_models(self):
         import csv
