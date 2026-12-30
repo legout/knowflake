@@ -15,7 +15,7 @@ REMEDIES = {
     "invalid_pdf": "the file is not a readable PDF with at least one page",
     "source_changed": "the file changed while it was read; re-run on the intended original",
     "inspection_failed": "the inspection could not complete; re-run on the intended original",
-    "unsupported_input": "PDFium reports an attachment or file annotation, or could not complete that check; supply a copy without them",
+    "unsupported_input": "PDFium could not complete its check for attachments and file annotations",
     "cpu_unavailable": "conversion needs the CPU extra; install knowflake-convert[cpu]",
     "conversion_failed": "the conversion could not complete; re-run on the intended original",
     "no_usable_content": "no page holds usable text or requested visual evidence; nothing could be converted",

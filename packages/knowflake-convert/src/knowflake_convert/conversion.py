@@ -183,7 +183,7 @@ def _stage(data, staging, created, ruled, recognizer, images):
     document = _open_document(data)
     try:
         page_count = len(document)
-        inventory = _inventory(document, page_count)  # refuses attachments before any external parser
+        inventory, attached = _inventory(document, page_count)  # checked before any external parser
         try:
             from liteparse.parser import LiteParse
             from liteparse.types import ParseError
@@ -202,8 +202,11 @@ def _stage(data, staging, created, ruled, recognizer, images):
                 for start, results in _batches(parser, data, page_count):
                     for offset, parsed in enumerate(results):
                         index = start - 1 + offset
-                        pages.append(_convert_page(document, index, parsed, inventory[index],
-                                                   headings, writer, ruled, recognizer, images))
+                        page = _convert_page(document, index, parsed, inventory[index],
+                                             headings, writer, ruled, recognizer, images)
+                        if attached[index]:
+                            _attachment_gap(page, attached[index], writer)
+                        pages.append(page)
             except ParseError:
                 _LOG.debug("conversion_failed", exc_info=True)
                 raise InspectionError("conversion_failed") from None
@@ -219,10 +222,12 @@ def _stage(data, staging, created, ruled, recognizer, images):
 
 
 def _inventory(document, page_count):
-    """Per page (images, widgets, objects and annotations, paths) or None where unknown; any attachment, or doubt about one, refuses."""
-    if pdfium_c.FPDFDoc_GetAttachmentCount(document) != 0:
+    """Per page (images, widgets, objects and annotations, paths) or None where unknown, and per page the number of
+    reported attachments, the document's on page 1. Only counted, never requested; a check that fails refuses."""
+    in_document = pdfium_c.FPDFDoc_GetAttachmentCount(document)
+    if in_document < 0:
         raise InspectionError("unsupported_input")
-    inventory = []
+    inventory, attached = [], [in_document] + [0] * (page_count - 1)
     for index in range(page_count):
         _checkpoint()
         try:
@@ -233,7 +238,7 @@ def _inventory(document, page_count):
             count = pdfium_c.FPDFPage_GetAnnotCount(page)
             if count < 0:
                 raise InspectionError("unsupported_input")
-            widgets = 0
+            widgets = files = 0
             for i in range(count):
                 annot = pdfium_c.FPDFPage_GetAnnot(page, i)
                 if not annot:
@@ -242,19 +247,31 @@ def _inventory(document, page_count):
                     subtype = pdfium_c.FPDFAnnot_GetSubtype(annot)
                 finally:
                     pdfium_c.FPDFPage_CloseAnnot(annot)
-                if subtype == pdfium_c.FPDF_ANNOT_FILEATTACHMENT or not _KNOWN_ANNOT <= subtype <= _LAST_ANNOT:
-                    raise InspectionError("unsupported_input")  # a file annotation, or a subtype PDFium cannot name
+                if not _KNOWN_ANNOT <= subtype <= _LAST_ANNOT:
+                    raise InspectionError("unsupported_input")  # a subtype PDFium cannot name
+                files += subtype == pdfium_c.FPDF_ANNOT_FILEATTACHMENT
                 widgets += subtype == pdfium_c.FPDF_ANNOT_WIDGET
+            attached[index] += files
             try:
                 objects = list(page.get_objects(max_depth=_FORM_DEPTH))
                 images = sum(obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE for obj in objects)
                 paths = sum(obj.type == pdfium_c.FPDF_PAGEOBJ_PATH for obj in objects)
-                inventory.append((images, widgets, len(objects) + count, paths))
+                inventory.append((images, widgets, len(objects) + count - files, paths))  # a file annotation fills no page
             except Exception:
                 inventory.append(None)
         finally:
             page.close()
-    return inventory
+    return inventory, attached
+
+
+def _attachment_gap(page, count, writer):
+    number = page["pdf_page"]
+    what = ("1 attached file; it was not opened and its content is not in this copy" if count == 1 else
+            f"{count} attached files; they were not opened and their content is not in this copy")
+    page["issues"] = sorted({*page["issues"], "attachment_omitted"})
+    page["blocks"].append(writer.block(_notice(number, f"the PDF carries {what}"), number, "notice", "generated"))
+    if page["status"] != "failed":
+        page["status"] = "partial"
 
 
 def _batches(parser, data, page_count):
