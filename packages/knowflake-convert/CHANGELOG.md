@@ -3,6 +3,18 @@
 Notable changes to the `knowflake-convert` package. A version is released
 only when its matching `convert-v<version>` Git tag exists.
 
+## Unreleased
+
+### Fixed
+
+- Digits that the PDF prints raised are now shown as raised in the reading copy
+  and the CSV files, for example `400[↑1]`. **0.1.0 wrote wrong numbers**: 400
+  with note 1 came out as `4001`, and words and codes came out as `CV1`.
+  Documents with raised note digits or powers need a new conversion and intake;
+  existing captures and citations are not changed. A search for `m2` no longer
+  finds the marked places. A page with a raised run that could not be placed
+  gets the issue `raised_digits_unmarked` and is `partial`.
+
 ## 0.1.0 - 2026-12-29
 
 First release. It does not depend on Knowflake Core.

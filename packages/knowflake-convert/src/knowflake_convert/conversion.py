@@ -28,6 +28,7 @@ from pathlib import Path
 import pypdfium2
 import pypdfium2.raw as pdfium_c
 
+from . import raised
 from .extraction import LINE_HYPHEN, extract_page
 from .geometry import _clip, _union, drawn_lines
 from .headings import Headings
@@ -286,7 +287,7 @@ class _Writer:
         self.staging, self.created, self.assets = staging, created, []
 
     def block(self, text, pdf_page, kind, method, box=None, native=None, item=None):
-        encoded = text.encode("utf-8")
+        encoded = raised.markdown(text).encode("utf-8")
         start, end = self.offset, self.offset + len(encoded)
         self.out.write(encoded + b"\n\n")
         self.offset = end + 2
@@ -294,14 +295,15 @@ class _Writer:
                            **(item or {})})
         return {"kind": kind, "method": method, "byte_range": [start, end], "box": box, "native_byte_ranges": native}
 
-    def table(self, table, pdf_page):
+    def table(self, table, pdf_page, marks):
         """A verified table as a Markdown table and tables/NNNN.csv (reading-order ordinal) with its rows."""
-        rows = table["rows"]
+        spans = iter(table["spans"])  # one per cell, row by row
+        rows = [[marks.put(value, *next(spans)) for value in row] for row in table["rows"]]
         cells = ["| " + " | ".join(_INLINE.sub(r"\\\1", v) for v in row) + " |" for row in rows]
         cells.insert(1, "|" + " --- |" * len(rows[0]))
         block = self.block("\n".join(cells), pdf_page, "table", "native", table["box"], table["spans"])
         buffer = io.StringIO()
-        csv.writer(buffer, lineterminator="\n").writerows(rows)
+        csv.writer(buffer, lineterminator="\n").writerows([raised.plain(v) for v in row] for row in rows)
         path = self._asset("tables", "csv", "table", buffer.getvalue().encode("utf-8"))
         self.items.append({"kind": "table", "path": path, "locations": [{"pdf_page": pdf_page}],
                            "rows": [{"row": r, "locations": [{"pdf_page": pdf_page}]} for r in range(1, len(rows))]})
@@ -367,6 +369,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
                      "ocr" if visuals.texts else "unknown", issues, blocks,
                      extra=["rapidocr"] if visuals.ran else [])
 
+    marks = raised.PageMarks(document, index, native)
     frame = _frame(native, parsed)
     tables, unclear, extra = [], False, []
     if parsed is not None:
@@ -421,30 +424,40 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
         for start, stop, b, table in (*cuts, (len(raw), None, None, None)) if cuts else ():
             if spans := _native_spans(native, end, start):  # the text up to the next heading or table
                 span = [spans[0]["byte_range"][0], spans[-1]["byte_range"][1]]
-                blocks.append(writer.block(_native_lines(raw[slice(*span)].decode("utf-8")), number, "text", "native",
+                body = marks.put(raw[slice(*span)].decode("utf-8"), *span)
+                blocks.append(writer.block(_native_lines(body), number, "text", "native",
                                            _native_box(native, *span), [span]))
             if b:
-                blocks.append(_heading(b, native, number, writer))
+                blocks.append(_heading(b, native, number, writer, marks))
             elif table:
-                blocks.append(writer.table(table, number))
+                blocks.append(writer.table(table, number, marks))
             end = stop
         if not cuts:
-            blocks.append(writer.block(_native_lines(text), number, "text", "native", list(native.page_box), None))
+            body = _native_lines(marks.put(text, 0, len(text.encode("utf-8"))))
+            blocks.append(writer.block(body, number, "text", "native", list(native.page_box), None))
     else:
         pieces = [piece for block, groups in structure for piece in (
             [(id(block), block["box"])] if isinstance(block, dict) else
             [(id(item), _pdf_box(item, frame)) for group in groups for item in group if item.text.strip()])]
         written = headings.in_order(index, native, pieces, _in_structure(
             headings.placed(index), structure, parsed.text_items, native, frame), grids)
+        items = parsed.text_items
+        tied = {id(item): place for item, place in zip(items, marks.places(
+            [(item.text, _pdf_box(item, frame)) for item in items]), strict=True) if place}
+
+        def shown(item):
+            value = _native_text(item, text, places)
+            return marks.put(value, *tied[id(item)]) if id(item) in tied else value
+
         for block, groups in structure:
             if isinstance(block, dict):
-                blocks.append(writer.table(block, number))
+                blocks.append(writer.table(block, number, marks))
                 continue
             for b, items in _runs(groups, lambda item: written.get(id(item))):
                 if b is not None:
-                    blocks.append(_heading(b, native, number, writer))
+                    blocks.append(_heading(b, native, number, writer, marks))
                     continue
-                body = "\n".join(_native_lines(_native_text(item, text, places)) for item in items if item.text.strip())
+                body = "\n".join(_native_lines(shown(item)) for item in items if item.text.strip())
                 if body:
                     spans = [_native_range(plain.text, item.text) for item in items]
                     blocks.append(writer.block(body, number, "text", "native",
@@ -456,6 +469,8 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
     private = sum("\ue000" <= char <= "\uf8ff" for char in text)
     if private:
         issues.add("private_use_characters")
+    if marks.unplaced:
+        issues.add("raised_digits_unmarked")
     _visual_blocks(visuals, number, writer, blocks)
     _gap_notices(issues, number, writer, blocks, private)
     method = "mixed" if visuals.texts else "native"
@@ -495,6 +510,7 @@ _GAPS = {
     "metadata_incomplete": "some page metadata could not be read",
     "heading_unresolved": "a bookmarked heading could not be confirmed and is kept as plain text",
     "table_unresolved": "a table's cell structure is unresolved; its text is not given as a table or rows",
+    "raised_digits_unmarked": "digits printed raised could not be placed in this text with certainty; not all are marked",
 }
 
 
@@ -668,11 +684,12 @@ def _pdf_box(item, frame):
     return None if box is None else list(box)
 
 
-def _heading(b, native, number, writer):
+def _heading(b, native, number, writer, marks):
     """The confirmed bookmark's own native lines as one Markdown line."""
     b["written"] = True
     raw = native.text.encode("utf-8")
-    title = _words(" ".join(raw[slice(*line)].decode("utf-8") for line in b["place"]).replace(LINE_HYPHEN, "-"))
+    lines = (marks.put(raw[slice(*line)].decode("utf-8"), *line) for line in b["place"])
+    title = _words(" ".join(lines).replace(LINE_HYPHEN, "-"))
     body = "#" * min(b["depth"], 6) + " " + _escape(title)
     boxes = [_native_box(native, *line) for line in b["place"]]
     body = re.sub(r"(?<= )(#+)$", r"\\\1", body)  # not a closing sequence
@@ -751,11 +768,12 @@ def _native_lines(text):
 
 
 def _escape(line):
-    """Literal source text that cannot open Markdown or HTML constructs."""
+    """Literal source text that cannot open Markdown or HTML constructs. Raised marks move no backslash."""
     line = _INLINE.sub(r"\\\1", line.strip())
-    if marker := _ORDERED.match(line):  # escape the marker punctuation; a backslash before a digit would show
-        return line[:marker.end()] + "\\" + line[marker.end():]
-    return "\\" + line if _LINE_START.match(line) else line
+    bare = raised.unmarked(line)
+    if marker := _ORDERED.match(bare):  # escape the marker punctuation; a backslash before a digit would show
+        return raised.escaped(line, marker.end())
+    return raised.escaped(line, 0) if _LINE_START.match(bare) else line
 
 
 def _finish(data, staging, created, pages, items, engines, assets):

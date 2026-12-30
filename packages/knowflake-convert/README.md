@@ -55,6 +55,8 @@ shell.
 
 - `reading/document.md` is the reading copy. A notice marks each known gap and
   says what it is; check those pages against the PDF.
+- Digits printed raised are written as `[↑1]`: `400[↑1]` is 400 with a raised 1,
+  not 4001, and `m[↑2]` is m². See [Raised digits](#conversion).
 - `reading/tables/` holds the verified tables as CSV and `reading/images/` the
   pictures. Each folder exists only if it has something in it.
 - `reading/report.json` lists status and issues for every page.
@@ -422,6 +424,24 @@ headings, tables and CSV files; nothing is guessed. `private_use_characters`
 and its notice give the number of them in the page's native text, once per
 occurrence, and make the page `partial`: look those places up in the original.
 Text recognized by OCR is not counted.
+
+**Raised digits.** A raised note digit has no separator in the PDF's text, so
+400 with note 1 would read `4001`. Digits, a list such as `1, 2`, or digits
+with a sign that the page prints smaller and raised, touching a letter or digit
+before them or a digit after them, are written `[↑…]` in text, headings, tables
+and CSV files: `400[↑1]`, `CV[↑1]`, `DIR[↑1, 2]`, `100/[↑1]80 kHz`, `m[↑2]`,
+`10[↑-4]`. `document.md` escapes the brackets, so the rendered page shows them.
+The converter does not say what the digits mean: notes and powers look alike.
+Only horizontal, upright text is judged: in rotated or sloped text a raised
+digit stays as it is, without an issue.
+If it cannot tell where a raised run stands in the written text, it marks
+nothing there; the page gets `raised_digits_unmarked` and a notice and is
+`partial`. Limits: stars, letters such as `th`, digits after a space or
+punctuation, OCR text and characters without a known position are not marked;
+neither is a digit that the PDF does not set clearly smaller and higher, or
+draws raised only inside its font. `extract` gives the text as it is. A search
+for `m2` or `CV1` does not find a marked place; `m` or `CV` does. A source that
+itself prints `[↑1]` cannot be told apart.
 
 **Sensitivity.** The folder holds the document's text and, on request, its
 images. Give it, including the report, the same access restrictions as the
