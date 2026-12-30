@@ -215,15 +215,33 @@ class ConvertPdfTests(unittest.TestCase):
         parsed = next(p for batch in parser.parse_batches(self.source.read_bytes(), batch_size=16)
                       for p in batch.result.pages)
         self.assertEqual([block.text for block in parsed.blocks], ['4001'])
+        inspection = inspect_pdf(self.source)
         report = self.convert()
         self.assert_accepted(report['pages'][0])
+        self.assertEqual(report['schema_version'], 1)
         document = (self.output / 'document.md').read_bytes()
+        mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+        self.assertEqual(mapping['schema_version'], 1)
+        self.assertEqual(document.replace('\\[↑'.encode(), b'').replace(b'\\]', b''),
+                         b'<!-- pdf_page: 1 -->\n\n4001\n\n')
+        for block in report['pages'][0]['blocks']:
+            self.assertTrue(document[slice(*block['byte_range'])].decode('utf-8'))
+            for span in block['native_byte_ranges'] or []:
+                self.assertTrue(native.text.encode()[slice(*span)].decode('utf-8'))
+        for item in mapping['items']:
+            if item['kind'] == 'text':
+                self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
+        self.assertEqual([block['native_byte_ranges'] for block in report['pages'][0]['blocks']
+                          if block['method'] == 'native'], [[[0, 4]]])
+        self.assertEqual(inspect_pdf(self.source), inspection)
+        with knowflake_convert.extract_pdf(self.source, characters=True) as extraction:
+            self.assertEqual(next(extraction).__dict__, native.__dict__)
         self.assertIn(r'400\[↑1\]'.encode(), document)
 
     def test_raised_examples_in_text_on_accepted_and_native_order_pages(self):
         cases = [('400', '1', '', r'400\[↑1\]'), ('CV', '1', '', r'CV\[↑1\]'),
                  ('DIR', '1, 2', '', r'DIR\[↑1, 2\]'), ('100/', '1', '80 kHz', r'100/\[↑1\]80 kHz'),
-                 ('m', '2', '', r'm\[↑2\]'), ('10', '-4', '', r'10\[↑-4\]')]
+                 ('m', '2', '', r'm\[↑2\]'), ('Power 10', '-4', ' units', r'10\[↑-4\]')]
         for before, raised, after, expected in cases:
             for fallback in (False, True):
                 with self.subTest(example=expected, native_order=fallback):
@@ -240,13 +258,20 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertIn(expected.encode(), (self.output / 'document.md').read_bytes())
 
     def test_raised_digit_in_confirmed_heading(self):
-        self.source.write_bytes(outlined_pdf([('4001', None, 0, 170)], [raised_line('400', '1')]))
-        report = self.convert()
-        self.assert_accepted(report['pages'][0])
-        document = (self.output / 'document.md').read_bytes()
-        headings = [document[slice(*block['byte_range'])] for block in report['pages'][0]['blocks']
-                    if block['kind'] == 'heading']
-        self.assertEqual(headings, [r'# 400\[↑1\]'.encode()])
+        cases = [('400', '1', '', r'400\[↑1\]'), ('CV', '1', '', r'CV\[↑1\]'),
+                 ('DIR', '1, 2', '', r'DIR\[↑1, 2\]'), ('100/', '1', '80 kHz', r'100/\[↑1\]80 kHz'),
+                 ('m', '2', '', r'm\[↑2\]'), ('Power 10', '-4', ' units', r'Power 10\[↑-4\] units')]
+        for before, raised, after, expected in cases:
+            with self.subTest(heading=expected):
+                self.output = self.root / f'heading-{cases.index((before, raised, after, expected))}'
+                self.source.write_bytes(outlined_pdf([(before + raised + after, None, 0, 170)],
+                                                     [raised_line(before, raised, after)]))
+                report = self.convert()
+                self.assert_accepted(report['pages'][0])
+                document = (self.output / 'document.md').read_bytes()
+                headings = [document[slice(*block['byte_range'])] for block in report['pages'][0]['blocks']
+                            if block['kind'] == 'heading']
+                self.assertEqual(headings, [('# ' + expected).encode()])
 
     def test_raised_header_and_cell_in_kept_table(self):
         content = grid().replace(line('Code', 20, 155, 8), raised_line('Code', '1', x=20, y=155, size=8, rise=1.4))
@@ -269,11 +294,42 @@ class ConvertPdfTests(unittest.TestCase):
                 mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
                 self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
                 self.assertEqual(report['pages'][0]['status'], 'partial' if fallback else 'text')
-                self.assertIn(r'Code\[↑1\]'.encode(), document)
-                self.assertIn(r'400\[↑1\]'.encode(), document)
+                with self.subTest(surface='markdown header'):
+                    self.assertIn(r'Code\[↑1\]'.encode(), document)
+                with self.subTest(surface='markdown cell'):
+                    self.assertIn(r'400\[↑1\]'.encode(), document)
                 with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
                     rows = list(csv.reader(f))
-                self.assertEqual((rows[0][0], rows[1][0]), ('Code[↑1]', '400[↑1]'))
+                with self.subTest(surface='csv header'):
+                    self.assertEqual(rows[0][0], 'Code[↑1]')
+                with self.subTest(surface='csv cell'):
+                    self.assertEqual(rows[1][0], '400[↑1]')
+
+    def test_raised_examples_in_table_header_and_cell(self):
+        cases = [('400', '1', '', '400[↑1]'), ('CV', '1', '', 'CV[↑1]'),
+                 ('DIR', '1, 2', '', 'DIR[↑1, 2]')]
+        for before, raised, after, expected in cases:
+            with self.subTest(example=expected):
+                self.output = self.root / f'grid-example-{cases.index((before, raised, after, expected))}'
+                content = bold_table(GOOD, 350).replace(
+                    line('Value', 75, 339, 8).replace('/F1', '/F2'),
+                    raised_line('V' + before, raised, after, x=75, y=339, size=8, rise=1.4).replace('/F1', '/F2'))
+                content = content.replace(line('-5', 75, 323, 8),
+                                          raised_line(before, raised, after, x=75, y=323, size=8, rise=1.4))
+                self.source.write_bytes(bold_pdf(content))
+                report = self.convert()
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
+                self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
+                self.assert_accepted(report['pages'][0])
+                with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+                    rows = list(csv.reader(f))
+                with self.subTest(surface='markdown'):
+                    self.assertEqual(document.count(expected.replace('[', r'\[').replace(']', r'\]')), 2)
+                with self.subTest(surface='csv header'):
+                    self.assertEqual(rows[0][1], 'V' + expected)
+                with self.subTest(surface='csv cell'):
+                    self.assertEqual(rows[1][1], expected)
 
     def test_raised_runs_remain_at_their_own_occurrences(self):
         content = (raised_line('CV', '1', ' and ', y=160) + ' ' +
@@ -303,6 +359,14 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertIn(expected, document.replace('\n', ''))
                 self.assertNotIn('↑', document)
                 self.assertNotIn('raised_digits_unmarked', report['pages'][0]['issues'])
+        self.output = self.root / 'control-ocr'
+        self.source.write_bytes(scanned_pdf(raster()))
+        with mock.patch.object(RapidOCR, '__call__', controlled_lines(['4001'])):
+            report = self.convert()
+        document = (self.output / 'document.md').read_text(encoding='utf-8')
+        self.assertIn('4001', document)
+        self.assertNotIn('↑', document)
+        self.assertNotIn('raised_digits_unmarked', report['pages'][0]['issues'])
 
     def test_raised_mark_line_end_and_line_end_hyphen(self):
         cases = [('end', raised_line('CV', '1', y=160) + ' ' + line('next words', 20, 148),
