@@ -7,7 +7,9 @@ import hashlib
 import html
 import importlib
 import importlib.util
+import io
 import json
+import logging
 import re
 import tempfile
 import unittest
@@ -15,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import pypdfium2
-from knowflake_convert import InspectionError, inspect_pdf
+from knowflake_convert import InspectionError, convert_pdf, inspect_pdf
 from test_extraction import positioned_pdf as unicode_pdf
 from test_inspection import make_pdf
 from test_outline import outlined_pdf as add_outline
@@ -63,25 +65,32 @@ def digital_pdf():
 
 
 SENTINEL = b'INERT_ATTACHMENT_PAYLOAD_748291'
+NAME = b'INERT_ATTACHMENT_NAME_561034'
 
 
-def with_annotation(data, subtype):
-    """Add an annotation to the last page of the two-page synthetic PDF."""
+def with_annotation(data, subtype, *, page_number=2, rect=(20, 20, 40, 40), appearance=None):
+    """Add an annotation to a page of a synthetic PDF."""
     previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
-    match = re.search(rb'8 0 obj\n(.*?)\nendobj', data, re.DOTALL)
-    assert match is not None
-    page = match.group(1)[:-2] + b' /Annots [20 0 R] >>'
+    page_id = 6 + 2 * (page_number - 1)
+    matches = re.findall(rb'(?:^|\n)%d 0 obj\n(.*?)\nendobj' % page_id, data, re.DOTALL)
+    assert matches
+    page = matches[-1][:-2] + b' /Annots [30 0 R] >>'
     annotation = (b'<< /Type /Annot /Subtype /' + subtype +
-                  b' /Rect [20 20 40 40] /FS 21 0 R >>')
+                  b' /Rect [%d %d %d %d] /FS 31 0 R >>' % rect)
+    objects = [(page_id, page), (30, annotation), (31, b'<< /Type /Filespec /F (inert) >>')]
+    if appearance is not None:  # a 20 x 20 form drawn as the annotation's icon
+        objects[1] = (30, annotation[:-2] + b' /F 0 /AP << /N 32 0 R >> >>')
+        objects.append((32, b'<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length %d >>\nstream\n'
+                        % len(appearance) + appearance + b'\nendstream'))
     out = bytearray(data)
     offsets = []
-    for number, body in [(8, page), (20, annotation),
-                         (21, b'<< /Type /Filespec /F (inert) >>')]:
+    for number, body in objects:
         offsets.append(len(out))
         out.extend(f'{number} 0 obj\n'.encode() + body + b'\nendobj\n')
     xref = len(out)
-    out.extend(b'xref\n8 1\n%010d 00000 n \n20 2\n%010d 00000 n \n%010d 00000 n \n' % tuple(offsets))
-    out.extend(f'trailer\n<< /Size 22 /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n'.encode())
+    out.extend(b'xref\n%d 1\n%010d 00000 n \n30 %d\n' % (page_id, offsets[0], len(offsets) - 1))
+    out.extend(b''.join(b'%010d 00000 n \n' % offset for offset in offsets[1:]))
+    out.extend(f'trailer\n<< /Size {29 + len(offsets)} /Root 1 0 R /Prev {previous} >>\nstartxref\n{xref}\n%%EOF\n'.encode())
     return bytes(out)
 
 
@@ -90,10 +99,13 @@ def with_attachment(data, *, associated=False):
     previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
     out = bytearray(data)
     offsets = []
-    catalog = (b'<< /Type /Catalog /Pages 2 0 R /AF [20 0 R] >>' if associated else
-               b'<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(x) 20 0 R] >> >> >>')
+    catalogs = re.findall(rb'(?:^|\n)1 0 obj\n(.*?)\nendobj', data, re.DOTALL)
+    assert catalogs
+    catalog = catalogs[-1][:-2]
+    catalog += (b' /AF [20 0 R] >>' if associated else
+                b' /Names << /EmbeddedFiles << /Names [(' + NAME + b') 20 0 R] >> >> >>')
     for number, body in [(1, catalog),
-                         (20, b'<< /Type /Filespec /F (x) /EF << /F 21 0 R >> >>'),
+                         (20, b'<< /Type /Filespec /F (' + NAME + b') /EF << /F 21 0 R >> >>'),
                          (21, b'<< /Type /EmbeddedFile /Length %d >>\nstream\n' % len(SENTINEL) + SENTINEL + b'\nendstream')]:
         offsets.append(len(out))
         out.extend(f'{number} 0 obj\n'.encode() + body + b'\nendobj\n')
@@ -254,15 +266,17 @@ class DigitalConversionTests(unittest.TestCase):
                 self.assert_occurrence(document, mapping, 'Maß: 10 µm', 1)
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
-    def test_attachment_refused_before_external_parser(self):
-        LiteParse = importlib.import_module('liteparse').LiteParse
-        for kind in ('name_tree', 'later_annotation'):
+    def test_attachment_converts_without_content_requests(self):
+        from test_conversion_tables import grid  # it imports this module
+
+        for kind in ('name_tree', 'ruled', 'later_annotation'):
             with self.subTest(kind=kind):
                 data = (with_attachment(digital_pdf()) if kind == 'name_tree' else
+                        with_attachment(make_pdf([grid()])) if kind == 'ruled' else
                         with_annotation(make_pdf([line('first', 20, 150), line('second', 20, 150)]), b'FileAttachment'))
                 self.source.write_bytes(data)
                 with pypdfium2.PdfDocument(data) as document:
-                    self.assertEqual(document.count_attachments(), 1 if kind == 'name_tree' else 0)
+                    self.assertEqual(document.count_attachments(), 0 if kind == 'later_annotation' else 1)
                     if kind == 'later_annotation':
                         page = document.get_page(1)
                         self.assertEqual(pypdfium2.raw.FPDFPage_GetAnnotCount(page), 1)
@@ -270,32 +284,79 @@ class DigitalConversionTests(unittest.TestCase):
                         self.assertEqual(pypdfium2.raw.FPDFAnnot_GetSubtype(annot), pypdfium2.raw.FPDF_ANNOT_FILEATTACHMENT)
                         pypdfium2.raw.FPDFPage_CloseAnnot(annot)
                         page.close()
-                with (mock.patch.object(LiteParse, 'parse', side_effect=AssertionError('parser called')) as parse,
-                      mock.patch.object(LiteParse, 'parse_batches', side_effect=AssertionError('parser called')) as batches,
-                      mock.patch('pdfplumber.open', side_effect=AssertionError('parser called')) as plumber,
-                      mock.patch.object(pypdfium2.raw, 'FPDFAttachment_GetFile',
-                                        side_effect=AssertionError('attachment read')) as attachment_read,
-                      self.assertRaises(InspectionError) as caught):
-                    self.convert()
-                with self.subTest(check='error code'):
-                    self.assertEqual(caught.exception.code, 'unsupported_input')
-                with self.subTest(check='external parsers not called'):
-                    self.assertFalse(parse.called or batches.called or plumber.called,
-                                     'an external parser was called')
-                with self.subTest(check='converter made no attachment content API request'):
-                    self.assertFalse(attachment_read.called, 'attachment content API was called')
-                self.assertEqual(list(self.stage.iterdir()), [])
+                stream = io.StringIO()
+                handler = logging.StreamHandler(stream)
+                root = logging.getLogger()
+                previous_level = root.level
+                root.addHandler(handler)
+                root.setLevel(logging.DEBUG)
+                with contextlib.ExitStack() as stack:
+                    stack.callback(root.setLevel, previous_level)
+                    stack.callback(root.removeHandler, handler)
+                    calls = [stack.enter_context(mock.patch.object(pypdfium2.raw, name,
+                             side_effect=AssertionError('attachment content requested')))
+                             for name in ('FPDFDoc_GetAttachment', 'FPDFAnnot_GetFileAttachment',
+                                          'FPDFAttachment_GetName', 'FPDFAttachment_GetFile',
+                                          'FPDFAttachment_GetValueType', 'FPDFAttachment_GetStringValue',
+                                          'FPDFAttachment_GetAFRelationship', 'FPDFAttachment_GetDescription',
+                                          'FPDFAttachment_GetSubtype', 'FPDFAttachment_HasKey')]
+                    report = convert_pdf(self.source, output=self.root / kind)
+                self.assertFalse(any(call.called for call in calls))
+                if kind == 'ruled':  # drawn lines: pdfplumber opened the file too
+                    self.assertIn('pdfplumber', [engine['name'] for engine in report['engines']])
+                self.assertNotIn(SENTINEL.decode(), stream.getvalue())
+                self.assertNotIn(NAME.decode(), stream.getvalue())
+                for path in (self.root / kind).rglob('*'):
+                    if path.is_file():
+                        self.assertNotIn(SENTINEL, path.read_bytes())
+                        self.assertNotIn(NAME, path.read_bytes())
+
+    @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
+    def test_attachment_conversion_leaves_the_callers_logging_as_it_was(self):
+        from test_conversion_tables import grid  # it imports this module
+
+        self.source.write_bytes(with_attachment(make_pdf([grid()])))
+        convert_pdf(self.source, output=self.root / 'first')  # every engine logger now exists
+        names = [name for name, logger in logging.Logger.manager.loggerDict.items()
+                 if name.startswith(('pdfminer', 'pdfplumber', 'knowflake')) and isinstance(logger, logging.Logger)]
+
+        def state():
+            return {name: (logger.level, logger.disabled, logger.propagate, list(logger.handlers), list(logger.filters))
+                    for name in ['', *names] for logger in [logging.getLogger(name)]}
+
+        for outcome, raised_by in (('success', None), ('error', RuntimeError('broken table engine')),
+                                   ('interrupt', KeyboardInterrupt())):
+            with self.subTest(outcome=outcome), self.assertLogs(level='DEBUG') as logs:
+                before = state()
+                logging.getLogger('caller').debug('own record before')
+                with (contextlib.nullcontext() if raised_by is None else
+                      mock.patch('pdfplumber.page.Page.find_tables', side_effect=raised_by)), (
+                      contextlib.nullcontext() if raised_by is None else
+                      self.assertRaises(KeyboardInterrupt if outcome == 'interrupt' else InspectionError)):
+                    convert_pdf(self.source, output=self.root / outcome)
+                logging.getLogger('pdfminer.psparser').debug('own engine record after')
+                self.assertEqual(state(), before)
+                output = '\n'.join(logs.output)
+                self.assertNotIn(NAME.decode(), output)
+                self.assertNotIn(SENTINEL.decode(), output)
+                self.assertIn('own record before', output)
+                self.assertIn('own engine record after', output)
+                self.assertEqual('DEBUG:knowflake_convert:conversion_failed' in output, outcome == 'error')
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_preflight_observable_failures_are_refused(self):
         LiteParse = importlib.import_module('liteparse').LiteParse
-        self.source.write_bytes(with_annotation(make_pdf([line('first', 20, 150), line('second', 20, 150)]), b'Text'))
-        for target, name, result in [(pypdfium2.raw, 'FPDFDoc_GetAttachmentCount', -1),
+        for target, name, result in [(pypdfium2.raw, 'FPDFAnnot_SetFlags', 0),  # the icon cannot be hidden
+                                     (pypdfium2.raw, 'FPDFDoc_GetAttachmentCount', -1),
                                      (pypdfium2.raw, 'FPDFPage_GetAnnotCount', -1),
                                      (pypdfium2.raw, 'FPDFPage_GetAnnot', None),
                                      (pypdfium2.raw, 'FPDFAnnot_GetSubtype', 0),
                                      (pypdfium2.PdfDocument, 'get_page', RuntimeError('page unavailable'))]:
             with self.subTest(failure=name):
+                self.source.write_bytes(with_annotation(
+                    make_pdf([line('first', 20, 150), line('second', 20, 150)]),
+                    b'FileAttachment' if name == 'FPDFAnnot_SetFlags' else b'Text'))
+                before = set(self.root.iterdir())
                 failure = (mock.patch.object(target, name, side_effect=result) if isinstance(result, Exception)
                            else mock.patch.object(target, name, return_value=result))
                 with (failure,
@@ -304,12 +365,14 @@ class DigitalConversionTests(unittest.TestCase):
                       mock.patch('pdfplumber.open', side_effect=AssertionError('parser called')) as plumber,
                       mock.patch.object(pypdfium2.raw, 'FPDFAttachment_GetFile', side_effect=AssertionError('payload requested')) as payload,
                       self.assertRaises(InspectionError) as caught):
-                    self.convert()
+                    convert_pdf(self.source, output=self.root / 'converted')
                 with self.subTest(check='error code'):
                     self.assertEqual(caught.exception.code, 'unsupported_input')
                 with self.subTest(check='no downstream parser or attachment payload request'):
                     self.assertFalse(parse.called or parser.called or plumber.called or payload.called)
-                with self.subTest(check='no staged files'):
+                with self.subTest(check='no output'):
+                    self.assertFalse((self.root / 'converted').exists())
+                    self.assertEqual(set(self.root.iterdir()), before)
                     self.assertEqual(list(self.stage.iterdir()), [])
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
@@ -344,13 +407,19 @@ class DigitalConversionTests(unittest.TestCase):
         with (mock.patch.object(LiteParse, 'parse_batches', observed),
               mock.patch.object(pypdfium2.raw, 'FPDFAttachment_GetFile', side_effect=AssertionError('payload requested')) as payload,
               mock.patch('socket.create_connection', side_effect=AssertionError('network forbidden'))):
-            self.convert()
+            convert_pdf(self.source, output=self.root / 'converted')
         self.assertTrue(calls, 'page parser was not reached')
         self.assertFalse(payload.called)
-        for path in self.stage.rglob('*'):
+        output = self.root / 'converted'
+        for path in output.rglob('*'):
             if path.is_file():
                 self.assertNotIn(SENTINEL, path.read_bytes())
-        self.assertIn(b'ordinary page', (self.stage / 'document.md').read_bytes())
+                self.assertNotIn(NAME, path.read_bytes())
+        self.assertIn(b'ordinary page', (output / 'document.md').read_bytes())
+        report = json.loads((output / 'report.json').read_text())
+        self.assertEqual(report['schema_version'], 1)
+        self.assertNotIn('attachment_omitted', report['pages'][0]['issues'])
+        self.assertNotIn(b'attached file', (output / 'document.md').read_bytes())
 
     @unittest.skipUnless(CPU_AVAILABLE, 'CPU extra not installed')
     def test_ambiguous_repeated_margin_does_not_assign_a_section(self):

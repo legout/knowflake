@@ -91,6 +91,9 @@ ingest warns about it. Core needs neither this package nor `report.json`.
 ## What to expect
 
 - In the one long manual measured, most pages were `partial`.
+- A published conversion of a PDF with a reported attachment, such as many
+  electronic invoices, is always `partial`: the attachment is
+  [not opened](#conversion).
 - A table with merged or empty cells stays text.
 - Headings come only from the PDF's bookmarks.
 - OCR text is marked as such, can be wrong and never becomes a table row.
@@ -359,7 +362,7 @@ the error codes are:
 
 | Code | Meaning |
 | --- | --- |
-| `unsupported_input` | an attachment was reported, or that check could not complete |
+| `unsupported_input` | the check for attachments and file annotations could not complete |
 | `cpu_unavailable` | the `[cpu]` extra is missing or incomplete |
 | `ocr_unavailable` | RapidOCR's local models are missing or unusable |
 | `no_usable_content` | no page has usable text or requested image content |
@@ -449,9 +452,11 @@ original; it is created with your normal file permissions. `--images`
 authorizes only pictures of what the pages show, no other files. The CLI's own
 messages contain no paths or page text. In Python, the engines' log records can
 contain both: they are not printed by default, but reach any logging handlers
-your application configures. The cause of a `conversion_failed` goes to the
-`knowflake_convert` logger at DEBUG, so it appears only if you set up logging
-for that level; such a log can contain paths and document text.
+your application configures. When a `conversion_failed` reports a caught
+exception, the `knowflake_convert` logger writes one record at DEBUG, so it
+appears only if you set up logging for that level. It names the exception types and the code
+locations (file name, line, function), not the exception messages, so it quotes
+no document text and no paths of your files.
 
 **Intake into Knowflake.** Conversion never writes to a knowledge base.
 Install Core separately and pass it the original PDF, `document.md`,
@@ -476,19 +481,38 @@ environment:
 uv sync --locked --package knowflake-convert --python 3.12 --extra cpu
 ```
 
-**Attachments.** Before any other parser sees the
-snapshot, the conversion asks PDFium for the document's
-attachment count and every page's annotation subtypes. It refuses with
-`unsupported_input`, writing nothing, when PDFium reports an attachment or a
-`FileAttachment` annotation, or when either check cannot complete (including
-an unknown subtype). Passing means only that these checks reported no
-attachment, not that the file is attachment-free: a file referenced only
-through `/AF`, for example, passes. The converter never requests, follows,
-exports or reads text from attachments, but the parsers receive the whole
-original file and may read unreported embedded bytes internally. This is not
-a sanitizer or isolation boundary; do not use it where policy requires proof
-of attachment absence or forbids such internal reads. A report describes page
-coverage only and does not certify the input.
+**Attachments.** Before any other parser sees the snapshot, the conversion asks
+PDFium for the document's attachment count and every page's annotation subtypes.
+A PDF with a reported attachment, of the document or as a `FileAttachment`
+annotation, is converted page by page. The converter never requests, opens,
+exports or follows an attachment and never uses it as a source, also with
+`--images`. The result says that one exists: a notice and the issue
+`attachment_omitted` on page 1 for attachments of the document, and on the page
+that carries a file annotation. That page is `partial` (a failed page stays
+`failed`), so a published conversion with a reported attachment is always
+`partial`. A PDF without any usable page still ends with `no_usable_content`
+and writes nothing: the notice is not content. No name, type or size of the
+attached file is given. The icon of a file annotation is neither read by OCR nor
+shown in page or region images; other annotations render as before. While
+pdfplumber reads any PDF, the log records of it and of pdfminer are dropped,
+because they quote what they parse, attachment names among it. If a check cannot
+complete (including an unknown annotation subtype, or PDFium refusing to hide a
+file icon), conversion stops with `unsupported_input` and writes nothing.
+
+Limits:
+
+- The other parsers receive the whole original file, including files with a
+  reported attachment, and may read embedded bytes internally. The converter is
+  no sanitizer and no isolation boundary. Where a policy forbids that, do not
+  convert such files.
+- Do not use this mode where policy requires prior proof that a file has no
+  attachment.
+- The checks see what PDFium reports. A file referenced only through `/AF`
+  passes without a notice.
+- For an electronic invoice the attached XML can be the legally relevant part.
+  The reading copy holds only what the pages show.
+
+A report describes page coverage only and does not certify the input.
 
 **Visible image content.** RapidOCR reads the rendered
 image regions of a page, or the whole page when it has no native text. It
