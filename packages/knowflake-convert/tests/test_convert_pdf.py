@@ -307,15 +307,17 @@ class ConvertPdfTests(unittest.TestCase):
 
     def test_raised_examples_in_table_header_and_cell(self):
         cases = [('400', '1', '', '400[↑1]'), ('CV', '1', '', 'CV[↑1]'),
-                 ('DIR', '1, 2', '', 'DIR[↑1, 2]')]
+                 ('DIR', '1, 2', '', 'DIR[↑1, 2]'), ('100/', '1', '80 kHz', '100/[↑1]80 kHz'),
+                 ('m', '2', '', 'm[↑2]'), ('Power 10', '-4', '', 'Power 10[↑-4]')]
         for before, raised, after, expected in cases:
             with self.subTest(example=expected):
                 self.output = self.root / f'grid-example-{cases.index((before, raised, after, expected))}'
-                content = bold_table(GOOD, 350).replace(
-                    line('Value', 75, 339, 8).replace('/F1', '/F2'),
-                    raised_line('V' + before, raised, after, x=75, y=339, size=8, rise=1.4).replace('/F1', '/F2'))
-                content = content.replace(line('-5', 75, 323, 8),
-                                          raised_line(before, raised, after, x=75, y=323, size=8, rise=1.4))
+                content = bold_table(GOOD, 350, xs=(15, 55, 155, 190)).replace(
+                    line('Value', 60, 339, 8).replace('/F1', '/F2'),
+                    raised_line('V ' + before, raised, after + ' label', x=60, y=339, size=8, rise=1.28)
+                    .replace('/F1', '/F2'))
+                content = content.replace(line('-5', 60, 323, 8),
+                                          raised_line(before, raised, after, x=60, y=323, size=8, rise=1.28))
                 self.source.write_bytes(bold_pdf(content))
                 report = self.convert()
                 document = (self.output / 'document.md').read_text(encoding='utf-8')
@@ -327,7 +329,7 @@ class ConvertPdfTests(unittest.TestCase):
                 with self.subTest(surface='markdown'):
                     self.assertEqual(document.count(expected.replace('[', r'\[').replace(']', r'\]')), 2)
                 with self.subTest(surface='csv header'):
-                    self.assertEqual(rows[0][1], 'V' + expected)
+                    self.assertEqual(rows[0][1], 'V ' + expected + ' label')
                 with self.subTest(surface='csv cell'):
                     self.assertEqual(rows[1][1], expected)
 
