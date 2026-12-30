@@ -38,6 +38,7 @@ Planning contract v1, installed revision unknown. Existing [vocabulary](../../CO
 | 6d | Use drawn tables on real page sizes and release decoded pages | Deep | 6c | C3–C4 |
 | 6e | Keep each table that is clear on its own | Deep | 6d | R5-A–F, C4 |
 | 6f | Remove the second opinion ([#97](https://github.com/legout/knowflake/issues/97)) | Deep | 6e | R6 |
+| 6g | Show raised digits as raised ([#114](https://github.com/legout/knowflake/issues/114)) | Deep | 6f | R7-A–F |
 | 7 | Verify the integrated wheels, Core handoff and long manual | Deep, verifier only | 1–6, 6a–6e | C1–C6, 1–6 as amended by R2/R3/R4/R5 |
 
 One writer at a time. Steps 1–6: independent tester red → builder green → fresh review → installed-wheel verification, one branch and PR each. Start from the accepted integration of the previous step; no public incomplete `convert` mode. Module-level operations in steps 2–5 are real inputs to step 6, not test-only switches or additional public formats. Use existing tests and synthetic fixture builders where they cover the scenario. Recheck only affected behavior; record reviewed and verified SHAs. Paths relative to `packages/knowflake-convert/` unless stated otherwise.
@@ -100,6 +101,10 @@ Drive a multi-page fixture with easy pages and a late conflict, using independen
 ## 6f. Remove the second opinion — approved R6 delta
 
 [#97](https://github.com/legout/knowflake/issues/97), [Spec R6](../specs/2026-12-26-0006-r6-no-second-opinion.md). `reads_as` moves to `conversion.py`, `review.py` and its tests go, and the `cpu` extra keeps four engines. A page whose structure cannot be verified is written in native order with its notice, as the fallback already did. The full M03 run without layout or table models, with real OCR, passed on the merged candidate.
+
+## 6g. Show raised digits as raised — approved R7 delta
+
+[#114](https://github.com/legout/knowflake/issues/114), [Spec R7](../specs/2026-12-30-0006-r7-raised-digits.md). `src/knowflake_convert/raised.py` finds the runs from the native character positions; `conversion.py` adds the marks only where a piece is written. Independent red tests are in `tests/test_convert_pdf.py`. The whole-document comparison (R7-C to R7-E) is a merge condition; R7-F is checked on the installed wheels.
 
 ## 7. Verify the integrated wheels, Core handoff and long manual
 
