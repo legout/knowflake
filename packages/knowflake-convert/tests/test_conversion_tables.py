@@ -291,7 +291,9 @@ class TableConversionTests(unittest.TestCase):
                                     if block['method'] == 'generated' and block['kind'] == 'notice')
                 self.assertIn(b'a table\'s cell structure is unresolved; its text is not given as a table or rows',
                               notices)
-                self.assertIn(b'layout structure is unresolved; text follows native order', notices)
+                self.assertIn(b'the reading order could not be verified; '
+                              b'text outside verified tables follows the order '
+                              b'stored in the PDF, which can differ from the printed order', notices)
                 # a line that starts with "-" or "+" is escaped so that it cannot open a list item
                 self.assertTrue(set(native) <= set(document.decode('utf-8').replace('\\', '').split()),
                                 sorted(set(native)))

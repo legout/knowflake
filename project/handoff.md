@@ -113,7 +113,7 @@ Related research: [Hermes grounded citations](research/2026-12-17-hermes-grounde
 
 ## Resume here
 
-State on 2026-12-30, `main` at `9180b8947a044952f5ef9fd7dfc3e239a3b32eb9`.
+State on 2026-12-30, `main` at `7be242280d386f5c6566ea05f390f7c6bed0b1a1`.
 
 | Plan | State |
 | --- | --- |
@@ -125,7 +125,7 @@ State on 2026-12-30, `main` at `9180b8947a044952f5ef9fd7dfc3e239a3b32eb9`.
 
 **Raised digits (2026-12-30).** 0.1.0 writes a raised note digit directly after the word or number before it, so 400 with note 1 reads `4001`. The owner approved [Spec R7](specs/2026-12-30-0006-r7-raised-digits.md); [#114](https://github.com/legout/knowflake/issues/114) implemented it (Plan 0006 step 6g), merged as [PR #121](https://github.com/legout/knowflake/pull/121). Released in 0.1.1 ([#124](https://github.com/legout/knowflake/issues/124)).
 
-**Attachments (2026-12-30).** 0.1.0 refuses a PDF with a reported attachment, which stops electronic invoices. The owner approved [Spec R8](specs/2026-12-30-0006-r8-attachments.md); [#117](https://github.com/legout/knowflake/issues/117) implements it (Plan 0006 step 6h): the pages are converted, the attachment is not opened and the result is `partial`. [PR #127](https://github.com/legout/knowflake/pull/127) is open and not part of 0.1.1. Not yet checked: Core intake on the installed wheels. Merge and release are the owner's.
+**Attachments (2026-12-30).** 0.1.0 refuses a PDF with a reported attachment, which stops electronic invoices. The owner approved [Spec R8](specs/2026-12-30-0006-r8-attachments.md); [#117](https://github.com/legout/knowflake/issues/117) implements it (Plan 0006 step 6h): the pages are converted, the attachment is not opened and the result is `partial`. [PR #127](https://github.com/legout/knowflake/pull/127) is merged (`7be2422`), its installed-wheel check accepted. Not released.
 
 **Released.** `knowflake` 0.3.0 on 2026-12-23. `knowflake-convert` 0.1.0 on 2026-12-29 ([#106](https://github.com/legout/knowflake/issues/106), [PyPI](https://pypi.org/project/knowflake-convert/0.1.0/), tag `convert-v0.1.0`), 0.1.1 on 2026-12-30 ([#124](https://github.com/legout/knowflake/issues/124), [PyPI](https://pypi.org/project/knowflake-convert/0.1.1/), tag `convert-v0.1.1`).
 
@@ -150,7 +150,7 @@ State on 2026-12-30, `main` at `9180b8947a044952f5ef9fd7dfc3e239a3b32eb9`.
 7. Measurements of 2026-12-29, both closed without a change: [#110](https://github.com/legout/knowflake/issues/110) (drawn tables that only the text parser disputes, note in [PR #113](https://github.com/legout/knowflake/pull/113)) and [#111](https://github.com/legout/knowflake/issues/111) (faster text recognition, note in [PR #115](https://github.com/legout/knowflake/pull/115)).
 8. [#114](https://github.com/legout/knowflake/issues/114) (done): raised digits, merged as [PR #121](https://github.com/legout/knowflake/pull/121).
 9. Measurements of 2026-12-30, owner decisions the same day. [#118](https://github.com/legout/knowflake/issues/118) (closed, note in [PR #122](https://github.com/legout/knowflake/pull/122)): the notice, its codes and `partial` stay; the owner approved a clearer wording, [#129](https://github.com/legout/knowflake/issues/129). [#120](https://github.com/legout/knowflake/issues/120) (closed, note in [PR #123](https://github.com/legout/knowflake/pull/123)): no headings without bookmarks.
-10. **Next:** [#117](https://github.com/legout/knowflake/issues/117) (PDFs with an attachment, Spec 0006 R8 [approved](https://github.com/legout/knowflake/issues/117#issuecomment-8223564379)) is in [PR #127](https://github.com/legout/knowflake/pull/127): the installed-wheel check is open, and it is not part of 0.1.1. [#119](https://github.com/legout/knowflake/issues/119) (drawn tables that only LiteParse disputes) is closed: its note is merged and Spec 0006 R5 stays unchanged. After #117: the notice wording [#129](https://github.com/legout/knowflake/issues/129) and the measurement [#128](https://github.com/legout/knowflake/issues/128) (names split at a line end in table cells).
+10. [#117](https://github.com/legout/knowflake/issues/117) (done): PDFs with an attachment, merged as [PR #127](https://github.com/legout/knowflake/pull/127), installed check accepted, not released. [#119](https://github.com/legout/knowflake/issues/119) (drawn tables that only LiteParse disputes) is closed: its note is merged and Spec 0006 R5 stays unchanged. **Next:** the notice wording [#129](https://github.com/legout/knowflake/issues/129) is in progress; the measurement [#128](https://github.com/legout/knowflake/issues/128) (names split at a line end in table cells) is running.
 11. Not authorized: [#104](https://github.com/legout/knowflake/issues/104) (filed).
 
 Anything further, including steps 4–6 of the [order of work](#order-of-work), needs its own approval.

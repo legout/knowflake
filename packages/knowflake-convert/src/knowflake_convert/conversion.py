@@ -425,7 +425,9 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
         structure = None  # which reading is right is unknown: such a page is written in native order
     if structure is None:
         issues.add("structure_unresolved")
-        blocks.append(writer.block(_notice(number, "layout structure is unresolved; text follows native order"),
+        blocks.append(writer.block(_notice(number, "the reading order could not be verified; text outside verified "
+                                           "tables follows the order stored in the PDF, which can differ from the "
+                                           "printed order"),
                                    number, "notice", "generated"))
         kept = [t for t in tables if t["stretch"]]  # each replaces its own text and is one piece in the order check
         inside = {s["byte_range"][0]: t for t in kept for s in _native_spans(native, *t["stretch"])}

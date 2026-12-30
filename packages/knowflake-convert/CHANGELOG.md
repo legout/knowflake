@@ -7,6 +7,11 @@ only when its matching `convert-v<version>` Git tag exists.
 
 ### Changed
 
+- The notice on a page whose reading order is unverified now reads "the reading
+  order could not be verified; text outside verified tables follows the order
+  stored in the PDF, which can differ from the printed order". Only new
+  conversions carry this text; existing output is not changed. The affected
+  pages, the issue `structure_unresolved` and the status `partial` are the same.
 - `convert` no longer refuses a PDF with a reported attachment, for example an
   electronic invoice with embedded XML. It converts the pages and never opens
   the attachment. The affected page gets the issue `attachment_omitted` and a
