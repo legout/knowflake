@@ -6,6 +6,7 @@ import ctypes
 import dataclasses
 import errno
 import hashlib
+import importlib
 import io
 import itertools
 import json
@@ -195,14 +196,31 @@ class ConvertPdfTests(unittest.TestCase):
             native = [page.text.encode('utf-8') if page.text else b'' for page in extraction]
         for number, page in enumerate(report['pages']):
             for block in page['blocks']:
-                self.assertTrue(document[slice(*block['byte_range'])].decode('utf-8'))
-                for span in block['native_byte_ranges'] or []:
-                    self.assertTrue(native[number][slice(*span)].decode('utf-8'))
+                start, end = block['byte_range']
+                self.assertTrue(0 <= start < end <= len(document))
+                self.assertTrue(document[start:end].decode('utf-8'))
+                for start, end in block['native_byte_ranges'] or []:
+                    self.assertTrue(0 <= start < end <= len(native[number]))
+                    self.assertTrue(native[number][start:end].decode('utf-8'))
         for item in mapping['items']:
             if item['kind'] == 'text':
-                self.assertTrue(document[slice(*item['byte_range'])].decode('utf-8'))
+                start, end = item['byte_range']
+                self.assertTrue(0 <= start < end <= len(document))
+                self.assertTrue(document[start:end].decode('utf-8'))
         for asset in report['assets']:
             self.assertEqual(hashlib.sha256((self.output / asset['path']).read_bytes()).hexdigest(), asset['sha256'])
+
+    def assert_table_native_ranges(self, report, rows):
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            native = next(extraction).text.encode('utf-8')
+        ranges, pos = [], 0
+        for row in rows:
+            for value in row:
+                start = native.index(value.encode('utf-8'), pos)
+                pos = start + len(value.encode('utf-8'))
+                ranges.append([start, pos])
+        table, = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'table']
+        self.assertEqual(table['native_byte_ranges'], ranges)
 
     @contextlib.contextmanager
     def offline(self):
@@ -227,7 +245,7 @@ class ConvertPdfTests(unittest.TestCase):
             yield
 
     def test_raised_digit_fuses_in_native_text_and_is_marked_on_accepted_page(self):
-        from liteparse import LiteParse
+        LiteParse = importlib.import_module('liteparse').LiteParse
 
         self.source.write_bytes(make_pdf([raised_line('400', '1')]))
         with knowflake_convert.extract_pdf(self.source, characters=True) as extraction:
@@ -337,13 +355,26 @@ class ConvertPdfTests(unittest.TestCase):
                 document = (self.output / 'document.md').read_bytes()
                 mapping = json.loads((self.output / 'mapping.json').read_text(encoding='utf-8'))
                 self.assertEqual(len([item for item in mapping['items'] if item['kind'] == 'table']), 1)
-                self.assertEqual(report['pages'][0]['status'], 'partial' if fallback else 'text')
+                page = report['pages'][0]
+                self.assertEqual((page['status'], page['issues']),
+                                 ('partial', ['structure_unresolved']) if fallback else ('text', []))
+                expected_rows = [['Code1', 'Value', 'Remark'], ['4001', '-5', 'cafØ, tea'],
+                                 ['002', '+8', 'say "hi"']]
+                self.assert_table_native_ranges(report, expected_rows)
+                notice = ('*Conversion notice (PDF page 1): layout structure is unresolved; '
+                          'text follows native order.*\n\n') if fallback else ''
+                self.assertEqual(document.decode('utf-8').replace(r'\[↑', '').replace(r'\]', ''),
+                                 '<!-- pdf_page: 1 -->\n\n' + notice + 'Before table\n\n'
+                                 '| Code1 | Value | Remark |\n| --- | --- | --- |\n| 4001 | -5 | cafØ, tea |\n'
+                                 '| 002 | +8 | say "hi" |\n\nAfter table\n\n')
                 with self.subTest(surface='markdown header'):
                     self.assertIn(r'Code\[↑1\]'.encode(), document)
                 with self.subTest(surface='markdown cell'):
                     self.assertIn(r'400\[↑1\]'.encode(), document)
                 with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
                     rows = list(csv.reader(f))
+                self.assertEqual([[cell.replace('[↑', '').replace(']', '') for cell in row] for row in rows],
+                                 expected_rows)
                 with self.subTest(surface='csv header'):
                     self.assertEqual(rows[0][0], 'Code[↑1]')
                 with self.subTest(surface='csv cell'):
@@ -375,16 +406,7 @@ class ConvertPdfTests(unittest.TestCase):
                 expected_plain = [['Code', 'V ' + before + raised + after + ' label', 'Remark'],
                                   ['001', before + raised + after, 'tea'], ['002', '+8', 'milk']]
                 self.assertEqual(plain, expected_plain)
-                with knowflake_convert.extract_pdf(self.source) as extraction:
-                    native = next(extraction).text.encode('utf-8')
-                expected_ranges, pos = [], 0
-                for row in expected_plain:
-                    for value in row:
-                        start = native.index(value.encode('utf-8'), pos)
-                        pos = start + len(value.encode('utf-8'))
-                        expected_ranges.append([start, pos])
-                table, = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'table']
-                self.assertEqual(table['native_byte_ranges'], expected_ranges)
+                self.assert_table_native_ranges(report, expected_plain)
                 self.assertEqual(document.replace(r'\[↑', '').replace(r'\]', ''),
                                  '<!-- pdf_page: 1 -->\n\n| Code | V ' + before + raised + after +
                                  ' label | Remark |\n| --- | --- | --- |\n| 001 | ' + before + raised + after +
@@ -403,32 +425,59 @@ class ConvertPdfTests(unittest.TestCase):
         report = self.convert_raised()
         self.assert_conversion_ranges(report)
         document = (self.output / 'document.md').read_bytes()
-        self.assertIn(r'CV\[↑1\]'.encode(), document)
-        self.assertIn(r'400\[↑1\]'.encode(), document)
-        self.assertIn(b'CV1', document)
-        self.assertEqual(sum(block['kind'] == 'notice' for block in report['pages'][0]['blocks']), 0)
+        self.assert_accepted(report['pages'][0])
+        text_blocks = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'text']
+        prefix = len(b'CV1 and')
+        value_start = len(b'CV1 and ')
+        self.assertEqual([block['native_byte_ranges'] for block in text_blocks],
+                         [[[0, prefix]], [[value_start, value_start + len('4001')]], None])
+        self.assertEqual(document.decode('utf-8'),
+                         '<!-- pdf_page: 1 -->\n\nCV\\[↑1\\] and\n\n400\\[↑1\\]\n\nCV1\n\n')
 
     def test_raised_digit_with_uncertain_written_place_gets_one_notice(self):
-        self.source.write_bytes(make_pdf([raised_line('CV', '1', y=160) + ' ' + line('ABC', 20, 120, 12)]))
+        # The lower, plain occurrence is stored first; visual order is the reverse.
+        self.source.write_bytes(make_pdf([line('CV1', 20, 120, 12) + ' ' + raised_line('CV', '1', y=160)]))
+        with knowflake_convert.extract_pdf(self.source, characters=True) as extraction:
+            native = next(extraction)
+        self.assertEqual(native.text, 'CV1\r\nCV1')
+        self.assertLess(native.characters[2]['box'][1], native.characters[7]['box'][1])
+        first = native.characters[2]['box']
+        second = native.characters[7]['box']
+        neighbor = native.characters[6]['box']
+        height = neighbor[3] - neighbor[1]
+        self.assertLess(second[3] - second[1], .85 * (first[3] - first[1]))
+        self.assertTrue(.15 <= (second[1] - neighbor[1]) / height <= .70)
 
-        def swap_readings(pages):
+        def mismatch_width(pages):
             page, = pages
-            self.assertEqual([item.text for item in page.text_items], ['CV1', 'ABC'])
-            self.assertEqual([block.text for block in page.blocks], ['CV1', 'ABC'])
-            items = [dataclasses.replace(item, text=text) for item, text in zip(page.text_items, ['ABC', 'CV1'], strict=True)]
-            blocks = [dataclasses.replace(block, text=text) for block, text in zip(page.blocks, ['ABC', 'CV1'], strict=True)]
-            return [dataclasses.replace(page, text_items=items, blocks=blocks)]
+            self.assertEqual([item.text for item in page.text_items], ['CV1', 'CV1'])
+            self.assertEqual([block.text for block in page.blocks], ['CV1', 'CV1'])
+            return [dataclasses.replace(page, width=page.width + .1)]
 
-        with self.transform_first_pass(swap_readings):
-            report = self.convert_raised()
-        self.assert_conversion_ranges(report)
-        page = report['pages'][0]
-        document = (self.output / 'document.md').read_bytes()
-        self.assertNotIn('↑'.encode(), document)
-        self.assertIn(b'CV1', document)
-        self.assertEqual((page['status'], page['issues']), ('partial', ['raised_digits_unmarked']))
-        notices = [block for block in page['blocks'] if block['kind'] == 'notice']
-        self.assertEqual(len(notices), 1)
+        for uncertain in (False, True):
+            with self.subTest(uncertain=uncertain):
+                self.output = self.root / f'uncertain-{uncertain}'
+                with self.transform_first_pass(mismatch_width) if uncertain else contextlib.nullcontext():
+                    report = self.convert_raised()
+                self.assert_conversion_ranges(report)
+                page = report['pages'][0]
+                document = (self.output / 'document.md').read_bytes()
+                self.assertEqual([block['native_byte_ranges'] for block in page['blocks'] if block['kind'] == 'text'],
+                                 [None, None])
+                if uncertain:
+                    self.assertNotIn('↑'.encode(), document)
+                    text_blocks = [document[slice(*block['byte_range'])] for block in page['blocks']
+                                   if block['kind'] == 'text']
+                    self.assertEqual(text_blocks, [b'CV1', b'CV1'])
+                    with self.subTest(check='status'):
+                        self.assertEqual((page['status'], page['issues']), ('partial', ['raised_digits_unmarked']))
+                    with self.subTest(check='notice'):
+                        notices = [block for block in page['blocks'] if block['kind'] == 'notice']
+                        self.assertEqual(len(notices), 1)
+                        self.assertEqual((notices[0]['method'], notices[0]['native_byte_ranges']), ('generated', None))
+                else:
+                    self.assert_accepted(page)
+                    self.assertEqual(document.decode('utf-8'), '<!-- pdf_page: 1 -->\n\nCV\\[↑1\\]\n\nCV1\n\n')
 
     def test_raised_digit_exclusions_and_plain_control(self):
         cases = [('space', raised_line('x ', '1'), 'x 1'),
@@ -448,6 +497,12 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertIn(expected, document.replace('\n', ''))
                 self.assertNotIn('↑', document)
                 self.assertNotIn('raised_digits_unmarked', report['pages'][0]['issues'])
+                if name != 'star':
+                    self.assert_accepted(report['pages'][0])
+                    self.assertEqual(document, '<!-- pdf_page: 1 -->\n\n' + expected + '\n\n')
+                    text_blocks = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'text']
+                    self.assertEqual([block['native_byte_ranges'] for block in text_blocks],
+                                     [[[0, len(expected.encode('utf-8'))]]])
         self.output = self.root / 'control-ocr'
         self.source.write_bytes(scanned_pdf(raster()))
         with mock.patch.object(RapidOCR, '__call__', controlled_lines(['4001'])):
@@ -460,16 +515,23 @@ class ConvertPdfTests(unittest.TestCase):
 
     def test_raised_mark_line_end_and_line_end_hyphen(self):
         cases = [('end', raised_line('CV', '1', y=160) + ' ' + line('next words', 20, 148),
-                  r'CV\[↑1\]'),
+                  '<!-- pdf_page: 1 -->\n\nCV\\[↑1\\]\nnext words\n\n'),
                  ('hyphen', raised_line('CV', '1', '-', y=160) + ' ' + line('continued', 20, 148),
-                  r'CV\[↑1\]-')]
+                  '<!-- pdf_page: 1 -->\n\n*Conversion notice (PDF page 1): layout structure is unresolved; '
+                  'text follows native order.*\n\nCV\\[↑1\\]-\ncontinued\n\n')]
         for name, content, expected in cases:
             with self.subTest(case=name):
                 self.output = self.root / f'line-{name}'
                 self.source.write_bytes(make_pdf([content]))
                 report = self.convert_raised()
                 self.assert_conversion_ranges(report)
-                self.assertIn(expected, (self.output / 'document.md').read_text(encoding='utf-8'))
+                page = report['pages'][0]
+                self.assertEqual((page['status'], page['issues']),
+                                 ('text', []) if name == 'end' else ('partial', ['structure_unresolved']))
+                ranges = [block['native_byte_ranges'] for block in page['blocks'] if block['kind'] == 'text']
+                first, second = len('CV1'), len('next words')
+                self.assertEqual(ranges, [[[0, first], [first + 2, first + 2 + second]]] if name == 'end' else [None])
+                self.assertEqual((self.output / 'document.md').read_text(encoding='utf-8'), expected)
 
     def test_private_use_characters_are_kept_and_counted_in_one_notice_per_page(self):
         title = ''.join(f'\\{byte:03o}' for byte in '\ufeffSetup \ue000'.encode('utf-16-be'))
