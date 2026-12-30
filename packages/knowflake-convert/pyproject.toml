@@ -1,6 +1,6 @@
 [project]
 name = "knowflake-convert"
-version = "0.1.0"
+version = "0.1.1"
 description = "Convert local PDFs offline to Markdown reading copies for Knowflake, with page accounting"
 requires-python = ">=3.12"
 license = "MIT"
