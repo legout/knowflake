@@ -6,6 +6,8 @@
 
 ## C1 · What the converter checks
 
+**Amended 2026-12-30:** [R8](./2026-12-30-0006-r8-attachments.md) replaces the refusal of reported attachments below: such a PDF is converted and is `partial`. The checks, and the refusal when one cannot complete, remain.
+
 After opening the single local snapshot with PDFium, check its document attachment count and enumerate annotation subtypes on every physical page. Complete these checks before passing the snapshot to any other parser, including LiteParse. Stop early on either of the following:
 
 - PDFium reports an attachment or a `FileAttachment` annotation, even on the last page.
@@ -22,6 +24,8 @@ Downstream parsers may receive the entire original snapshot, including unreporte
 No new reader, dependency, option, output field or Core change. R1's offline, privacy, single-snapshot, bounded-retention and publication rules still apply. In particular, bookmark corroboration must release decoded character details per page or bounded batch. Only compact evidence such as target matches, conflict flags and margin counts may persist across batches.
 
 ## Independent acceptance for #46
+
+**Amended 2026-12-30:** in example 1, [R8](./2026-12-30-0006-r8-attachments.md) replaces the expected refusal for a reported attachment. The expectation for a check that fails remains.
 
 1. With an embedded-files name-tree entry or only a `FileAttachment` annotation on a later page, observe `unsupported_input`, no downstream parser call, no attachment-content API call and no staged files. Expect the same on an observable failure of either check, including an unknown annotation subtype.
 2. A clean digital page saying `PDF /ObjStm marker` converts and retains the literal wording. A harmless non-file annotation does not cause rejection.

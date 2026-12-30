@@ -1,5 +1,7 @@
 # 0006 · Local CPU PDF conversion — implementation plan
 
+> **Status 2026-12-30:** Step 6h ([#117](https://github.com/legout/knowflake/issues/117)) implements the approved [Spec R8](../specs/2026-12-30-0006-r8-attachments.md). Its Core intake check is still open; merge and release are the owner's.
+
 > **Status 2026-12-28:** [#92](https://github.com/legout/knowflake/issues/92) (font-character notice) is done. [#97](https://github.com/legout/knowflake/issues/97) merged as [PR #102](https://github.com/legout/knowflake/pull/102); its full M03 run passed (46 min, 1.51 GB peak, 782 headings, 288 tables, 1,376 `partial` pages). [#98](https://github.com/legout/knowflake/issues/98) closed with stop. `knowflake-convert` 0.1.0 released 2026-12-29 ([#106](https://github.com/legout/knowflake/issues/106)). Next, measurements only: [#110](https://github.com/legout/knowflake/issues/110), then [#111](https://github.com/legout/knowflake/issues/111).
 
 > **Status 2026-12-28 (before the merge):** [#97](https://github.com/legout/knowflake/issues/97) implements [Spec R6](../specs/2026-12-26-0006-r6-no-second-opinion.md): the Docling second opinion is removed. Step 3, step 6a and every mention of Docling, its weights or a review below are history. The full M03 run on the merged candidate is still open; merge is the owner's.
@@ -105,6 +107,10 @@ Drive a multi-page fixture with easy pages and a late conflict, using independen
 ## 6g. Show raised digits as raised — approved R7 delta
 
 [#114](https://github.com/legout/knowflake/issues/114), [Spec R7](../specs/2026-12-30-0006-r7-raised-digits.md). `src/knowflake_convert/raised.py` finds the runs from the native character positions; `conversion.py` adds the marks only where a piece is written. Independent red tests are in `tests/test_convert_pdf.py`. The whole-document comparison (R7-C to R7-E) is a merge condition; R7-F is checked on the installed wheels.
+
+## 6h. Convert the pages of a PDF with an attachment — approved R8 delta
+
+[#117](https://github.com/legout/knowflake/issues/117), [Spec R8](../specs/2026-12-30-0006-r8-attachments.md). The preflight in `src/knowflake_convert/conversion.py` counts reported attachments per page instead of refusing; each affected page gets `attachment_omitted`, its notice and `partial`. Independent red tests are in `tests/test_conversion.py`, `tests/test_convert_pdf.py` and `tests/test_convert_cli.py`. The Core intake of a converted invoice (R8-F) is checked on the installed wheels.
 
 ## 7. Verify the integrated wheels, Core handoff and long manual
 

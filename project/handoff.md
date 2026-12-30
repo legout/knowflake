@@ -125,6 +125,8 @@ State on 2026-12-29, `main` at `2abda1647016de5a316a5f83a4841f58bbbd9f34`.
 
 **Raised digits (2026-12-30).** 0.1.0 writes a raised note digit directly after the word or number before it, so 400 with note 1 reads `4001`. The owner approved [Spec R7](specs/2026-12-30-0006-r7-raised-digits.md); [#114](https://github.com/legout/knowflake/issues/114) implements it (Plan 0006 step 6g). Merge and release 0.1.1 are the owner's.
 
+**Attachments (2026-12-30).** 0.1.0 refuses a PDF with a reported attachment, which stops electronic invoices. The owner approved [Spec R8](specs/2026-12-30-0006-r8-attachments.md); [#117](https://github.com/legout/knowflake/issues/117) implements it (Plan 0006 step 6h): the pages are converted, the attachment is not opened and the result is `partial`. Not yet checked: Core intake on the installed wheels. Merge and release are the owner's.
+
 **Released.** `knowflake` 0.3.0 on 2026-12-23. `knowflake-convert` 0.1.0 on 2026-12-29 ([#106](https://github.com/legout/knowflake/issues/106), [PyPI](https://pypi.org/project/knowflake-convert/0.1.0/), tag `convert-v0.1.0`).
 
 **Verified since:** 0.3.0 against a real S3 provider, Cloudflare R2 ([#83](https://github.com/legout/knowflake/issues/83)). Total request counts were not measured.

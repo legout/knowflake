@@ -91,6 +91,8 @@ ingest warns about it. Core needs neither this package nor `report.json`.
 ## What to expect
 
 - In the one long manual measured, most pages were `partial`.
+- A PDF with an attachment, such as many electronic invoices, is always
+  `partial`: the attachment is [not opened](#conversion).
 - A table with merged or empty cells stays text.
 - Headings come only from the PDF's bookmarks.
 - OCR text is marked as such, can be wrong and never becomes a table row.
@@ -359,7 +361,7 @@ the error codes are:
 
 | Code | Meaning |
 | --- | --- |
-| `unsupported_input` | an attachment was reported, or that check could not complete |
+| `unsupported_input` | the check for attachments and file annotations could not complete |
 | `cpu_unavailable` | the `[cpu]` extra is missing or incomplete |
 | `ocr_unavailable` | RapidOCR's local models are missing or unusable |
 | `no_usable_content` | no page has usable text or requested image content |
@@ -476,19 +478,31 @@ environment:
 uv sync --locked --package knowflake-convert --python 3.12 --extra cpu
 ```
 
-**Attachments.** Before any other parser sees the
-snapshot, the conversion asks PDFium for the document's
-attachment count and every page's annotation subtypes. It refuses with
-`unsupported_input`, writing nothing, when PDFium reports an attachment or a
-`FileAttachment` annotation, or when either check cannot complete (including
-an unknown subtype). Passing means only that these checks reported no
-attachment, not that the file is attachment-free: a file referenced only
-through `/AF`, for example, passes. The converter never requests, follows,
-exports or reads text from attachments, but the parsers receive the whole
-original file and may read unreported embedded bytes internally. This is not
-a sanitizer or isolation boundary; do not use it where policy requires proof
-of attachment absence or forbids such internal reads. A report describes page
-coverage only and does not certify the input.
+**Attachments.** Before any other parser sees the snapshot, the conversion asks
+PDFium for the document's attachment count and every page's annotation subtypes.
+A PDF with a reported attachment, of the document or as a `FileAttachment`
+annotation, is converted page by page. The converter never requests, opens,
+exports or follows an attachment and never uses it as a source, also with
+`--images`. The result says that one exists: a notice and the issue
+`attachment_omitted` on page 1 for attachments of the document, and on the page
+that carries a file annotation. That page is `partial` (a failed page stays
+`failed`), so the conversion is always `partial`. No name, type or size of the
+attached file is given. If a check cannot complete (including an unknown
+annotation subtype), conversion stops with `unsupported_input` and writes
+nothing.
+
+Limits:
+
+- The other parsers receive the whole original file, including files with a
+  reported attachment, and may read embedded bytes internally. The converter is
+  no sanitizer and no isolation boundary. Where a policy forbids that, do not
+  convert such files.
+- The checks see what PDFium reports. A file referenced only through `/AF`
+  passes without a notice.
+- For an electronic invoice the attached XML can be the legally relevant part.
+  The reading copy holds only what the pages show.
+
+A report describes page coverage only and does not certify the input.
 
 **Visible image content.** RapidOCR reads the rendered
 image regions of a page, or the whole page when it has no native text. It

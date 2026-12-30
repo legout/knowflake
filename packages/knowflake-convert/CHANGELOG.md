@@ -5,6 +5,15 @@ only when its matching `convert-v<version>` Git tag exists.
 
 ## Unreleased
 
+### Changed
+
+- `convert` no longer refuses a PDF with a reported attachment, for example an
+  electronic invoice with embedded XML. It converts the pages and never opens
+  the attachment. The affected page gets the issue `attachment_omitted` and a
+  notice and is `partial`, so such a conversion is always `partial` (exit 1).
+  `unsupported_input` now means only that the check could not complete. The
+  other parsers receive the whole file and may read embedded bytes internally.
+
 ### Fixed
 
 - Digits that the PDF prints raised are now shown as raised in the reading copy
