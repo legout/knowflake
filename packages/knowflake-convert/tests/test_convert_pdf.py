@@ -68,6 +68,13 @@ def bold_table(rows, top, xs=(15, 70, 120, 190)):
     return ' '.join(rules + cells)
 
 
+def raised_line(before, raised, after='', x=20, y=160, size=12, rise=2):
+    """One text object, with a smaller raised run and no artificial inter-character gap."""
+    return (f'BT /F1 {size} Tf {x} {y} Td ({before}) Tj '
+            f'/F1 {size * .75} Tf {rise} Ts ({raised}) Tj '
+            f'0 Ts /F1 {size} Tf ({after}) Tj ET')
+
+
 def lined_table(rows, top, across=True, down=False, xs=(15, 60, 100, 190)):
     """A table whose cells may hold several lines, the header's standing on its lower edge."""
     ys, cells = [top], []
@@ -191,6 +198,27 @@ class ConvertPdfTests(unittest.TestCase):
 
         with mock.patch.object(LiteParse, 'parse_batches', wrapped):
             yield
+
+    def test_raised_digit_fuses_in_native_text_and_is_marked_on_accepted_page(self):
+        from liteparse import LiteParse
+
+        self.source.write_bytes(make_pdf([raised_line('400', '1')]))
+        with knowflake_convert.extract_pdf(self.source, characters=True) as extraction:
+            native = next(extraction)
+        self.assertEqual(native.text, '4001')
+        boxes = [char['box'] for char in native.characters]
+        height = boxes[2][3] - boxes[2][1]
+        self.assertTrue(.35 <= (boxes[3][3] - boxes[3][1]) / height <= .85)
+        self.assertLessEqual(abs(boxes[3][0] - boxes[2][2]), .1)
+        parser = LiteParse(ocr_enabled=False, quiet=True, extract_blocks=True, normalize_punctuation=False,
+                           keep_headers_footers=True, preserve_very_small_text=True)
+        parsed = next(p for batch in parser.parse_batches(self.source.read_bytes(), batch_size=16)
+                      for p in batch.result.pages)
+        self.assertEqual([block.text for block in parsed.blocks], ['4001'])
+        report = self.convert()
+        self.assert_accepted(report['pages'][0])
+        document = (self.output / 'document.md').read_bytes()
+        self.assertIn(r'400\[↑1\]'.encode(), document)
 
     def test_private_use_characters_are_kept_and_counted_in_one_notice_per_page(self):
         title = ''.join(f'\\{byte:03o}' for byte in '\ufeffSetup \ue000'.encode('utf-16-be'))
