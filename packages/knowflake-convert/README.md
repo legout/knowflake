@@ -98,8 +98,8 @@ ingest warns about it. Core needs neither this package nor `report.json`.
 - Headings come only from the PDF's bookmarks.
 - OCR text is marked as such, can be wrong and never becomes a table row.
 
-One full conversion of one manual was measured, with `--images`: 1,456 pages
-took 46 minutes on four aarch64 cores shared with other work, with a peak of
+One full conversion of one manual was measured for 0.1.0, with `--images`:
+1,456 pages took 46 minutes on four aarch64 cores shared with other work, with a peak of
 1,470,192 KiB (1.51 GB) memory. It gave 782 headings and 288 tables, and 1,376
 pages were `partial`. This is one observation, not a throughput promise. The
 [changelog](https://github.com/legout/knowflake/blob/main/packages/knowflake-convert/CHANGELOG.md)

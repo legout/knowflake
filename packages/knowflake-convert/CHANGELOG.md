@@ -3,30 +3,48 @@
 Notable changes to the `knowflake-convert` package. A version is released
 only when its matching `convert-v<version>` Git tag exists.
 
-## Unreleased
+## 0.2.0 - 2026-12-30
+
+**PDFs with an attachment, such as electronic invoices, now convert. The result
+is always `partial` (exit 1). The attachment is not opened, and its content is
+missing from the reading copy.**
+
+0.1.1 refuses such files with `unsupported_input`. A script that relied on that
+code to set them aside must look for the issue `attachment_omitted` instead.
+
+Documents converted with 0.1.1 need no new conversion. Documents converted with
+0.1.0 that print raised digits still do; see 0.1.1.
+
+### What stays a limit
+
+- The attachment is never opened and is never a source of the reading copy.
+- The other parsers receive the whole file and may read embedded bytes
+  internally.
+- Do not use `convert` where policy requires prior proof that a file has no
+  attachment.
+- The check sees what PDFium reports. A file referenced only through `/AF`
+  passes without a notice.
 
 ### Changed
 
+- `convert` no longer refuses a PDF with a reported attachment. It converts the
+  pages.
+- Each affected page gets the issue `attachment_omitted` and a notice and is
+  `partial`; a failed page stays `failed`. A published conversion with a
+  reported attachment is therefore always `partial`.
+- A PDF without any usable page still ends with `no_usable_content` and no
+  output.
+- `unsupported_input` now means only that the check could not complete.
+- The icon of a file annotation is kept out of OCR and images.
+- While pdfplumber reads, the log records of pdfplumber and pdfminer are
+  dropped, because they quote attachment names.
+- The converter's own DEBUG record for a `conversion_failed` now holds only
+  exception types and code locations, no messages.
 - The notice on a page whose reading order is unverified now reads "the reading
   order could not be verified; text outside verified tables follows the order
   stored in the PDF, which can differ from the printed order". Only new
   conversions carry this text; existing output is not changed. The affected
   pages, the issue `structure_unresolved` and the status `partial` are the same.
-- `convert` no longer refuses a PDF with a reported attachment, for example an
-  electronic invoice with embedded XML. It converts the pages and never opens
-  the attachment. The affected page gets the issue `attachment_omitted` and a
-  notice and is `partial` (a failed page stays `failed`), so a published
-  conversion with a reported attachment is always `partial` (exit 1). A PDF
-  without any usable page still ends with `no_usable_content` and no output.
-  The icon of a file annotation is kept out of OCR and images, and the log
-  records of pdfplumber and pdfminer, which quote attachment names, are dropped
-  while pdfplumber reads. The converter's own DEBUG record for a
-  `conversion_failed` now holds only exception types and code locations, no
-  messages.
-  `unsupported_input` now means only that the check could not complete. The
-  other parsers receive the whole file and may read embedded bytes internally.
-  Do not use `convert` where policy requires prior proof that a file has no
-  attachment.
 
 ## 0.1.1 - 2026-12-30
 
