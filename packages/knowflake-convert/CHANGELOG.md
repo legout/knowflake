@@ -3,17 +3,44 @@
 Notable changes to the `knowflake-convert` package. A version is released
 only when its matching `convert-v<version>` Git tag exists.
 
-## Unreleased
+## 0.1.1 - 2026-12-30
+
+**If you converted documents with 0.1.0, check them for raised digits. 0.1.0
+could write wrong numbers.**
+
+### What was wrong in 0.1.0
+
+A digit that the PDF prints raised, such as a note digit or a power, was written
+directly after the word or number before it. 400 with note 1 came out as `4001`,
+words and codes with a note came out as `CV1`, and m² as `m2`. 0.1.0 gives no
+notice for this.
+
+### Which documents to convert again
+
+Every document that prints raised note digits or powers. Look for them in the
+PDF: the text of a 0.1.0 reading copy or CSV file does not show which digit was
+raised. The `mapping.json` of a conversion names the version that made it.
+
+Convert those documents again and take the new reading copy into Knowflake.
+Existing captures and citations are not changed.
+
+### How to upgrade
+
+```sh
+python -m pip install --upgrade "knowflake-convert[cpu]"
+# or
+uv pip install --upgrade "knowflake-convert[cpu]"
+```
 
 ### Fixed
 
 - Digits that the PDF prints raised are now shown as raised in the reading copy
-  and the CSV files, for example `400[↑1]`. **0.1.0 wrote wrong numbers**: 400
-  with note 1 came out as `4001`, and words and codes came out as `CV1`.
-  Documents with raised note digits or powers need a new conversion and intake;
-  existing captures and citations are not changed. A search for `m2` no longer
-  finds the marked places. A page with a raised run that could not be placed
-  gets the issue `raised_digits_unmarked` and is `partial`.
+  and the CSV files, for example `400[↑1]`. A search for `m2` no longer finds
+  the marked places. A page with a raised run that could not be placed gets the
+  issue `raised_digits_unmarked` and is `partial`. Not every raised digit is
+  marked; see
+  [Raised digits](https://github.com/legout/knowflake/blob/main/packages/knowflake-convert/README.md#conversion)
+  in the README for the limits.
 
 ## 0.1.0 - 2026-12-29
 
