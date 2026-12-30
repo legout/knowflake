@@ -768,11 +768,12 @@ def _native_lines(text):
 
 
 def _escape(line):
-    """Literal source text that cannot open Markdown or HTML constructs."""
+    """Literal source text that cannot open Markdown or HTML constructs. Raised marks move no backslash."""
     line = _INLINE.sub(r"\\\1", line.strip())
-    if marker := _ORDERED.match(line):  # escape the marker punctuation; a backslash before a digit would show
-        return line[:marker.end()] + "\\" + line[marker.end():]
-    return "\\" + line if _LINE_START.match(line) else line
+    bare = raised.unmarked(line)
+    if marker := _ORDERED.match(bare):  # escape the marker punctuation; a backslash before a digit would show
+        return raised.escaped(line, marker.end())
+    return raised.escaped(line, 0) if _LINE_START.match(bare) else line
 
 
 def _finish(data, staging, created, pages, items, engines, assets):

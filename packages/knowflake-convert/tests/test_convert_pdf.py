@@ -28,6 +28,7 @@ from rapidocr.utils.output import RapidOCROutput
 from test_conversion import line, make_pdf, outlined_pdf, with_annotation, without_models
 from test_conversion_tables import grid
 from test_conversion_visual import controlled_lines, raster, scanned_pdf
+from test_extraction import positioned_pdf
 
 
 GOOD = [['Code', 'Value', 'Remark'], ['001', '-5', 'tea'], ['002', '+8', 'milk']]
@@ -74,6 +75,20 @@ def raised_line(before, raised, after='', x=20, y=160, size=12, rise=2.15):
     return (f'BT /F1 {size} Tf {x} {y} Td ({before}) Tj '
             f'/F1 {size * .75} Tf {rise} Ts ({raised}) Tj '
             f'0 Ts /F1 {size} Tf ({after}) Tj ET')
+
+
+def with_character(data, code, utf16):
+    """``positioned_pdf`` whose Courier map (object 5) also reads ``code`` as the UTF-16 units ``utf16``."""
+    previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+    cmap = re.search(rb'\n5 0 obj\n<<[^>]*>>\nstream\n(.*?)\nendstream', data, re.DOTALL).group(1)
+    cmap = cmap.replace(b'2 beginbfchar', b'3 beginbfchar <%02X> <%s>' % (ord(code), utf16.encode()))
+    out = bytearray(data)
+    offset = len(out)
+    out.extend(b'5 0 obj\n<< /Length %d >>\nstream\n' % len(cmap) + cmap + b'\nendstream\nendobj\n')
+    xref = len(out)
+    out.extend(b'xref\n5 1\n%010d 00000 n \n' % offset)
+    out.extend(b'trailer\n<< /Size 6 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n' % (previous, xref))
+    return bytes(out)
 
 
 def lined_table(rows, top, across=True, down=False, xs=(15, 60, 100, 190)):
@@ -481,6 +496,89 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assert_accepted(page)
                     self.assertEqual(document.decode('utf-8'), '<!-- pdf_page: 1 -->\n\nCV\\[↑1\\]\n\nCV1\n\n')
 
+    def test_raised_runs_side_by_side_in_text(self):
+        notice = ('*Conversion notice (PDF page 1): layout structure is unresolved; '
+                  'text follows native order.*\n\n')
+        # On the accepted page LiteParse gives the raised digits as their own item, so the text has a line break.
+        for name, low, high, body in (('accepted', 2.15, 3.8, '10\n'), ('native-order', 2.8, 4.9, notice + '10')):
+            with self.subTest(case=name):
+                self.output = self.root / f'tower-{name}'
+                self.source.write_bytes(make_pdf([f'BT /F1 12 Tf 20 160 Td (10) Tj /F1 9 Tf {low} Ts (2) Tj '
+                                                  f'/F1 7 Tf {high} Ts (3) Tj ET']))
+                report = self.convert_raised()
+                self.assert_conversion_ranges(report)
+                self.assertNotIn('raised_digits_unmarked', report['pages'][0]['issues'])
+                self.assertEqual((self.output / 'document.md').read_text(encoding='utf-8'),
+                                 '<!-- pdf_page: 1 -->\n\n' + body + r'\[↑2\]\[↑3\]' + '\n\n')
+
+    def test_raised_runs_side_by_side_in_kept_table(self):
+        # The second raised digit counts by the normal letter after it.
+        def tower(x, y):
+            return (f'BT /F1 8 Tf {x} {y} Td (x10) Tj /F1 6 Tf 1.6 Ts (2) Tj 2.8 Ts (3) Tj '
+                    f'0 Ts /F1 8 Tf (x) Tj ET')
+
+        content = grid().replace(line('Code', 20, 155, 8), tower(20, 155)).replace(
+            line('say "hi"', 125, 105, 8), tower(125, 105))
+        content = line('Before table', 20, 185) + ' ' + content + ' ' + line('After table', 20, 75)
+        self.source.write_bytes(make_pdf([content]))
+
+        def conflict(pages):
+            page, = pages
+            items = list(page.text_items)
+            before = next(item for item in items if item.text == 'Before table')
+            after = next(i for i, item in enumerate(items) if item.text == 'After table')
+            items[after] = dataclasses.replace(items[after], y=before.y)
+            return [dataclasses.replace(page, text_items=items)]
+
+        for fallback in (False, True):
+            with self.subTest(native_order=fallback):
+                self.output = self.root / f'tower-table-{fallback}'
+                with self.transform_first_pass(conflict) if fallback else contextlib.nullcontext():
+                    report = self.convert_raised()
+                self.assert_conversion_ranges(report)
+                self.assertEqual(report['pages'][0]['issues'], ['structure_unresolved'] if fallback else [])
+                document = (self.output / 'document.md').read_text(encoding='utf-8')
+                self.assertIn(r'| x10\[↑2\]\[↑3\]x | Value | Remark |', document)
+                self.assertIn(r'| 002 | +8 | x10\[↑2\]\[↑3\]x |', document)
+                with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
+                    rows = list(csv.reader(f))
+                self.assertEqual((rows[0][0], rows[2][2]), ('x10[↑2][↑3]x', 'x10[↑2][↑3]x'))
+
+    def test_raised_digit_beside_or_as_a_supplementary_character(self):
+        content = 'BT /F2 12 Tf 20 140 Td (x) Tj /F2 9 Tf 2.4 Ts (2) Tj ET'
+        for code, utf16, expected in (('x', 'D835DC65', '\U0001d465[↑2]'), ('2', 'D835DFD0', 'x[↑\U0001d7d0]')):
+            with self.subTest(expected=expected):
+                self.output = self.root / f'supplementary-{utf16}'
+                self.source.write_bytes(with_character(positioned_pdf(content), code, utf16))
+                report = self.convert_raised()
+                self.assert_conversion_ranges(report)
+                self.assertEqual(report['pages'][0]['issues'], ['structure_unresolved'])  # with or without marks
+                self.assertEqual((self.output / 'document.md').read_text(encoding='utf-8'),
+                                 '<!-- pdf_page: 1 -->\n\n*Conversion notice (PDF page 1): layout structure is '
+                                 'unresolved; text follows native order.*\n\n'
+                                 + expected.replace('[', r'\[').replace(']', r'\]') + '\n\n')
+
+    def test_raised_marks_move_no_markdown_escape(self):
+        # (content, its line as 0.1.0 writes it, the line with the marks)
+        cases = [(raised_line('400', '1', '. See note.'), r'4001\. See note.', r'400\[↑1\]\. See note.'),
+                 (raised_line('', '-4', '2 units'), r'\-42 units', r'\[↑\-4\]2 units'),
+                 (raised_line('', '+8', '2 units'), r'\+82 units', r'\[↑\+8\]2 units'),
+                 (raised_line('', '1', '400. Next'), r'1400\. Next', r'\[↑1\]400\. Next'),
+                 *[(raised_line(f'{start} 400', '1'), rf'\{start} 4001', rf'\{start} 400\[↑1\]')
+                   for start in '#>+=-']]
+        for number, (content, unmarked, marked) in enumerate(cases):
+            for fallback in (False, True):
+                with self.subTest(line=marked, native_order=fallback):
+                    self.output = self.root / f'escape-{number}-{fallback}'
+                    self.source.write_bytes(make_pdf([content]))
+                    with self.transform_first_pass(lambda pages: []) if fallback else contextlib.nullcontext():
+                        report = self.convert_raised()
+                    self.assert_conversion_ranges(report)
+                    self.assertNotIn('raised_digits_unmarked', report['pages'][0]['issues'])
+                    written = (self.output / 'document.md').read_text(encoding='utf-8').splitlines()[-2]
+                    self.assertEqual(written.replace(r'\[↑', '').replace(r'\]', ''), unmarked)
+                    self.assertEqual(written, marked)
+
     def test_raised_digit_exclusions_and_plain_control(self):
         cases = [('space', raised_line('x ', '1'), 'x 1'),
                  ('star', raised_line('x', '*'), r'x\*'),
@@ -489,6 +587,11 @@ class ConvertPdfTests(unittest.TestCase):
                  ('same baseline', raised_line('400', '1', rise=0), '4001'),
                  ('lowered index', raised_line('400', '1', rise=-2), '4001'),
                  ('below the limit', raised_line('400', '1', rise=1.7), '4001'),  # baseline about 12 % higher
+                 # One baseline, turned 15 degrees: the 1 lies higher on the page only because it lies further along.
+                 ('sloped baseline', 'BT /F1 14 Tf .965926 .258819 -.258819 .965926 20 100 Tm (W) Tj '
+                  '/F1 10 Tf (1) Tj ET', 'W1'),
+                 ('sloped raised digit', raised_line('400', '1').replace(
+                     '20 160 Td', '.965926 .258819 -.258819 .965926 20 100 Tm'), '4001'),
                  ('plain', line('plain text', 20, 160, 12), 'plain text')]
         for name, content, expected in cases:
             with self.subTest(case=name):
@@ -500,7 +603,7 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertIn(expected, document.replace('\n', ''))
                 self.assertNotIn('↑', document)
                 self.assertNotIn('raised_digits_unmarked', report['pages'][0]['issues'])
-                if name != 'star':
+                if name not in ('star', 'sloped raised digit'):
                     self.assert_accepted(report['pages'][0])
                     self.assertEqual(document, '<!-- pdf_page: 1 -->\n\n' + expected + '\n\n')
                     text_blocks = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'text']

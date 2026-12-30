@@ -17,6 +17,7 @@ from .extraction import LINE_HYPHEN, _aligned_slots, _font
 
 # Lone surrogates: decoding neither PDFium's nor LiteParse's text can produce one, so no source character is taken.
 _OPEN, _CLOSE = "\ud800", "\ud801"
+_UPRIGHT = 1e-3  # baseline slope that is float noise, not a turned or sloped line
 _DIGITS = re.compile(r"[+\-\u2212\u00b1]?\d+(?:,\s*[+\-\u2212\u00b1]?\d+)*")  # digits, a list, a sign
 
 
@@ -26,6 +27,16 @@ def markdown(text):
 
 def plain(text):
     return text.replace(_OPEN, "[\u2191").replace(_CLOSE, "]")
+
+
+def unmarked(text):
+    return text.replace(_OPEN, "").replace(_CLOSE, "")
+
+
+def escaped(line, at):
+    """``line`` with a backslash before the character at position ``at`` of the unmarked line."""
+    spot = [i for i, c in enumerate(line) if c not in (_OPEN, _CLOSE)][at]
+    return line[:spot] + "\\" + line[spot:]
 
 
 class PageMarks:
@@ -59,13 +70,14 @@ class PageMarks:
         there = [i for i, c in enumerate(shown) if not c.isspace()]
         if len(native) != len(there):
             return shown  # not the same text: nothing is guessed
-        cuts = []
+        # Marks hang on their own characters, so two runs side by side cannot interleave.
+        marked = list(shown)
         for run in inside:
-            cuts += [(there[bisect_left(native, run[0])], _OPEN), (there[bisect_left(native, run[1]) - 1] + 1, _CLOSE)]
+            first_at, last_at = there[bisect_left(native, run[0])], there[bisect_left(native, run[1]) - 1]
+            marked[first_at] = _OPEN + marked[first_at]
+            marked[last_at] += _CLOSE
             self.placed.add(run)
-        for at, mark in sorted(cuts, reverse=True):
-            shown = shown[:at] + mark + shown[at:]
-        return shown
+        return "".join(marked)
 
     def places(self, texts):
         """[native byte range or None] for each (text, PDF box or None) of a parser's items. A text is tied to native
@@ -97,29 +109,18 @@ class PageMarks:
 
 
 def _glyphs(document, index, native):
-    """(left, bottom, right, top of the loose box, baseline, font name) per code point; None for whitespace and
-    for a character without a position of its own."""
-    x, y = ctypes.c_double(), ctypes.c_double()
+    """(left, bottom, right, top of the loose box, baseline, font name) per code point; None for whitespace, for
+    a character without a position of its own and for one that does not stand upright on a horizontal baseline."""
     glyphs, fonts = [], {}
     page = document.get_page(index)
     try:
         textpage = page.get_textpage()
         try:
             for char, slot in zip(native.text, _aligned_slots(textpage, native.page_box, native.text), strict=True):
-                glyph = None
-                if (not char.isspace() and isinstance(slot, int)
-                        and pdfium_c.FPDFText_IsGenerated(textpage, slot) == 0
-                        and pdfium_c.FPDFText_GetCharOrigin(textpage, slot, x, y)):
-                    obj = ctypes.cast(pdfium_c.FPDFText_GetTextObject(textpage, slot), ctypes.c_void_p).value
-                    if obj not in fonts:
-                        fonts[obj] = _font(textpage, slot, obj)[0]
-                    try:
-                        box = textpage.get_charbox(slot, loose=True)
-                    except Exception:
-                        box = None
-                    if box is not None and all(math.isfinite(v) for v in box):
-                        glyph = (*box, y.value, fonts[obj])
-                glyphs.append(glyph)
+                # A supplementary character has two slots: as in extraction, they count only where both agree.
+                parts = () if char.isspace() or slot is None else slot if isinstance(slot, tuple) else (slot,)
+                found = {_glyph(textpage, part, fonts) for part in parts}
+                glyphs.append(found.pop() if len(found) == 1 else None)
         except ValueError:  # a character slot PDFium cannot read: no position is claimed
             glyphs = [None] * len(native.text)
         finally:
@@ -127,6 +128,26 @@ def _glyphs(document, index, native):
     finally:
         page.close()
     return glyphs
+
+
+def _glyph(textpage, slot, fonts):
+    x, y, matrix = ctypes.c_double(), ctypes.c_double(), pdfium_c.FS_MATRIX()
+    if not (pdfium_c.FPDFText_IsGenerated(textpage, slot) == 0
+            and pdfium_c.FPDFText_GetCharOrigin(textpage, slot, x, y)
+            and pdfium_c.FPDFText_GetMatrix(textpage, slot, matrix)):
+        return None
+    # The limits compare page heights of axis-parallel boxes: on a turned line, advance would read as a raise.
+    # The baseline is (a, b); a slanted font (c) on a horizontal line is judged.
+    if not (matrix.d > 0 and abs(matrix.b) <= _UPRIGHT * matrix.a):
+        return None
+    obj = ctypes.cast(pdfium_c.FPDFText_GetTextObject(textpage, slot), ctypes.c_void_p).value
+    if obj not in fonts:
+        fonts[obj] = _font(textpage, slot, obj)[0]
+    try:
+        box = textpage.get_charbox(slot, loose=True)
+    except Exception:
+        return None
+    return (*box, y.value, fonts[obj]) if all(math.isfinite(v) for v in box) else None
 
 
 def _runs(text, glyphs):

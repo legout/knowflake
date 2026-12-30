@@ -432,6 +432,8 @@ before them or a digit after them, are written `[↑…]` in text, headings, tab
 and CSV files: `400[↑1]`, `CV[↑1]`, `DIR[↑1, 2]`, `100/[↑1]80 kHz`, `m[↑2]`,
 `10[↑-4]`. `document.md` escapes the brackets, so the rendered page shows them.
 The converter does not say what the digits mean: notes and powers look alike.
+Only horizontal, upright text is judged: in rotated or sloped text a raised
+digit stays as it is, without an issue.
 If it cannot tell where a raised run stands in the written text, it marks
 nothing there; the page gets `raised_digits_unmarked` and a notice and is
 `partial`. Limits: stars, letters such as `th`, digits after a space or
