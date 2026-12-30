@@ -12,9 +12,9 @@ copy.**
 
 0.1.1 refuses such files with `unsupported_input`. A script that used that code
 to set them aside must now also look for the issue `attachment_omitted` on the
-pages in `report.json`. Keep handling errors separately: such a file can still
-end with `unsupported_input`, `no_usable_content` or another error, and then
-there is no report.
+pages in `report.json`. Keep handling errors separately: errors before
+publication, such as `unsupported_input` or `no_usable_content`, leave no new
+report.
 
 Documents converted with 0.1.1 need no new conversion. Documents converted with
 0.1.0 that print raised digits still do; see 0.1.1.
