@@ -113,7 +113,7 @@ Related research: [Hermes grounded citations](research/2026-12-17-hermes-grounde
 
 ## Resume here
 
-State on 2026-12-29, `main` at `2abda1647016de5a316a5f83a4841f58bbbd9f34`.
+State on 2026-12-30, `main` at `fefa18e477b70028fbcbeeec43cd5d39d82493ef`.
 
 | Plan | State |
 | --- | --- |
@@ -123,7 +123,7 @@ State on 2026-12-29, `main` at `2abda1647016de5a316a5f83a4841f58bbbd9f34`.
 | 0006 CPU PDF conversion | Complete through step 6e ([#52](https://github.com/legout/knowflake/pull/52)–[#57](https://github.com/legout/knowflake/pull/57), [#69](https://github.com/legout/knowflake/pull/69), [#85](https://github.com/legout/knowflake/pull/85), [#87](https://github.com/legout/knowflake/pull/87), [#89](https://github.com/legout/knowflake/pull/89), [#91](https://github.com/legout/knowflake/pull/91)). Final acceptance [#51](https://github.com/legout/knowflake/issues/51) accepted and closed 2026-12-25. Open: [#44](https://github.com/legout/knowflake/issues/44) (epic; [R6](specs/2026-12-26-0006-r6-no-second-opinion.md) removed the Docling review in [#97](https://github.com/legout/knowflake/issues/97), done, [#98](https://github.com/legout/knowflake/issues/98) closed with stop), [#58](https://github.com/legout/knowflake/issues/58) (cost; Phase 2). Cleanup [#93](https://github.com/legout/knowflake/issues/93)–[#95](https://github.com/legout/knowflake/issues/95) authorized 2026-12-26 |
 | 0007 passage retrieval and S3 publication | Complete, [Epic #60](https://github.com/legout/knowflake/issues/60) closed |
 
-**Raised digits (2026-12-30).** 0.1.0 writes a raised note digit directly after the word or number before it, so 400 with note 1 reads `4001`. The owner approved [Spec R7](specs/2026-12-30-0006-r7-raised-digits.md); [#114](https://github.com/legout/knowflake/issues/114) implements it (Plan 0006 step 6g). Merge and release 0.1.1 are the owner's.
+**Raised digits (2026-12-30).** 0.1.0 writes a raised note digit directly after the word or number before it, so 400 with note 1 reads `4001`. The owner approved [Spec R7](specs/2026-12-30-0006-r7-raised-digits.md); [#114](https://github.com/legout/knowflake/issues/114) implemented it (Plan 0006 step 6g), merged as [PR #121](https://github.com/legout/knowflake/pull/121). Release 0.1.1 is prepared in [#124](https://github.com/legout/knowflake/issues/124) and not yet published; tag and upload need the owner's separate approval.
 
 **Released.** `knowflake` 0.3.0 on 2026-12-23. `knowflake-convert` 0.1.0 on 2026-12-29 ([#106](https://github.com/legout/knowflake/issues/106), [PyPI](https://pypi.org/project/knowflake-convert/0.1.0/), tag `convert-v0.1.0`).
 
@@ -145,8 +145,11 @@ State on 2026-12-29, `main` at `2abda1647016de5a316a5f83a4841f58bbbd9f34`.
 4. [#98](https://github.com/legout/knowflake/issues/98) (spike, closed): **stop**. The note on table and order proposers is in [PR #105](https://github.com/legout/knowflake/pull/105); there is no Spec 0006 R7 for a model.
 5. [#108](https://github.com/legout/knowflake/issues/108) (done): Ctrl-C reliably stops `extract` and `convert`, merged as [PR #109](https://github.com/legout/knowflake/pull/109), `main` at `113557c1f035cd7e5fdfc2f5718c6a199388d4d2`.
 6. The converter release ([#106](https://github.com/legout/knowflake/issues/106)) is done: merged as [PR #107](https://github.com/legout/knowflake/pull/107), checked with a fresh install from PyPI.
-7. **Next**, measurements only, owner decision 2026-12-29: [#110](https://github.com/legout/knowflake/issues/110) audits drawn tables that only the text parser disputes; then [#111](https://github.com/legout/knowflake/issues/111) measures faster text recognition (Phase 2 of [#58](https://github.com/legout/knowflake/issues/58)). A spec change or implementation needs a separate approval after each note.
-8. Not authorized: [#104](https://github.com/legout/knowflake/issues/104) (filed).
+7. Measurements of 2026-12-29, both closed without a change: [#110](https://github.com/legout/knowflake/issues/110) (drawn tables that only the text parser disputes, note in [PR #113](https://github.com/legout/knowflake/pull/113)) and [#111](https://github.com/legout/knowflake/issues/111) (faster text recognition, note in [PR #115](https://github.com/legout/knowflake/pull/115)).
+8. [#114](https://github.com/legout/knowflake/issues/114) (done): raised digits, merged as [PR #121](https://github.com/legout/knowflake/pull/121).
+9. Measurements of 2026-12-30, owner decisions the same day. [#118](https://github.com/legout/knowflake/issues/118) (note in [PR #122](https://github.com/legout/knowflake/pull/122), issue still open): the notice, its codes and `partial` stay; a clearer wording is approved as a small change after 0.1.1, and the owner sees the exact text first. [#120](https://github.com/legout/knowflake/issues/120) (closed, note in [PR #123](https://github.com/legout/knowflake/pull/123)): no headings without bookmarks.
+10. **Next:** release 0.1.1 ([#124](https://github.com/legout/knowflake/issues/124)), then [#117](https://github.com/legout/knowflake/issues/117) (PDFs with an attachment, Spec 0006 R8 [approved](https://github.com/legout/knowflake/issues/117#issuecomment-8223564379)) and the measurement [#119](https://github.com/legout/knowflake/issues/119) (drawn tables that only LiteParse disputes). Neither #117 nor #119 is part of 0.1.1.
+11. Not authorized: [#104](https://github.com/legout/knowflake/issues/104) (filed).
 
 Anything further, including steps 4–6 of the [order of work](#order-of-work), needs its own approval.
 
