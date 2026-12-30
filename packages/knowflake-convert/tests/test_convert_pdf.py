@@ -284,6 +284,9 @@ class ConvertPdfTests(unittest.TestCase):
                     self.assertEqual((page['status'], page['issues']),
                                      ('partial', ['structure_unresolved']) if fallback else ('text', []))
                     self.assert_conversion_ranges(report)
+                    text_blocks = [block for block in page['blocks'] if block['kind'] == 'text']
+                    self.assertEqual([block['native_byte_ranges'] for block in text_blocks],
+                                     [None] if fallback else [[[0, len((before + raised + after).encode())]]])
                     document = (self.output / 'document.md').read_text(encoding='utf-8')
                     notice = ('*Conversion notice (PDF page 1): layout structure is unresolved; '
                               'text follows native order.*\n\n') if fallback else ''
@@ -307,8 +310,10 @@ class ConvertPdfTests(unittest.TestCase):
                                      ('partial', ['structure_unresolved']) if fallback else ('text', []))
                     self.assert_conversion_ranges(report)
                     document = (self.output / 'document.md').read_bytes()
-                    headings = [document[slice(*block['byte_range'])] for block in report['pages'][0]['blocks']
-                                if block['kind'] == 'heading']
+                    heading_blocks = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'heading']
+                    self.assertEqual([block['native_byte_ranges'] for block in heading_blocks],
+                                     [[[0, len((before + raised + after).encode())]]])
+                    headings = [document[slice(*block['byte_range'])] for block in heading_blocks]
                     self.assertEqual(headings, [('# ' + expected).encode()])
 
     def test_raised_header_and_cell_in_kept_table(self):
@@ -367,8 +372,23 @@ class ConvertPdfTests(unittest.TestCase):
                 with (self.output / 'tables/0001.csv').open(encoding='utf-8', newline='') as f:
                     rows = list(csv.reader(f))
                 plain = [[cell.replace('[↑', '').replace(']', '') for cell in row] for row in rows]
-                self.assertEqual(plain, [['Code', 'V ' + before + raised + after + ' label', 'Remark'],
-                                         ['001', before + raised + after, 'tea'], ['002', '+8', 'milk']])
+                expected_plain = [['Code', 'V ' + before + raised + after + ' label', 'Remark'],
+                                  ['001', before + raised + after, 'tea'], ['002', '+8', 'milk']]
+                self.assertEqual(plain, expected_plain)
+                with knowflake_convert.extract_pdf(self.source) as extraction:
+                    native = next(extraction).text.encode('utf-8')
+                expected_ranges, pos = [], 0
+                for row in expected_plain:
+                    for value in row:
+                        start = native.index(value.encode('utf-8'), pos)
+                        pos = start + len(value.encode('utf-8'))
+                        expected_ranges.append([start, pos])
+                table, = [block for block in report['pages'][0]['blocks'] if block['kind'] == 'table']
+                self.assertEqual(table['native_byte_ranges'], expected_ranges)
+                self.assertEqual(document.replace(r'\[↑', '').replace(r'\]', ''),
+                                 '<!-- pdf_page: 1 -->\n\n| Code | V ' + before + raised + after +
+                                 ' label | Remark |\n| --- | --- | --- |\n| 001 | ' + before + raised + after +
+                                 ' | tea |\n| 002 | +8 | milk |\n\n')
                 with self.subTest(surface='markdown'):
                     self.assertEqual(document.count(expected.replace('[', r'\[').replace(']', r'\]')), 2)
                 with self.subTest(surface='csv header'):
