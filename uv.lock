@@ -561,7 +561,7 @@ provides-extras = ["lancedb", "lancedb-hybrid", "s3", "sqlite-hybrid"]
 
 [[package]]
 name = "knowflake-convert"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/knowflake-convert" }
 dependencies = [
     { name = "pypdfium2" },
