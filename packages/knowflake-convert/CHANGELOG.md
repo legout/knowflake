@@ -12,10 +12,11 @@ a document that was `ok` (exit 0) can now be `partial` (exit 1). The characters
 are not corrected: where a label is wrong for this reason, a search for the
 printed word still misses it.**
 
-Existing output is not changed. A new conversion and a new intake into
-Knowflake are needed only to get the notice. They are worth it where you need
-to know which pages to check against the PDF, for example when labels in a
-reading copy show up as unrelated letters or signs.
+Existing output is not changed. To get the notice for a document, convert it
+again. That is worth it where you need to know which pages to check against the
+PDF, for example when labels in a reading copy show up as unrelated letters or
+signs. Take the new reading copy into Knowflake only if you want the notice
+there too.
 
 ### What stays a limit
 
@@ -23,8 +24,10 @@ reading copy show up as unrelated letters or signs.
   character without PDFium reporting an error.
 - A flagged character need not be wrong.
 - Text recognized by OCR is not counted.
-- A `failed` page gets no such notice, and a conversion that ends with an error
-  writes no output.
+- A `failed` page gets no such notice.
+- An error before publication leaves no new output folder. If only printing the
+  result fails afterwards (`output_failed`), the folder is complete: use its
+  `report.json`.
 
 ### Changed
 
