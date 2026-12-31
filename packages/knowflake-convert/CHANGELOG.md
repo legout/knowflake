@@ -3,12 +3,38 @@
 Notable changes to the `knowflake-convert` package. A version is released
 only when its matching `convert-v<version>` Git tag exists.
 
-## Unreleased
+## 0.2.1 - 2026-12-31
+
+**Some fonts do not say which text their characters stand for, so a printed
+label can be wrong in the reading copy. 0.2.0 has no notice for this. 0.2.1
+has one for the cases that PDFium reports and marks such a page `partial`, so
+a document that was `ok` (exit 0) can now be `partial` (exit 1). The characters
+are not corrected: where a label is wrong for this reason, a search for the
+printed word still misses it.**
+
+Existing output is not changed. To get the notice for a document, convert it
+again. That is worth it where you need to know which pages to check against the
+PDF, for example when labels in a reading copy show up as unrelated letters or
+signs. Take the new reading copy into Knowflake only if you want the notice
+there too.
+
+### What stays a limit
+
+- No notice does not prove that the text is right: a font can name a wrong
+  character without PDFium reporting an error.
+- A flagged character need not be wrong.
+- Text recognized by OCR is not counted.
+- A `failed` page gets no such notice.
+- An error before publication leaves no new output folder. If only printing the
+  result fails afterwards (`output_failed`), the folder is complete: use its
+  `report.json`.
+
+### Changed
 
 - A page with characters that PDFium cannot map to Unicode gets the issue
-  `unmapped_characters`, a notice with their number, and is `partial`. The
-  characters are not replaced. No notice does not prove that the text is right.
-  Where no exact number can be given, the notice says "some characters".
+  `unmapped_characters` and a notice and is `partial`. The notice gives their
+  number in the page's native text; where no exact number can be given, it says
+  "some characters". No character is replaced.
 
 ## 0.2.0 - 2026-12-30
 
