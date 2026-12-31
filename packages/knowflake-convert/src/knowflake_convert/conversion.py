@@ -551,7 +551,7 @@ def _visual_blocks(visuals, number, writer, blocks):
         blocks.append(writer.block("\n".join(_escape(line) for line in lines), number, "text", "ocr", box))
 
 
-def _gap_notices(issues, number, writer, blocks, private=0, unmapped=0):
+def _gap_notices(issues, number, writer, blocks, private=0, unmapped: int | None = 0):
     counts = {"private_use_characters": private, "unmapped_characters": unmapped}
     for issue in sorted(issues & set(_GAPS)):
         count = counts.get(issue, 0)  # None: there are some, their number is unknown
