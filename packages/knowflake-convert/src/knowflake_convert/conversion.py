@@ -524,18 +524,20 @@ def _unmapped_characters(document, index, native):
                 return None
             if not unmapped:
                 return 0
+            spaces = []
             try:
-                slots = _aligned_slots(textpage, native.page_box, native.text)
+                slots = _aligned_slots(textpage, native.page_box, native.text, spaces)
             except ValueError:  # a character slot PDFium cannot read
                 return None
         finally:
             textpage.close()
     finally:
         page.close()
-    if slots and all(slot is None for slot in slots):  # the replay did not reproduce the text
+    if slots and not spaces and all(slot is None for slot in slots):  # the replay did not reproduce the text
         return None
     # A supplementary character has two slots and is one occurrence.
-    return sum(not unmapped.isdisjoint(slot if isinstance(slot, tuple) else (slot,)) for slot in slots)
+    found = sum(not unmapped.isdisjoint(slot if isinstance(slot, tuple) else (slot,)) for slot in slots)
+    return found + len(unmapped.intersection(spaces))
 
 
 def _visual_blocks(visuals, number, writer, blocks):

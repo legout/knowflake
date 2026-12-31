@@ -208,17 +208,18 @@ def _read_text(pdf_page, page_box, page, characters, issues):
                            for byte_range, (box, _) in zip(_byte_ranges(text), records, strict=True)]
 
 
-def _aligned_slots(textpage, page_box, text):
+def _aligned_slots(textpage, page_box, text, spaces=None):
     """PDFium character slot behind each code point of the bounded text, or None where none is known.
 
     Replays PDFium's own bounded-text selection (CPDF_TextPage::GetTextByPredicate: tight box intersecting the
     float rectangle) slot by slot. If the replay does not reproduce the returned text exactly, no position is
-    claimed rather than guessing an offset.
+    claimed rather than guessing an offset. ``spaces``, if given, receives the slots of the kept spaces that lie
+    outside the rectangle: they are in the text but have no position.
     """
     left, bottom, right, top = (struct.unpack("f", struct.pack("f", v))[0] for v in page_box)
     lo_x, hi_x, lo_y, hi_y = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
     x, y = ctypes.c_double(), ctypes.c_double()
-    out, slots = [], []
+    out, slots, kept = [], [], []
     posy, contains_pre, add_line_feed = 0.0, False, False
     for i in range(pdfium_c.FPDFText_CountChars(textpage)):
         unicode = pdfium_c.FPDFText_GetUnicode(textpage, i)
@@ -245,11 +246,14 @@ def _aligned_slots(textpage, page_box, text):
             if contains_pre:
                 out.append(" ")
                 slots.append(None)
+                kept.append(i)
                 contains_pre, add_line_feed = False, False
         else:
             contains_pre, add_line_feed = False, True
     if "".join(out) != text:
         return [None] * len(text)
+    if spaces is not None:
+        spaces += kept
     return slots
 
 

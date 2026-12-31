@@ -788,6 +788,19 @@ class ConvertPdfTests(unittest.TestCase):
                                                        [notice.format(2, '1 character'), several.format(2, 4)]))
         self.assertIn(single.format(3), shown[2])
 
+        # A space PDFium keeps after text on the page counts although its box lies beyond the edge; a character
+        # there that the native text does not hold does not.
+        edge = line('Edge', 177, 160) + ' ' + unmapped(' ', 199.5, 160)
+        outside = line('Edge', 20, 160) + ' ' + unmapped('&', 250, 160)
+        self.source.write_bytes(with_unmapped_font(make_pdf([edge, outside])))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertEqual([page.text for page in extraction], ['Edge ', 'Edge '])
+        self.output = self.root / 'edge'
+        report = self.convert()
+        self.assertEqual([(p['status'], p['issues']) for p in report['pages']],
+                         [('partial', ['structure_unresolved', 'unmapped_characters']), ('text', [])])
+        self.assertIn(single.format(1), (self.output / 'document.md').read_text(encoding='utf-8'))
+
     def test_unmapped_characters_without_an_exact_number_are_reported_without_one(self):
         # No authored file makes PDFium fail these calls, so each result is controlled. Page 1 has one unmapped
         # character, page 2 none.
