@@ -113,7 +113,7 @@ Related research: [Hermes grounded citations](research/2026-12-17-hermes-grounde
 
 ## Resume here
 
-State on 2026-12-30, `main` at `d74362204a3ab3790b24dc890c4bcc81e7329c40`.
+State on 2026-12-31, `main` at `d6159450046489e0bd9db1dbf8ad92d305de9b4d`.
 
 | Plan | State |
 | --- | --- |
@@ -126,6 +126,8 @@ State on 2026-12-30, `main` at `d74362204a3ab3790b24dc890c4bcc81e7329c40`.
 **Raised digits (2026-12-30).** 0.1.0 writes a raised note digit directly after the word or number before it, so 400 with note 1 reads `4001`. The owner approved [Spec R7](specs/2026-12-30-0006-r7-raised-digits.md); [#114](https://github.com/legout/knowflake/issues/114) implemented it (Plan 0006 step 6g), merged as [PR #121](https://github.com/legout/knowflake/pull/121). Released in 0.1.1 ([#124](https://github.com/legout/knowflake/issues/124)).
 
 **Attachments (2026-12-30).** 0.1.0 refuses a PDF with a reported attachment, which stops electronic invoices. The owner approved [Spec R8](specs/2026-12-30-0006-r8-attachments.md); [#117](https://github.com/legout/knowflake/issues/117) implements it (Plan 0006 step 6h): the pages are converted, the attachment is not opened and the result is `partial`. [PR #127](https://github.com/legout/knowflake/pull/127) is merged (`7be2422`), its installed-wheel check accepted. Released in 0.2.0 ([#131](https://github.com/legout/knowflake/issues/131)).
+
+**Unmapped characters (2026-12-31).** Some fonts do not say which text their characters stand for, so a printed label can be wrong in the reading copy. [#104](https://github.com/legout/knowflake/issues/104) adds a notice and `partial` where PDFium reports it, with no repair; merged as [PR #136](https://github.com/legout/knowflake/pull/136) and closed. `knowflake-convert` 0.2.1 with it is prepared in [#137](https://github.com/legout/knowflake/issues/137), not published.
 
 **Released.** `knowflake` 0.3.0 on 2026-12-23. `knowflake-convert` 0.1.0 on 2026-12-29 ([#106](https://github.com/legout/knowflake/issues/106), [PyPI](https://pypi.org/project/knowflake-convert/0.1.0/), tag `convert-v0.1.0`), 0.1.1 on 2026-12-30 ([#124](https://github.com/legout/knowflake/issues/124), [PyPI](https://pypi.org/project/knowflake-convert/0.1.1/), tag `convert-v0.1.1`), 0.2.0 on 2026-12-30 ([#131](https://github.com/legout/knowflake/issues/131), [PyPI](https://pypi.org/project/knowflake-convert/0.2.0/), tag `convert-v0.2.0`).
 
@@ -151,7 +153,7 @@ State on 2026-12-30, `main` at `d74362204a3ab3790b24dc890c4bcc81e7329c40`.
 8. [#114](https://github.com/legout/knowflake/issues/114) (done): raised digits, merged as [PR #121](https://github.com/legout/knowflake/pull/121).
 9. Measurements of 2026-12-30, owner decisions the same day. [#118](https://github.com/legout/knowflake/issues/118) (closed, note in [PR #122](https://github.com/legout/knowflake/pull/122)): the notice, its codes and `partial` stay; the owner approved a clearer wording, [#129](https://github.com/legout/knowflake/issues/129). [#120](https://github.com/legout/knowflake/issues/120) (closed, note in [PR #123](https://github.com/legout/knowflake/pull/123)): no headings without bookmarks.
 10. [#117](https://github.com/legout/knowflake/issues/117) (done): PDFs with an attachment, merged as [PR #127](https://github.com/legout/knowflake/pull/127), installed check accepted. [#119](https://github.com/legout/knowflake/issues/119) (drawn tables that only LiteParse disputes) is closed: its note is merged and Spec 0006 R5 stays unchanged. The notice wording [#129](https://github.com/legout/knowflake/issues/129) is merged as [PR #130](https://github.com/legout/knowflake/pull/130) (`85f391c`). `knowflake-convert` 0.2.0 with #117 and #129 is released ([#131](https://github.com/legout/knowflake/issues/131)). The measurement [#128](https://github.com/legout/knowflake/issues/128) (names split at a line end in table cells) is closed: note in [PR #133](https://github.com/legout/knowflake/pull/133), the spelling stays. No further work is approved.
-11. [#104](https://github.com/legout/knowflake/issues/104): measured ([note](research/2026-12-31-wrong-character-codes.md), 606 of 11,584 pages) and implemented as a notice, no repair, in the #104 pull request; merge and release are separate owner decisions. Not authorized: [#58](https://github.com/legout/knowflake/issues/58).
+11. [#104](https://github.com/legout/knowflake/issues/104): measured ([note](research/2026-12-31-wrong-character-codes.md), 606 of 11,584 pages) and implemented as a notice, no repair, merged as [PR #136](https://github.com/legout/knowflake/pull/136) and closed. `knowflake-convert` 0.2.1 is prepared in [#137](https://github.com/legout/knowflake/issues/137), not published; tag and upload need a separate owner approval. Not authorized: [#58](https://github.com/legout/knowflake/issues/58).
 
 Anything further, including steps 4–6 of the [order of work](#order-of-work), needs its own approval.
 
