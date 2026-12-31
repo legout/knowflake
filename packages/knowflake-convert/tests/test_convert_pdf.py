@@ -1672,7 +1672,9 @@ class ConvertPdfTests(unittest.TestCase):
                 with knowflake_convert.extract_pdf(self.source) as extraction:
                     self.assertEqual(next(extraction).text, native)
                 report = self.convert()
-                self.assert_accepted(report['pages'][0])
+                # The authored code 2 is in no encoding: the page says so, and its structure is still accepted.
+                self.assertEqual((report['pages'][0]['status'], report['pages'][0]['issues']),
+                                 ('partial', ['unmapped_characters']))
                 document = (self.output / 'document.md').read_bytes()
                 blocks = [b for b in report['pages'][0]['blocks'] if b['method'] == 'native']
                 self.assertEqual([document[slice(*b['byte_range'])] for b in blocks], expected)
@@ -1689,7 +1691,7 @@ class ConvertPdfTests(unittest.TestCase):
         with self.transform_first_pass(displace):
             report = self.convert()
         document = (self.output / 'document.md').read_bytes()
-        self.assert_disputed(report['pages'][0], ['structure_unresolved'], document)
+        self.assert_disputed(report['pages'][0], ['structure_unresolved', 'unmapped_characters'], document)
         self.assertIn(b'VAL-\nUE\nVAL-UE', document)
 
     def test_line_end_hyphen_on_a_page_of_equal_cells_is_checked_promptly(self):
@@ -1724,7 +1726,8 @@ class ConvertPdfTests(unittest.TestCase):
         except KeyboardInterrupt:
             self.fail('the page was not converted within 20 s')
         page = report['pages'][0]
-        self.assertEqual((page['status'], page['issues']), ('text', []))  # LiteParse reads the run as hyphens
+        # LiteParse reads the run as hyphens, so only the unmapped codes are left to report.
+        self.assertEqual((page['status'], page['issues']), ('partial', ['unmapped_characters']))
         document = (self.output / 'document.md').read_bytes()
         self.assertNotIn(b'\x02', document)
         block, = [block for block in page['blocks'] if block['method'] == 'native']
