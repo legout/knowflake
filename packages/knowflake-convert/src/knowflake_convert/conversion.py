@@ -29,7 +29,7 @@ import pypdfium2
 import pypdfium2.raw as pdfium_c
 
 from . import raised
-from .extraction import LINE_HYPHEN, extract_page
+from .extraction import LINE_HYPHEN, _aligned_slots, extract_page
 from .geometry import _clip, _union, drawn_lines
 from .headings import Headings
 from .inspection import (
@@ -364,6 +364,9 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
     plain = copy.copy(native)  # as the other engines read it; same length, so its offsets address the native text
     plain.text = text.replace(LINE_HYPHEN, "-")
     issues.update(i for i in native.issues if i != "no_native_text")
+    unmapped = _unmapped_characters(document, index, native)
+    if unmapped != 0:
+        issues.add("unmapped_characters")
     if inventory is None:
         issues.add("unknown_observation")
     else:
@@ -385,7 +388,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
         if not visuals.texts:
             issues.add("no_native_text")
         gaps = issues - {"no_native_text"} if keep else issues  # the page rendering accounts for it
-        _gap_notices(gaps, number, writer, blocks)
+        _gap_notices(gaps, number, writer, blocks, unmapped=unmapped)
         return _page(number, "partial" if gaps else "text" if visuals.texts else "visual_only",
                      "ocr" if visuals.texts else "unknown", issues, blocks,
                      extra=["rapidocr"] if visuals.ran else [])
@@ -495,9 +498,46 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
     if marks.unplaced:
         issues.add("raised_digits_unmarked")
     _visual_blocks(visuals, number, writer, blocks)
-    _gap_notices(issues, number, writer, blocks, private)
+    _gap_notices(issues, number, writer, blocks, private, unmapped)
     method = "mixed" if visuals.texts else "native"
     return _page(number, "partial" if issues else "text", method, issues, blocks, extra)
+
+
+def _unmapped_characters(document, index, native):
+    """Occurrences in the bounded native text of characters PDFium did not generate and cannot map to Unicode; None
+    when PDFium flags one or a check fails and no exact number can be given."""
+    page = document.get_page(index)
+    try:
+        textpage = page.get_textpage()
+        try:
+            unmapped, failed = set(), False
+            for i in range(pdfium_c.FPDFText_CountChars(textpage)):
+                error = pdfium_c.FPDFText_HasUnicodeMapError(textpage, i)
+                generated = pdfium_c.FPDFText_IsGenerated(textpage, i) if error else 1
+                if generated == 1:
+                    continue  # mapped, or PDFium's own space or break
+                if error == 1 and generated == 0:
+                    unmapped.add(i)
+                else:
+                    failed = True
+            if failed:
+                return None
+            if not unmapped:
+                return 0
+            spaces = []
+            try:
+                slots = _aligned_slots(textpage, native.page_box, native.text, spaces)
+            except ValueError:  # a character slot PDFium cannot read
+                return None
+        finally:
+            textpage.close()
+    finally:
+        page.close()
+    if slots and not spaces and all(slot is None for slot in slots):  # the replay did not reproduce the text
+        return None
+    # A supplementary character has two slots and is one occurrence.
+    found = sum(not unmapped.isdisjoint(slot if isinstance(slot, tuple) else (slot,)) for slot in slots)
+    return found + len(unmapped.intersection(spaces))
 
 
 def _visual_blocks(visuals, number, writer, blocks):
@@ -513,10 +553,14 @@ def _visual_blocks(visuals, number, writer, blocks):
         blocks.append(writer.block("\n".join(_escape(line) for line in lines), number, "text", "ocr", box))
 
 
-def _gap_notices(issues, number, writer, blocks, private=0):
-    characters = f"{private} character{'' if private == 1 else 's'}"
+def _gap_notices(issues, number, writer, blocks, private=0, unmapped: int | None = 0):
+    counts = {"private_use_characters": private, "unmapped_characters": unmapped}
     for issue in sorted(issues & set(_GAPS)):
-        what = _GAPS[issue].format(characters=characters)
+        count = counts.get(issue, 0)  # None: there are some, their number is unknown
+        one = count == 1
+        characters = f"{'some' if count is None else count} character{'' if one else 's'}"
+        what = _GAPS[issue].format(characters=characters, stand="stands" if one else "stand",
+                                   they="it" if one else "they", them="it" if one else "them")
         blocks.append(writer.block(_notice(number, what), number, "notice", "generated"))
 
 
@@ -528,6 +572,8 @@ _GAPS = {
     "ocr_layout_unresolved": "text recognized side by side may be a table or columns; no cell or row is claimed",
     "form_fields_unconverted": "form fields on this page are not converted",
     "private_use_characters": "{characters} can only be shown by the document's font",
+    "unmapped_characters": "the PDF does not say reliably which text {characters} {stand} for; {they} can be wrong here, "
+                           "compare {them} with the original",
     "unknown_observation": "the page content could not be fully inventoried",
     "position_incomplete": "some native text positions are unknown",
     "metadata_incomplete": "some page metadata could not be read",

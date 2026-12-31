@@ -15,7 +15,9 @@ from knowflake_convert import InspectionError, inspect_pdf
 
 def make_pdf(contents, *, label=False, widget=False, rotations=None):
     """Write a minimal PDF with independently specified page streams and objects."""
-    objects = [None, None, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+    # The codes tests author as ß and µ are undefined in the built-in encoding: PDFium would report them unmapped.
+    objects = [None, None, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica '
+                           b'/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [160 /nbspace 233 /Oslash] >> >>']
 
     def add(data):
         objects.append(data)

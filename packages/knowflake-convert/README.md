@@ -432,6 +432,17 @@ and its notice give the number of them in the page's native text, once per
 occurrence, and make the page `partial`: look those places up in the original.
 Text recognized by OCR is not counted.
 
+**Unmapped characters.** Some fonts do not say which text their characters
+stand for, so a printed label can arrive as other letters or signs. Where
+PDFium reports such a Unicode mapping error, the characters stay as they are in
+the text, headings, tables and CSV files; nothing is replaced.
+`unmapped_characters` and its notice give their number in the page's native
+text, once per occurrence, and make the page `partial`: compare them with the
+original. They need not all be wrong, and no notice does not prove that the
+text is right: a font can name a wrong character without PDFium reporting an
+error. Text recognized by OCR is not counted. Where no exact number can be
+given, the notice says "some characters".
+
 **Raised digits.** A raised note digit has no separator in the PDF's text, so
 400 with note 1 would read `4001`. Digits, a list such as `1, 2`, or digits
 with a sign that the page prints smaller and raised, touching a letter or digit
