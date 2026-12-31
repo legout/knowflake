@@ -351,8 +351,8 @@ folder holds:
 Work happens in a private `.knowflake-convert-*` folder beside `output`. The
 finished folder is checked and moved into place in one step that never
 replaces an existing target, so `output` is either absent or complete. After a
-handled error or Ctrl-C the private folder is removed and the same path can be
-used again. A killed process can leave the private folder behind; delete it.
+handled error or Ctrl-C before that step the private folder is removed and the
+same path can be used again. A killed process can leave the private folder behind; delete it.
 The filesystem must support exclusive renames; one that does not (some network
 mounts) gives `output_unavailable`. Publication is tested on Linux only.
 
