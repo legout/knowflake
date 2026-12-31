@@ -151,6 +151,32 @@ def with_private_glyphs(data):
     return bytes(out)
 
 
+def with_unmapped_font(data):
+    """``make_pdf`` pages with a second font F2 that has no character map: Identity-H over an Adobe-Identity CID font,
+    so PDFium returns each code itself as the character and reports a Unicode mapping error for it."""
+    previous = int(data.rsplit(b'startxref\n', 1)[1].splitlines()[0])
+    pages = [(int(number), body.replace(b'/F1 3 0 R', b'/F1 3 0 R /F2 210 0 R')) for number, body in
+             re.findall(rb'\n(\d+) 0 obj\n(<< /Type /Page /Parent[^\n]*)\nendobj', data)]
+    fonts = [(210, b'<< /Type /Font /Subtype /Type0 /BaseFont /Unmapped /Encoding /Identity-H '
+                   b'/DescendantFonts [211 0 R] >>'),
+             (211, b'<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Unmapped /DW 600 /FontDescriptor 212 0 R '
+                   b'/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>'),
+             (212, b'<< /Type /FontDescriptor /FontName /Unmapped /Flags 4 /FontBBox [0 -200 600 800] '
+                   b'/ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>')]
+    out, entries = bytearray(data), []
+    for number, body in pages + fonts:
+        entries.append(b'%d 1\n%010d 00000 n \n' % (number, len(out)))
+        out.extend(b'%d 0 obj\n' % number + body + b'\nendobj\n')
+    xref = len(out)
+    out.extend(b'xref\n' + b''.join(entries))
+    out.extend(b'trailer\n<< /Size 213 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n' % (previous, xref))
+    return bytes(out)
+
+
+def unmapped(codes, x, y, size=10):
+    return f'BT /F2 {size} Tf {x} {y} Td <{"".join(f"{ord(c):04X}" for c in codes)}> Tj ET'
+
+
 class ConvertPdfTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -687,7 +713,7 @@ class ConvertPdfTests(unittest.TestCase):
                 self.assertEqual(ranges, [[[0, first], [first + 2, first + 2 + second]]] if name == 'end' else [None])
                 self.assertEqual((self.output / 'document.md').read_text(encoding='utf-8'), expected)
 
-    def test_private_use_characters_are_kept_and_counted_in_one_notice_per_page(self):
+    def test_private_use_and_unmapped_characters_are_kept_and_counted_in_one_notice_per_page(self):
         title = ''.join(f'\\{byte:03o}' for byte in '\ufeffSetup \ue000'.encode('utf-16-be'))
         accepted = ' '.join((line('Setup ~', 20, 185, 12), grid().replace(r'caf\351, tea', 'tea ^'),
                              line('After ~^ { | `', 20, 75)))
@@ -732,6 +758,35 @@ class ConvertPdfTests(unittest.TestCase):
                          ['Setup \ue000', 'After \ue000\uf8ff \ue123 \uf900 \u2022'])
         self.assertEqual((self.output / 'tables/0001.csv').read_bytes().decode('utf-8'),
                          'Code,Value,Remark\n001,-5,tea \uf8ff\n002,+8,"say ""hi"""\n')
+
+        # Unmapped characters (#104): none above; here one, several beside a private-use one, and one that reads as
+        # a space and is all the page holds: with its rendering kept, nothing but the new issue makes it partial.
+        one = line('One code', 20, 160) + ' ' + unmapped('A', 20, 140)
+        both = ' '.join((line('Both ~ kinds', 20, 160), unmapped('&CD', 20, 140), unmapped('&', 20, 120)))
+        blank = unmapped(' ', 20, 160)
+        self.source.write_bytes(with_unmapped_font(with_private_glyphs(make_pdf([one, both, blank]))))
+        with knowflake_convert.extract_pdf(self.source) as extraction:
+            self.assertEqual([page.text for page in extraction],
+                             ['One code\r\nA', 'Both \ue000 kinds\r\n&CD\r\n&', ' '])
+        self.output = self.root / 'unmapped'
+        report = self.convert(images=True)
+        # LiteParse reads the unmapped codes differently from PDFium, so pages 1 and 2 have no verified order either.
+        self.assertEqual((report['status'], [(p['status'], p['issues']) for p in report['pages']]),
+                         ('partial', [('partial', ['structure_unresolved', 'unmapped_characters']),
+                                      ('partial', ['private_use_characters', 'structure_unresolved',
+                                                   'unmapped_characters']),
+                                      ('partial', ['no_native_text', 'unmapped_characters'])]))
+        document = (self.output / 'document.md').read_bytes()
+        shown = [[document[slice(*block['byte_range'])].decode('utf-8') for block in page['blocks']]
+                 for page in report['pages']]
+        single = ('*Conversion notice (PDF page {}): the PDF does not say reliably which text 1 character stands for; '
+                  'it can be wrong here, compare it with the original.*')
+        several = ('*Conversion notice (PDF page {}): the PDF does not say reliably which text {} characters stand '
+                   'for; they can be wrong here, compare them with the original.*')
+        self.assertEqual((shown[0][2], shown[0][3:]), ('One code\nA', [single.format(1)]))
+        self.assertEqual((shown[1][2], shown[1][3:]), ('Both \ue000 kinds\n\\&CD\n\\&',
+                                                       [notice.format(2, '1 character'), several.format(2, 4)]))
+        self.assertIn(single.format(3), shown[2])
 
     def test_clear_grid_with_surrounding_text_is_accepted(self):
         content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
