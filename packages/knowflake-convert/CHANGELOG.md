@@ -8,6 +8,7 @@ only when its matching `convert-v<version>` Git tag exists.
 - A page with characters that PDFium cannot map to Unicode gets the issue
   `unmapped_characters`, a notice with their number, and is `partial`. The
   characters are not replaced. No notice does not prove that the text is right.
+  Where no exact number can be given, the notice says "some characters".
 
 ## 0.2.0 - 2026-12-30
 

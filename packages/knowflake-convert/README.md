@@ -440,7 +440,8 @@ the text, headings, tables and CSV files; nothing is replaced.
 text, once per occurrence, and make the page `partial`: compare them with the
 original. They need not all be wrong, and no notice does not prove that the
 text is right: a font can name a wrong character without PDFium reporting an
-error. Text recognized by OCR is not counted.
+error. Text recognized by OCR is not counted. Where no exact number can be
+given, the notice says "some characters".
 
 **Raised digits.** A raised note digit has no separator in the PDF's text, so
 400 with note 1 would read `4001`. Digits, a list such as `1, 2`, or digits

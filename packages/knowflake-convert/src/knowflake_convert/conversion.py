@@ -365,7 +365,7 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
     plain.text = text.replace(LINE_HYPHEN, "-")
     issues.update(i for i in native.issues if i != "no_native_text")
     unmapped = _unmapped_characters(document, index, native)
-    if unmapped:
+    if unmapped != 0:
         issues.add("unmapped_characters")
     if inventory is None:
         issues.add("unknown_observation")
@@ -504,21 +504,36 @@ def _convert_page(document, index, parsed, inventory, headings, writer, ruled, r
 
 
 def _unmapped_characters(document, index, native):
-    """Occurrences in the bounded native text of characters PDFium did not generate and cannot map to Unicode."""
+    """Occurrences in the bounded native text of characters PDFium did not generate and cannot map to Unicode; None
+    when PDFium flags one or a check fails and no exact number can be given."""
     page = document.get_page(index)
     try:
         textpage = page.get_textpage()
         try:
-            unmapped = {i for i in range(pdfium_c.FPDFText_CountChars(textpage))
-                        if pdfium_c.FPDFText_HasUnicodeMapError(textpage, i) == 1
-                        and pdfium_c.FPDFText_IsGenerated(textpage, i) == 0}
+            unmapped, failed = set(), False
+            for i in range(pdfium_c.FPDFText_CountChars(textpage)):
+                error = pdfium_c.FPDFText_HasUnicodeMapError(textpage, i)
+                generated = pdfium_c.FPDFText_IsGenerated(textpage, i) if error else 1
+                if generated == 1:
+                    continue  # mapped, or PDFium's own space or break
+                if error == 1 and generated == 0:
+                    unmapped.add(i)
+                else:
+                    failed = True
+            if failed:
+                return None
             if not unmapped:
                 return 0
-            slots = _aligned_slots(textpage, native.page_box, native.text)
+            try:
+                slots = _aligned_slots(textpage, native.page_box, native.text)
+            except ValueError:  # a character slot PDFium cannot read
+                return None
         finally:
             textpage.close()
     finally:
         page.close()
+    if slots and all(slot is None for slot in slots):  # the replay did not reproduce the text
+        return None
     # A supplementary character has two slots and is one occurrence.
     return sum(not unmapped.isdisjoint(slot if isinstance(slot, tuple) else (slot,)) for slot in slots)
 
@@ -539,9 +554,10 @@ def _visual_blocks(visuals, number, writer, blocks):
 def _gap_notices(issues, number, writer, blocks, private=0, unmapped=0):
     counts = {"private_use_characters": private, "unmapped_characters": unmapped}
     for issue in sorted(issues & set(_GAPS)):
-        count = counts.get(issue, 0)
+        count = counts.get(issue, 0)  # None: there are some, their number is unknown
         one = count == 1
-        what = _GAPS[issue].format(characters=f"{count} character{'' if one else 's'}", stand="stands" if one else "stand",
+        characters = f"{'some' if count is None else count} character{'' if one else 's'}"
+        what = _GAPS[issue].format(characters=characters, stand="stands" if one else "stand",
                                    they="it" if one else "they", them="it" if one else "them")
         blocks.append(writer.block(_notice(number, what), number, "notice", "generated"))
 

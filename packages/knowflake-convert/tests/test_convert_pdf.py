@@ -788,6 +788,33 @@ class ConvertPdfTests(unittest.TestCase):
                                                        [notice.format(2, '1 character'), several.format(2, 4)]))
         self.assertIn(single.format(3), shown[2])
 
+    def test_unmapped_characters_without_an_exact_number_are_reported_without_one(self):
+        # No authored file makes PDFium fail these calls, so each result is controlled. Page 1 has one unmapped
+        # character, page 2 none.
+        self.source.write_bytes(with_unmapped_font(make_pdf(
+            [line('One code', 20, 160) + ' ' + unmapped('A', 20, 140), line('Plain page', 20, 160)])))
+        cases = {  # PDFium call, its result, pages that must say so
+            'replay does not reproduce the text': ('FPDFText_GetUnicode', ord('x'), [True, False]),
+            'unreadable character slot': ('FPDFText_GetCharBox', 0, [True, False]),
+            'map error check fails': ('FPDFText_HasUnicodeMapError', -1, [True, True]),
+            'generated check fails': ('FPDFText_IsGenerated', -1, [True, False]),
+        }
+        notice = ('*Conversion notice (PDF page {}): the PDF does not say reliably which text some characters stand '
+                  'for; they can be wrong here, compare them with the original.*')
+        for name, (call, result, told) in cases.items():
+            with self.subTest(name):
+                self.output = self.root / call
+                with mock.patch.object(conversion.pdfium_c, call, return_value=result):
+                    report = self.convert()
+                document = (self.output / 'document.md').read_bytes()
+                for number, (page, expected) in enumerate(zip(report['pages'], told, strict=True), 1):
+                    said = [text for block in page['blocks']
+                            if 'does not say' in (text := document[slice(*block['byte_range'])].decode('utf-8'))]
+                    self.assertEqual(said, [notice.format(number)] if expected else [])
+                    self.assertEqual('unmapped_characters' in page['issues'], expected)
+                    if expected:
+                        self.assertEqual(page['status'], 'partial')
+
     def test_clear_grid_with_surrounding_text_is_accepted(self):
         content = ' '.join((line('Before table', 20, 185), grid(), line('After table', 20, 75)))
         self.source.write_bytes(make_pdf([content]))

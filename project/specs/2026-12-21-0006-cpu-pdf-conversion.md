@@ -2,7 +2,7 @@
 
 > **Amended 2026-12-31:** Owner decision on [#104](https://github.com/legout/knowflake/issues/104#issuecomment-8254584536), characters without a reliable Unicode mapping. It amends C4 and C5.
 > 1. A native character counts if PDFium reports a Unicode mapping error for it (`FPDFText_HasUnicodeMapError` returns 1) and did not generate it itself. Each occurrence in the native page text counts. OCR text is not counted.
-> 2. A page with at least one such character gets the issue `unmapped_characters` and one notice: "the PDF does not say reliably which text N characters stand for; they can be wrong here, compare them with the original" ("1 character stands for; it can be wrong here, compare it with the original" for one). The page is `partial`; a failed page stays `failed`.
+> 2. A page with at least one such character gets the issue `unmapped_characters` and one notice: "the PDF does not say reliably which text N characters stand for; they can be wrong here, compare them with the original" ("1 character stands for; it can be wrong here, compare it with the original" for one). The page is `partial`; a failed page stays `failed`. Owner decision 2026-12-31: where PDFium flags characters or a map-error or generated check fails and no exact number can be given, the notice says "some characters stand for", and no number is guessed.
 > 3. The characters stay as they are in the reading copy, headings, tables and CSV files. No replacement, no guessed offset, no OCR in their place. `extract`, `inspect` and `schema_version` stay as they are. Private-use characters keep their own notice.
 > 4. The README states the limit: no notice does not prove that the text is right, because a font can name a wrong character without PDFium reporting an error.
 
