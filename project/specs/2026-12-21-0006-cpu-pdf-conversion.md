@@ -1,5 +1,11 @@
 # 0006 · Local CPU PDF conversion
 
+> **Amended 2026-12-31:** Owner decision on [#104](https://github.com/legout/knowflake/issues/104#issuecomment-8254584536), characters without a reliable Unicode mapping. It amends C4 and C5.
+> 1. A native character counts if PDFium reports a Unicode mapping error for it (`FPDFText_HasUnicodeMapError` returns 1) and did not generate it itself. Each occurrence in the native page text counts. OCR text is not counted.
+> 2. A page with at least one such character gets the issue `unmapped_characters` and one notice: "the PDF does not say reliably which text N characters stand for; they can be wrong here, compare them with the original" ("1 character stands for; it can be wrong here, compare it with the original" for one). The page is `partial`; a failed page stays `failed`.
+> 3. The characters stay as they are in the reading copy, headings, tables and CSV files. No replacement, no guessed offset, no OCR in their place. `extract`, `inspect` and `schema_version` stay as they are. Private-use characters keep their own notice.
+> 4. The README states the limit: no notice does not prove that the text is right, because a font can name a wrong character without PDFium reporting an error.
+
 > **Amended 2026-12-30:** [R8](./2026-12-30-0006-r8-attachments.md) converts a PDF with a reported attachment instead of refusing it, without opening the attachment; such a PDF is `partial`. It amends C1 and C5.
 
 > **Amended 2026-12-30:** [R7](./2026-12-30-0006-r7-raised-digits.md) shows digits that the PDF prints raised, and that touch the word or number beside them, as raised in the reading copy and the CSV files (`400[↑1]`). It amends C4 and C5.

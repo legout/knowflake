@@ -3,6 +3,12 @@
 Notable changes to the `knowflake-convert` package. A version is released
 only when its matching `convert-v<version>` Git tag exists.
 
+## Unreleased
+
+- A page with characters that PDFium cannot map to Unicode gets the issue
+  `unmapped_characters`, a notice with their number, and is `partial`. The
+  characters are not replaced. No notice does not prove that the text is right.
+
 ## 0.2.0 - 2026-12-30
 
 **An attachment that PDFium reports, as in many electronic invoices, no longer
